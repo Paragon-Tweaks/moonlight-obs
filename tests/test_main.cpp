@@ -558,10 +558,17 @@ bool testD3D11ZeroCopyInterop()
 
 	ID3D11VideoDevice *videoDev = nullptr;
 	ID3D11VideoContext *videoCtx = nullptr;
-	CHECK(SUCCEEDED(decDev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void **>(&videoDev))),
-	      "Failed to get ID3D11VideoDevice");
-	CHECK(SUCCEEDED(decCtx->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void **>(&videoCtx))),
-	      "Failed to get ID3D11VideoContext");
+	if (FAILED(decDev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void **>(&videoDev))) ||
+	    FAILED(decCtx->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void **>(&videoCtx)))) {
+		if (videoCtx)
+			videoCtx->Release();
+		if (videoDev)
+			videoDev->Release();
+		decCtx->Release();
+		decDev->Release();
+		std::cout << "[SKIP] testD3D11ZeroCopyInterop (D3D11 adapter has no hardware video processor)" << std::endl;
+		return true;
+	}
 
 	ID3D11Device *obsDev = nullptr;
 	ID3D11DeviceContext *obsCtx = nullptr;

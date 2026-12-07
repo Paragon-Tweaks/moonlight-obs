@@ -16,6 +16,19 @@ Stream your Gaming PC straight into OBS Studio on your Streaming PC over your lo
 
 Standard Windows installer for OBS Studio (`C:\ProgramData\obs-studio\plugins\moonlight-obs`), just like DistroAV, with optional automatic Windows Firewall setup and built-in GitHub update alerts.
 
+<table>
+  <tr>
+    <td align="center" valign="top" width="52%">
+      <img src="assets/screenshots/source-properties.png" alt="Moonlight Source Properties in OBS Studio showing 3.1 ms delay" width="100%" /><br />
+      <sub><strong>OBS Source Properties &amp; Live 3.1 ms Delay Readout</strong></sub>
+    </td>
+    <td align="center" valign="top" width="48%">
+      <img src="assets/screenshots/host-settings.png" alt="Moonlight OBS Settings for LAN discovery, pairing, and updates" width="100%" /><br />
+      <sub><strong>One-Time LAN Discovery, Pairing &amp; Update Settings</strong></sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Why Use Moonlight OBS?
@@ -26,7 +39,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 
 | Method | Typical Delay | Extra Window? | Gaming PC Load | Capture Card Needed? |
 | :--- | :--- | :--- | :--- | :--- |
-| **Moonlight OBS** | **~3 to 5 ms** *(3.2 ms tested)* | **No** | **Minimal (GPU encoder)** | **No** |
+| **Moonlight OBS** | **~3 to 5 ms** *(3.1 ms tested)* | **No** | **Minimal (GPU encoder)** | **No** |
 | Moonlight Window Capture | ~15 to 25 ms | Yes | Minimal (GPU encoder) | No |
 | DistroAV / NDI | ~30 to 60 ms | No | High CPU and bandwidth | No |
 | Capture Card | ~15 to 40 ms | No | None (breaks VRR / DSC) | Yes ($150 to $400) |
