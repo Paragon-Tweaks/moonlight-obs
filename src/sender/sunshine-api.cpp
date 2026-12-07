@@ -887,6 +887,19 @@ bool SunshineApi::saveCredentials(const SunshineCredentials &creds, bool preferM
 	return writeDpapiCredsFile(getProgramDataCredsPath(), creds, true, outError);
 }
 
+void SunshineApi::clearLocalSenderData()
+{
+	std::error_code ec;
+	auto localDir = getLocalAppDataDir();
+	if (!localDir.empty()) {
+		std::filesystem::remove(localDir / L"sender.dat", ec);
+		std::filesystem::remove(localDir / L"sender-settings.json", ec);
+	}
+	auto progDir = getProgramDataDir();
+	std::filesystem::remove(progDir / L"sender.dat", ec);
+	std::filesystem::remove(progDir / L"sender-settings.json", ec);
+}
+
 bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu, TuningPreset preset,
 				       bool preferLiveApi, std::string &outSummary, std::string &outError,
 				       uint16_t webPort)
@@ -1010,6 +1023,64 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 
 	outLog = "Optimized for " + gpu.name +
 		 (createdFreshCreds ? " with auto-pairing ready." : " (existing Sunshine login preserved).");
+	return true;
+}
+
+bool SunshineApi::resetSunshineLoginAndConfig(std::string &outLog)
+{
+	std::filesystem::path sunshineDir = findSunshineInstallDir();
+	std::filesystem::path sunshineExe = sunshineDir / L"sunshine.exe";
+	if (!std::filesystem::exists(sunshineExe)) {
+		outLog = "Sunshine is not installed at " + wideToUtf8(sunshineDir.wstring());
+		return false;
+	}
+
+	// 1. Stop SunshineService so it releases sunshine_state.json and sunshine.conf cleanly
+	SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+	if (!scm) {
+		outLog = "Admin rights required to reset Sunshine configuration.";
+		return false;
+	}
+	SC_HANDLE svc = openSunshineService(scm, SERVICE_QUERY_STATUS | SERVICE_STOP);
+	if (!svc) {
+		DWORD err = GetLastError();
+		CloseServiceHandle(scm);
+		outLog = (err == ERROR_ACCESS_DENIED) ? "Admin rights required to stop Sunshine Service."
+						      : "Sunshine Service is not installed.";
+		return false;
+	}
+
+	SERVICE_STATUS_PROCESS ssp = {};
+	DWORD needed = 0;
+	if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) &&
+	    ssp.dwCurrentState != SERVICE_STOPPED) {
+		SERVICE_STATUS stopStatus = {};
+		ControlService(svc, SERVICE_CONTROL_STOP, &stopStatus);
+		for (int i = 0; i < 30; ++i) {
+			Sleep(200);
+			if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
+						 sizeof(ssp), &needed) &&
+			    ssp.dwCurrentState == SERVICE_STOPPED) {
+				break;
+			}
+		}
+	}
+	CloseServiceHandle(svc);
+	CloseServiceHandle(scm);
+
+	// 2. Clear local Sunshine config, saved password/state, and Sender local data completely
+	std::error_code ec;
+	std::filesystem::path configDir = sunshineDir / L"config";
+	std::filesystem::remove(configDir / L"sunshine_state.json", ec);
+	std::filesystem::remove(configDir / L"sunshine_state.json.bak", ec);
+	std::filesystem::remove(configDir / L"sunshine.conf", ec);
+	clearLocalSenderData();
+
+	// 3. Re-initialize fresh Sunshine login, DPAPI saved credentials, optimal GPU config, and restart service
+	if (!setupSunshineForDualPc(outLog)) {
+		return false;
+	}
+	outLog = "Reset complete. Fresh Sunshine login and optimal settings applied.";
 	return true;
 }
 

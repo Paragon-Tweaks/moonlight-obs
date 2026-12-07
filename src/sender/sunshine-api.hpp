@@ -111,6 +111,7 @@ public:
 	// DPAPI-encrypted credential persistence (%LOCALAPPDATA% or %PROGRAMDATA%\MoonlightOBS\sender.dat).
 	static bool loadCredentials(SunshineCredentials &outCreds);
 	static bool saveCredentials(const SunshineCredentials &creds, bool preferMachineScope, std::string &outError);
+	static void clearLocalSenderData();
 
 	// Applies GPU-tailored dual-PC optimal settings to Sunshine (via live REST /api/config + /api/restart,
 	// or direct sunshine.conf write + service restart if offline). Clears stale GPU/encoder overrides on GPU swaps.
@@ -120,6 +121,10 @@ public:
 
 	// Runs silent first-time dual-PC configuration (--setup-sunshine).
 	static bool setupSunshineForDualPc(std::string &outLog);
+
+	// Completely resets Sunshine's local password, paired state, and sunshine.conf, then sets up fresh
+	// auto-managed credentials and optimal dual-PC settings (--reset-sunshine; requires Admin).
+	static bool resetSunshineLoginAndConfig(std::string &outLog);
 
 	// Silent boot/login GPU swap check (--auto-tune): exits fast if GPU unchanged; re-optimizes automatically on swap.
 	static bool runSilentAutoTuneIfNeeded(std::string &outLog);

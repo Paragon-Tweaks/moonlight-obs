@@ -48,6 +48,7 @@ constexpr UINT WM_APP_POLL_RESULT = WM_APP + 1;
 constexpr UINT WM_APP_ACTION_RESULT = WM_APP + 2;
 constexpr UINT WM_APP_UPDATE_RESULT = WM_APP + 3;
 constexpr UINT WM_APP_RESTART_NEED_UAC = WM_APP + 4;
+constexpr UINT WM_APP_RESET_NEED_UAC = WM_APP + 5;
 
 constexpr UINT_PTR IDT_FEEDBACK_CLEAR = 101;
 
@@ -64,6 +65,7 @@ enum ControlId {
 	IDC_EDIT_USER = 1010,
 	IDC_EDIT_PASS = 1011,
 	IDC_BTN_LOGIN = 1012,
+	IDC_BTN_RESET_LOGIN = 1018,
 	IDC_LIST_CLIENTS = 1013,
 	IDC_BTN_UNPAIR = 1014,
 	IDC_BTN_REFRESH = 1015,
@@ -209,6 +211,7 @@ struct ActionMessage {
 	std::string text;
 	bool updateOptState = false;
 	bool clearPass = false;
+	bool reloadCreds = false;
 };
 
 struct PollPayload {
@@ -254,6 +257,7 @@ struct AppState {
 	HWND editUser = nullptr;
 	HWND editPass = nullptr;
 	HWND btnLogin = nullptr;
+	HWND btnResetLogin = nullptr;
 	HWND listClients = nullptr;
 	HWND btnUnpair = nullptr;
 	HWND btnRefresh = nullptr;
@@ -649,13 +653,14 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 	// Prevent focus from getting trapped on a control we are about to hide
 	HWND curFocus = GetFocus();
 	bool hidingFocused = (!showLogin && (curFocus == g_app.editUser || curFocus == g_app.editPass ||
-					     curFocus == g_app.btnLogin)) ||
+					     curFocus == g_app.btnLogin || curFocus == g_app.btnResetLogin)) ||
 			     (!showPin && (curFocus == g_app.editPin || curFocus == g_app.editDevName ||
 					   curFocus == g_app.btnPair || curFocus == g_app.btnCancelPair));
 
 	ShowWindow(g_app.editUser, showLogin ? SW_SHOW : SW_HIDE);
 	ShowWindow(g_app.editPass, showLogin ? SW_SHOW : SW_HIDE);
 	ShowWindow(g_app.btnLogin, showLogin ? SW_SHOW : SW_HIDE);
+	ShowWindow(g_app.btnResetLogin, showLogin ? SW_SHOW : SW_HIDE);
 
 	ShowWindow(g_app.editPin, showPin ? SW_SHOW : SW_HIDE);
 	ShowWindow(g_app.editDevName, showPin ? SW_SHOW : SW_HIDE);
@@ -677,6 +682,7 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 	EnableWindow(g_app.btnPair, showPin && !g_app.busyAction);
 	EnableWindow(g_app.btnCancelPair, showPin && !g_app.busyAction);
 	EnableWindow(g_app.btnLogin, showLogin && !g_app.busyAction);
+	EnableWindow(g_app.btnResetLogin, showLogin && !g_app.busyAction);
 	EnableWindow(g_app.btnOptimize, !g_app.busyAction && !showLogin);
 	EnableWindow(g_app.btnAdvanced, !g_app.busyAction);
 	EnableWindow(g_app.btnRestartSvc, !g_app.busyAction);
@@ -1109,7 +1115,8 @@ void layoutControls()
 	g_app.rcFramePass = {pad + g_app.sc(226), pTop + g_app.sc(94), pad + w - g_app.sc(16), pTop + g_app.sc(124)};
 	positionEditInFrame(g_app.editUser, g_app.rcFrameUser, g_app.fontBody);
 	positionEditInFrame(g_app.editPass, g_app.rcFramePass, g_app.fontBody);
-	mv(g_app.btnLogin, pad + g_app.sc(16), pTop + g_app.sc(138), g_app.sc(110), g_app.sc(30));
+	mv(g_app.btnLogin, pad + g_app.sc(16), pTop + g_app.sc(138), g_app.sc(104), g_app.sc(30));
+	mv(g_app.btnResetLogin, pad + g_app.sc(128), pTop + g_app.sc(138), g_app.sc(176), g_app.sc(30));
 
 	// Card 3: y = 422 .. 562 (140px tall)
 	int lTop = g_app.sc(422);
@@ -1513,13 +1520,90 @@ void onLoginClicked()
 				g_app.creds = newCreds;
 			}
 		}
-		auto *res = new ActionMessage{ok, ok ? "Signed in to Sunshine." : err, false, ok};
+		auto *res = new ActionMessage{ok, ok ? "Signed in to Sunshine (saved for future launches)." : err, false, ok, false};
 		if (g_app.hwnd) {
 			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
 		} else {
 			delete res;
 		}
 	}).detach();
+}
+
+void onResetSunshineLoginClicked()
+{
+	if (g_app.busyAction)
+		return;
+	int choice = MessageBoxW(
+		g_app.hwnd,
+		L"Reset Sunshine's local password and configuration completely?\n\n"
+		L"This clears Sunshine's saved login, paired devices, and sunshine.conf, then automatically creates "
+		L"a fresh login and applies optimal dual-PC settings so Moonlight OBS Sender connects right away.\n\n"
+		L"You will need to re-pair OBS Studio afterward.",
+		L"Reset Sunshine Password & Config", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+	if (choice != IDYES) {
+		return;
+	}
+
+	// Clear current non-elevated user's cached DPAPI credentials first so we never load stale creds after reset
+	SunshineApi::clearLocalSenderData();
+	{
+		std::lock_guard<std::mutex> lock(g_app.credsMutex);
+		g_app.creds = SunshineCredentials{};
+	}
+
+	g_app.busyAction = true;
+	setFeedback("Resetting Sunshine login and config...", false, false, false);
+	updateControlsVisibility();
+
+	std::thread([]() {
+		std::string log;
+		if (SunshineApi::resetSunshineLoginAndConfig(log)) {
+			auto *res = new ActionMessage{true, log, true, true, true};
+			if (g_app.hwnd) {
+				PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
+			} else {
+				delete res;
+			}
+		} else if (g_app.hwnd) {
+			PostMessageW(g_app.hwnd, WM_APP_RESET_NEED_UAC, 0, 0);
+		}
+	}).detach();
+}
+
+void launchElevatedResetSunshine()
+{
+	wchar_t selfPath[MAX_PATH * 2] = {};
+	GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(sizeof(selfPath) / sizeof(wchar_t)));
+	SHELLEXECUTEINFOW sei = {};
+	sei.cbSize = sizeof(sei);
+	sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+	sei.hwnd = g_app.hwnd;
+	sei.lpVerb = L"runas";
+	sei.lpFile = selfPath;
+	sei.lpParameters = L"--reset-sunshine";
+	sei.nShow = SW_HIDE;
+	if (ShellExecuteExW(&sei) && sei.hProcess) {
+		std::thread([hProc = sei.hProcess]() {
+			WaitForSingleObject(hProc, 30000);
+			DWORD code = 1;
+			GetExitCodeProcess(hProc, &code);
+			CloseHandle(hProc);
+			auto *res = new ActionMessage{
+				code == 0,
+				code == 0 ? "Sunshine reset complete. Ready to pair with OBS."
+					  : "Could not reset Sunshine config. Make sure Sunshine is installed.",
+				code == 0, code == 0, code == 0};
+			if (g_app.hwnd) {
+				PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
+			} else {
+				delete res;
+			}
+		}).detach();
+	} else {
+		g_app.busyAction = false;
+		setFeedback("Admin prompt cancelled.", true, false);
+		updateControlsVisibility();
+	}
 }
 
 void onUnpairClicked()
@@ -1721,6 +1805,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_app.editPass =
 			createDarkEdit(hwnd, L"", L"Sunshine password", IDC_EDIT_PASS, ES_PASSWORD, g_app.fontBody);
 		g_app.btnLogin = createDarkButton(hwnd, L"Sign In", IDC_BTN_LOGIN);
+		g_app.btnResetLogin = createDarkButton(hwnd, L"Reset Password && Config", IDC_BTN_RESET_LOGIN);
 
 		// Card 3 paired clients owner-draw dark listbox
 		g_app.listClients = CreateWindowExW(
@@ -1891,6 +1976,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			case IDC_BTN_LOGIN:
 				onLoginClicked();
 				break;
+			case IDC_BTN_RESET_LOGIN:
+				onResetSunshineLoginClicked();
+				break;
 			case IDC_BTN_UNPAIR:
 				onUnpairClicked();
 				break;
@@ -1977,6 +2065,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		launchElevatedServiceRestart();
 		return 0;
 
+	case WM_APP_RESET_NEED_UAC:
+		launchElevatedResetSunshine();
+		return 0;
+
 	case WM_APP_ACTION_RESULT: {
 		auto *res = reinterpret_cast<ActionMessage *>(lp);
 		g_app.busyAction = false;
@@ -1986,6 +2078,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			}
 			if (res->clearPass) {
 				SetWindowTextW(g_app.editPass, L"");
+			}
+			if (res->reloadCreds) {
+				SetWindowTextW(g_app.editUser, L"");
+				SunshineCredentials reloaded;
+				if (SunshineApi::loadCredentials(reloaded)) {
+					std::lock_guard<std::mutex> lock(g_app.credsMutex);
+					g_app.creds = std::move(reloaded);
+				}
 			}
 			if (res->updateOptState) {
 				g_app.settings = SunshineApi::loadSettings();
@@ -2065,6 +2165,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 	if (cmd.find(L"--restart-service") != std::wstring::npos) {
 		std::string err;
 		bool ok = SunshineApi::startOrRestartService(true, err);
+		return ok ? 0 : 1;
+	}
+	if (cmd.find(L"--reset-sunshine") != std::wstring::npos) {
+		std::string log;
+		bool ok = SunshineApi::resetSunshineLoginAndConfig(log);
 		return ok ? 0 : 1;
 	}
 
