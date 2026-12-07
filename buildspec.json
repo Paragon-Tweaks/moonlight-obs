@@ -33,13 +33,13 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "org.moonlight-obs.moonlight-obs"
+            "bundleId": "net.paragontweaks.moonlight-obs"
         }
     },
     "name": "moonlight-obs",
     "displayName": "Moonlight OBS",
     "version": "0.1.0",
-    "author": "moonlight-obs contributors",
-    "website": "https://github.com/moonlight-obs/moonlight-obs",
-    "email": "noreply@github.com"
+    "author": "Tulantro LLC (Paragon Tweaks)",
+    "website": "https://github.com/Paragon-Tweaks/moonlight-obs",
+    "email": "support@paragontweaks.net"
 }

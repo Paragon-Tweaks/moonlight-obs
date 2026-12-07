@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a bug, connection failure, or performance issue in Moonlight OBS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with Moonlight OBS. Please fill out the fields below so we can reproduce and fix it cleanly.
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Moonlight OBS Version
+      description: Shown in Tools -> Moonlight Settings (e.g., v0.1.0)
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: obs-version
+    attributes:
+      label: OBS Studio Version
+      description: Shown in Help -> About inside OBS Studio (e.g., 33.0.1)
+      placeholder: "33.0.1"
+    validations:
+      required: true
+  - type: input
+    id: host-software
+    attributes:
+      label: Gaming PC Host Software & Version
+      description: Sunshine / Apollo version on the Gaming PC
+      placeholder: "Sunshine v2026.914.233613"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPUs & Network Link
+      description: Gaming PC GPU, Streaming PC GPU, and LAN link (e.g., 1GbE / 2.5GbE Ethernet)
+      placeholder: "Gaming: RTX 4090 | Streaming: RTX 4060 | 2.5GbE direct Ethernet"
+    validations:
+      required: true
+  - type: dropdown
+    id: stripped-os
+    attributes:
+      label: Stripped / Tweaked Windows Install?
+      description: Let us know if either PC is running a custom/debloated ISO or heavy OS tweaks.
+      options:
+        - "No (Stock Windows 10 / 11)"
+        - "Yes (Custom ISO / Stripped / Debloated)"
+        - "Not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: stream-settings
+    attributes:
+      label: Moonlight Source Settings & Telemetry
+      description: Resolution, FPS, Codec (H.264 / HEVC / AV1), HDR/4:4:4, and the status line from the source properties.
+      placeholder: |
+        - Resolution/FPS: 2560x1440 @ 60 fps
+        - Codec: AV1, Hardware Decoding ON
+        - Status line: Connected — AV1 2560x1440 @ 60 fps [D3D11VA Zero-Copy] | ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & OBS Log
+      description: Exact steps to reproduce, expected vs. actual behavior, and relevant `[moonlight-obs]` lines from Help -> Log Files -> View Current Log.
+      placeholder: |
+        1. ...
+        2. ...
+
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true

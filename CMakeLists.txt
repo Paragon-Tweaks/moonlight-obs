@@ -84,6 +84,8 @@ add_library(
   src/stream/moonlight-session.cpp
   src/stream/session-supervisor.hpp
   src/stream/session-supervisor.cpp
+  src/update/update-checker.hpp
+  src/update/update-checker.cpp
 )
 set_target_properties(moonlight-obs-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(
@@ -107,7 +109,7 @@ target_link_libraries(
     "${SWSCALE_LIBRARY}"
 )
 if(WIN32)
-  target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi)
+  target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi winhttp)
   target_compile_definitions(moonlight-obs-core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()
 
@@ -143,7 +145,12 @@ target_sources(
     src/ui/pair-dialog.cpp
     src/ui/settings-dialog.hpp
     src/ui/settings-dialog.cpp
+    src/ui/update-dialog.hpp
+    src/ui/update-dialog.cpp
 )
+if(WIN32)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE shell32)
+endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
 

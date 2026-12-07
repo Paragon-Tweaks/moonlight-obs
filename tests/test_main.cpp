@@ -12,6 +12,7 @@
 #include "stream/d3d11-zerocopy.hpp"
 #include "stream/moonlight-session.hpp"
 #include "stream/video-decoder.hpp"
+#include "update/update-checker.hpp"
 
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -549,7 +550,11 @@ bool testD3D11ZeroCopyInterop()
 	D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
 	HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 				       nullptr, 0, D3D11_SDK_VERSION, &decDev, &fl, &decCtx);
-	CHECK(SUCCEEDED(hr) && decDev && decCtx, "Failed to create D3D11 decode device");
+	if (FAILED(hr) || !decDev || !decCtx) {
+		std::cout << "[SKIP] testD3D11ZeroCopyInterop (no hardware D3D11 video adapter available, hr=0x"
+			  << std::hex << hr << std::dec << ")" << std::endl;
+		return true;
+	}
 
 	ID3D11VideoDevice *videoDev = nullptr;
 	ID3D11VideoContext *videoCtx = nullptr;
@@ -636,6 +641,88 @@ bool testD3D11ZeroCopyInterop()
 	return true;
 }
 
+bool testUpdateChecker()
+{
+	// 1. Semver normalization & comparison
+	CHECK(UpdateChecker::normalizeVersion(" v0.2.1 ") == "0.2.1", "normalizeVersion failed");
+	CHECK(UpdateChecker::compareSemver("0.1.0", "0.1.1") < 0, "0.1.0 < 0.1.1 failed");
+	CHECK(UpdateChecker::compareSemver("0.1.9", "0.2.0") < 0, "0.1.9 < 0.2.0 failed");
+	CHECK(UpdateChecker::compareSemver("0.2.0", "1.0.0") < 0, "0.2.0 < 1.0.0 failed");
+	CHECK(UpdateChecker::compareSemver("v1.2.3", "1.2.3") == 0, "v1.2.3 == 1.2.3 failed");
+	CHECK(UpdateChecker::compareSemver("0.2.0-beta.1", "0.2.0") < 0, "prerelease < stable failed");
+	CHECK(UpdateChecker::compareSemver("0.2.0", "0.1.9") > 0, "0.2.0 > 0.1.9 failed");
+
+	// 2. Startup popup dismissal semantics
+	CHECK(UpdateChecker::shouldPromptOnStartup("0.1.0", "0.2.0", ""),
+	      "Should prompt for newer version when nothing dismissed");
+	CHECK(!UpdateChecker::shouldPromptOnStartup("0.1.0", "0.2.0", "0.2.0"),
+	      "Must NOT prompt on startup once user dismissed 0.2.0");
+	CHECK(!UpdateChecker::shouldPromptOnStartup("0.1.0", "0.2.0", "v0.2.0"),
+	      "Dismiss check must ignore leading v");
+	CHECK(UpdateChecker::shouldPromptOnStartup("0.1.0", "0.2.1", "0.2.0"),
+	      "Must prompt again when an even newer version (0.2.1) ships");
+	CHECK(!UpdateChecker::shouldPromptOnStartup("0.2.0", "0.2.0", ""),
+	      "Must NOT prompt when already on latest version");
+	CHECK(!UpdateChecker::shouldPromptOnStartup("0.3.0", "0.2.0", ""),
+	      "Must NOT prompt when ahead of latest release");
+
+	// 3. GitHub Releases API JSON parsing
+	const std::string mockReleaseJson = R"({
+		"tag_name": "v0.2.0",
+		"name": "Moonlight OBS v0.2.0",
+		"draft": false,
+		"body": "### What's New\n- Auto-updater\n- Faster AV1 zero-copy",
+		"html_url": "https://github.com/Paragon-Tweaks/moonlight-obs/releases/tag/v0.2.0",
+		"assets": [
+			{
+				"name": "SHA256SUMS.txt",
+				"size": 256,
+				"browser_download_url": "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.2.0/SHA256SUMS.txt"
+			},
+			{
+				"name": "moonlight-obs-0.2.0-windows-x64.zip",
+				"size": 1200000,
+				"browser_download_url": "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.2.0/moonlight-obs-0.2.0-windows-x64.zip"
+			},
+			{
+				"name": "MoonlightOBS-Setup-0.2.0.exe",
+				"size": 2500000,
+				"browser_download_url": "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.2.0/MoonlightOBS-Setup-0.2.0.exe"
+			}
+		]
+	})";
+	ReleaseInfo info;
+	CHECK(UpdateChecker::parseGitHubReleaseJson(mockReleaseJson, info), "parseGitHubReleaseJson failed");
+	CHECK(info.version == "0.2.0", "Parsed version mismatch");
+	CHECK(info.installerFileName == "MoonlightOBS-Setup-0.2.0.exe", "Did not pick .exe installer asset");
+	CHECK(info.installerSize == 2500000, "Installer size mismatch");
+	CHECK(info.htmlUrl.find("/releases/tag/v0.2.0") != std::string::npos, "htmlUrl mismatch");
+
+	// Draft release must be rejected
+	ReleaseInfo draftInfo;
+	CHECK(!UpdateChecker::parseGitHubReleaseJson(R"({"tag_name":"v9.9.9","draft":true})", draftInfo),
+	      "Draft release should not be accepted");
+
+	// 4. Persistence of autoCheckUpdates and dismissedUpdateVersion in PluginConfig
+	auto tmpCfg = std::filesystem::temp_directory_path() / "moonlight-obs-test-updater-config.json";
+	std::error_code ec;
+	std::filesystem::remove(tmpCfg, ec);
+	CHECK(PluginConfig::instance().loadFromFile(tmpCfg.string()), "Failed to load fresh updater config");
+	CHECK(PluginConfig::instance().autoCheckUpdates(), "autoCheckUpdates should default to true");
+	CHECK(PluginConfig::instance().dismissedUpdateVersion().empty(), "dismissedUpdateVersion should default empty");
+	PluginConfig::instance().setAutoCheckUpdates(false);
+	PluginConfig::instance().setDismissedUpdateVersion("0.2.0");
+
+	CHECK(PluginConfig::instance().loadFromFile(tmpCfg.string()), "Failed to reload updater config");
+	CHECK(!PluginConfig::instance().autoCheckUpdates(), "autoCheckUpdates=false did not persist");
+	CHECK(PluginConfig::instance().dismissedUpdateVersion() == "0.2.0", "dismissedUpdateVersion did not persist");
+	std::filesystem::remove(tmpCfg, ec);
+
+	std::cout << "[PASS] testUpdateChecker (semver + dismiss semantics + GitHub JSON + config persistence)"
+		  << std::endl;
+	return true;
+}
+
 } // namespace
 
 int main()
@@ -647,6 +734,7 @@ int main()
 	ok = ok && testLoopbackPairingAndHttps();
 	ok = ok && testDecoders();
 	ok = ok && testD3D11ZeroCopyInterop();
+	ok = ok && testUpdateChecker();
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
 		return 1;

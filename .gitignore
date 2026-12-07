@@ -3,15 +3,18 @@
 
 # Except for default project files
 !/.github
+!/assets
 !/build-aux
 !/cmake
 !/data
 !/deps
+!/installer
 !/scripts
 !/src
 !/tests
 !.clang-format
 !.gersemirc
+!.gitattributes
 !.gitignore
 !.gitmodules
 !buildspec.json

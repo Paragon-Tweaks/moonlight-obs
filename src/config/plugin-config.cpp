@@ -100,6 +100,8 @@ bool PluginConfig::loadFromFile(const std::string &filePath)
 	uniqueId_.clear();
 	clientCertPem_.clear();
 	clientKeyPem_.clear();
+	autoCheckUpdates_ = true;
+	dismissedUpdateVersion_.clear();
 	hosts_.clear();
 
 	std::error_code ec;
@@ -127,6 +129,8 @@ bool PluginConfig::loadFromFile(const std::string &filePath)
 		uniqueId_ = root.value("uniqueId", "");
 		clientCertPem_ = root.value("clientCertPem", "");
 		clientKeyPem_ = root.value("clientKeyPem", "");
+		autoCheckUpdates_ = root.value("autoCheckUpdates", true);
+		dismissedUpdateVersion_ = root.value("dismissedUpdateVersion", "");
 
 		if (root.contains("hosts") && root["hosts"].is_array()) {
 			for (const auto &hj : root["hosts"]) {
@@ -166,6 +170,8 @@ bool PluginConfig::saveLocked() const
 	root["uniqueId"] = uniqueId_;
 	root["clientCertPem"] = clientCertPem_;
 	root["clientKeyPem"] = clientKeyPem_;
+	root["autoCheckUpdates"] = autoCheckUpdates_;
+	root["dismissedUpdateVersion"] = dismissedUpdateVersion_;
 
 	json hostsArr = json::array();
 	for (const auto &h : hosts_) {
@@ -245,6 +251,36 @@ void PluginConfig::setIdentity(const std::string &uniqueId, const std::string &c
 	clientCertPem_ = certPem;
 	clientKeyPem_ = keyPem;
 	saveLocked();
+}
+
+bool PluginConfig::autoCheckUpdates() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return autoCheckUpdates_;
+}
+
+void PluginConfig::setAutoCheckUpdates(bool enabled)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (autoCheckUpdates_ != enabled) {
+		autoCheckUpdates_ = enabled;
+		saveLocked();
+	}
+}
+
+std::string PluginConfig::dismissedUpdateVersion() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return dismissedUpdateVersion_;
+}
+
+void PluginConfig::setDismissedUpdateVersion(const std::string &version)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (dismissedUpdateVersion_ != version) {
+		dismissedUpdateVersion_ = version;
+		saveLocked();
+	}
 }
 
 std::vector<PairedHost> PluginConfig::hosts() const

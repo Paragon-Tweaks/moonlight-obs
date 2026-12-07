@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <string>
 
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -39,6 +40,7 @@ private:
 	void onRemoveSelectedClicked();
 	void onScanNowClicked();
 	void onClientNameEdited();
+	void onCheckUpdatesClicked();
 
 	void runPairingFlow(const std::string &address, uint16_t httpPort, const std::string &manualAddress);
 	std::string selectedPairedUuid() const;
@@ -49,6 +51,8 @@ private:
 	QPushButton *wolBtn_ = nullptr;
 	QPushButton *removeBtn_ = nullptr;
 	QPushButton *pairDiscBtn_ = nullptr;
+	QPushButton *checkUpdatesBtn_ = nullptr;
+	QCheckBox *autoUpdateCheck_ = nullptr;
 	QLineEdit *manualHostEdit_ = nullptr;
 	QLineEdit *clientNameEdit_ = nullptr;
 	QLabel *statusBanner_ = nullptr;

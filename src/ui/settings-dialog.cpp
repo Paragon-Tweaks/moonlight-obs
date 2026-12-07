@@ -14,7 +14,11 @@
 #include "network/host-discovery.hpp"
 #include "network/nv-http.hpp"
 #include "pair-dialog.hpp"
+#include "plugin-support.h"
+#include "update-dialog.hpp"
+#include "update/update-checker.hpp"
 
+#include <QCheckBox>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -182,7 +186,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	discLayout->addLayout(discBtns);
 	root->addWidget(discGroup);
 
-	// 3. Client Identity Info
+	// 3. Client Identity & Updates
 	auto *idRow = new QHBoxLayout();
 	idRow->addWidget(new QLabel("Client Name:", this));
 	clientNameEdit_ = new QLineEdit(QString::fromStdString(PluginConfig::instance().clientName()), this);
@@ -190,13 +194,28 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	idRow->addWidget(clientNameEdit_, 1);
 	root->addLayout(idRow);
 
+	auto *updateRow = new QHBoxLayout();
+	autoUpdateCheck_ = new QCheckBox("Check for updates on OBS startup", this);
+	autoUpdateCheck_->setChecked(PluginConfig::instance().autoCheckUpdates());
+	connect(autoUpdateCheck_, &QCheckBox::toggled, this,
+		[](bool checked) { PluginConfig::instance().setAutoCheckUpdates(checked); });
+	updateRow->addWidget(autoUpdateCheck_);
+	updateRow->addStretch();
+	checkUpdatesBtn_ = new QPushButton("Check for Updates", this);
+	connect(checkUpdatesBtn_, &QPushButton::clicked, this, &SettingsDialog::onCheckUpdatesClicked);
+	updateRow->addWidget(checkUpdatesBtn_);
+	root->addLayout(updateRow);
+
 	statusBanner_ = new QLabel("", this);
 	statusBanner_->setWordWrap(true);
 	root->addWidget(statusBanner_);
 
 	auto *footer = new QHBoxLayout();
 	auto *uidLabel = new QLabel(
-		QString("Client ID: %1").arg(QString::fromStdString(IdentityManager::instance().uniqueId())), this);
+		QString("v%1  •  Paragon Tweaks  •  Client ID: %2")
+			.arg(QString::fromUtf8(PLUGIN_VERSION),
+			     QString::fromStdString(IdentityManager::instance().uniqueId())),
+		this);
 	uidLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
 	uidLabel->setStyleSheet("color: #9aa0a6;");
 	footer->addWidget(uidLabel);
@@ -462,6 +481,58 @@ void SettingsDialog::onScanNowClicked()
 void SettingsDialog::onClientNameEdited()
 {
 	PluginConfig::instance().setClientName(clientNameEdit_->text().toStdString());
+}
+
+void SettingsDialog::onCheckUpdatesClicked()
+{
+	if (!checkUpdatesBtn_ || !checkUpdatesBtn_->isEnabled()) {
+		return;
+	}
+	checkUpdatesBtn_->setEnabled(false);
+	checkUpdatesBtn_->setText("Checking...");
+	statusBanner_->setText("Checking GitHub Releases for updates...");
+
+	QPointer<SettingsDialog> guard(this);
+	std::thread([guard]() {
+		UpdateCheckResult res = UpdateChecker::checkForUpdates(PLUGIN_VERSION);
+		if (!guard) {
+			return;
+		}
+		QMetaObject::invokeMethod(
+			guard.data(),
+			[guard, res]() {
+				if (!guard) {
+					return;
+				}
+				if (guard->checkUpdatesBtn_) {
+					guard->checkUpdatesBtn_->setEnabled(true);
+					guard->checkUpdatesBtn_->setText("Check for Updates");
+				}
+				if (res.status == UpdateCheckStatus::UpdateAvailable) {
+					if (guard->statusBanner_) {
+						guard->statusBanner_->setText(
+							QString("Update available: v%1 (installed: v%2).")
+								.arg(QString::fromStdString(res.latest.version),
+								     QString::fromUtf8(PLUGIN_VERSION)));
+					}
+					UpdateDialog dlg(PLUGIN_VERSION, res.latest, false, guard.data());
+					dlg.exec();
+				} else if (res.status == UpdateCheckStatus::UpToDate) {
+					if (guard->statusBanner_) {
+						guard->statusBanner_->setText(
+							QString("You're up to date! Moonlight OBS v%1 is the latest release.")
+								.arg(QString::fromUtf8(PLUGIN_VERSION)));
+					}
+				} else {
+					if (guard->statusBanner_) {
+						guard->statusBanner_->setText(
+							QString("Update check failed: %1")
+								.arg(QString::fromStdString(res.errorMessage)));
+					}
+				}
+			},
+			Qt::QueuedConnection);
+	}).detach();
 }
 
 } // namespace moonlight_obs

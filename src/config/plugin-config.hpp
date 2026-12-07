@@ -54,6 +54,12 @@ public:
 	std::string clientKeyPem() const;
 	void setIdentity(const std::string &uniqueId, const std::string &certPem, const std::string &keyPem);
 
+	// Update checker preferences
+	bool autoCheckUpdates() const;
+	void setAutoCheckUpdates(bool enabled);
+	std::string dismissedUpdateVersion() const;
+	void setDismissedUpdateVersion(const std::string &version);
+
 	// Paired hosts management
 	std::vector<PairedHost> hosts() const;
 	std::optional<PairedHost> findHostByUuid(const std::string &uuid) const;
@@ -78,6 +84,8 @@ private:
 	std::string uniqueId_;
 	std::string clientCertPem_;
 	std::string clientKeyPem_;
+	bool autoCheckUpdates_ = true;
+	std::string dismissedUpdateVersion_;
 	std::vector<PairedHost> hosts_;
 };
 

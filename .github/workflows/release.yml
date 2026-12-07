@@ -1,0 +1,87 @@
+name: Build, Test & Package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_draft_release:
+        description: "Create an unsigned draft GitHub Release from buildspec.json version"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 (Build, Test, Package)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache OBS dependencies (.deps)
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: obs-deps-win64-${{ hashFiles('buildspec.json') }}
+
+      - name: Configure CMake (windows-x64)
+        shell: pwsh
+        run: cmake --preset windows-x64
+
+      - name: Build plugin & verification suite (RelWithDebInfo)
+        shell: pwsh
+        run: cmake --build --preset windows-x64 --config RelWithDebInfo --parallel
+
+      - name: Run automated verification suite
+        shell: pwsh
+        run: |
+          $depsBins = @(Get-ChildItem -Path ".deps\obs-deps-*\bin" -Directory -ErrorAction SilentlyContinue)
+          if ($depsBins.Count -gt 0) {
+            $env:PATH = (($depsBins | ForEach-Object { $_.FullName }) -join ";") + ";" + $env:PATH
+          }
+          .\build_x64\RelWithDebInfo\moonlight-obs-tests.exe
+
+      - name: Install Inno Setup 6 (for manual packaging)
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Package unsigned installer & portable zip
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: .\scripts\build-release.ps1 -Unsigned -NoPublish -AllowDirty -SkipTests
+
+      - name: Upload unsigned dist artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: moonlight-obs-windows-x64-unsigned
+          path: |
+            dist/MoonlightOBS-Setup-*.exe
+            dist/moonlight-obs-*-windows-x64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create unsigned draft GitHub Release (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_draft_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content buildspec.json -Raw | ConvertFrom-Json).version
+          $tag = "v$ver"
+          gh release create $tag `
+            dist/MoonlightOBS-Setup-$ver.exe `
+            dist/moonlight-obs-$ver-windows-x64.zip `
+            dist/SHA256SUMS.txt `
+            --title "Moonlight OBS $tag" `
+            --generate-notes `
+            --draft

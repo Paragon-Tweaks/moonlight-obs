@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest an improvement or new capability for Moonlight OBS
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that would make dual-PC streaming with Moonlight OBS faster or smoother? Share it below.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or dual-PC limitation are you trying to solve?
+      placeholder: "When streaming at..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it behave in OBS Studio or Moonlight Settings?
+      placeholder: "Add an option in..."
+    validations:
+      required: true
