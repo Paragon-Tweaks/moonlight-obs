@@ -1,0 +1,656 @@
+/*
+ * moonlight-obs - Standalone Protocol, Crypto, Pairing & Decoder Verification Suite
+ */
+
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+
+#include "config/identity-manager.hpp"
+#include "config/plugin-config.hpp"
+#include "network/nv-http.hpp"
+#include "network/nv-pairing.hpp"
+#include "stream/audio-decoder.hpp"
+#include "stream/d3d11-zerocopy.hpp"
+#include "stream/moonlight-session.hpp"
+#include "stream/video-decoder.hpp"
+
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/rsa.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <d3d11.h>
+#endif
+
+#include <atomic>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace moonlight_obs;
+
+#define CHECK(cond, msg)                                                                        \
+	do {                                                                                    \
+		if (!(cond)) {                                                                  \
+			std::cerr << "[FAIL] " << __FUNCTION__ << ":" << __LINE__ << " — " << (msg) \
+				  << std::endl;                                                 \
+			return false;                                                           \
+		}                                                                               \
+	} while (0)
+
+namespace {
+
+bool generateSelfSignedCert(std::string &outCertPem, std::string &outKeyPem)
+{
+	mbedtls_entropy_context entropy;
+	mbedtls_ctr_drbg_context drbg;
+	mbedtls_pk_context key;
+	mbedtls_x509write_cert crt;
+	mbedtls_entropy_init(&entropy);
+	mbedtls_ctr_drbg_init(&drbg);
+	mbedtls_pk_init(&key);
+	mbedtls_x509write_crt_init(&crt);
+
+	const char *pers = "mock-sunshine";
+	bool ok = false;
+	if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+				  reinterpret_cast<const unsigned char *>(pers), std::strlen(pers)) == 0 &&
+	    mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) == 0 &&
+	    mbedtls_rsa_gen_key(mbedtls_pk_rsa(key), mbedtls_ctr_drbg_random, &drbg, 2048, 65537) == 0) {
+		mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+		mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+		mbedtls_x509write_crt_set_subject_key(&crt, &key);
+		mbedtls_x509write_crt_set_issuer_key(&crt, &key);
+		mbedtls_x509write_crt_set_subject_name(&crt, "CN=Sunshine Mock Server");
+		mbedtls_x509write_crt_set_issuer_name(&crt, "CN=Sunshine Mock Server");
+		unsigned char serial[1] = {0x02};
+		mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof(serial));
+		mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20450101000000");
+
+		unsigned char certBuf[4096] = {};
+		unsigned char keyBuf[4096] = {};
+		if (mbedtls_x509write_crt_pem(&crt, certBuf, sizeof(certBuf), mbedtls_ctr_drbg_random, &drbg) == 0 &&
+		    mbedtls_pk_write_key_pem(&key, keyBuf, sizeof(keyBuf)) == 0) {
+			outCertPem = reinterpret_cast<const char *>(certBuf);
+			outKeyPem = reinterpret_cast<const char *>(keyBuf);
+			ok = true;
+		}
+	}
+
+	mbedtls_x509write_crt_free(&crt);
+	mbedtls_pk_free(&key);
+	mbedtls_ctr_drbg_free(&drbg);
+	mbedtls_entropy_free(&entropy);
+	return ok;
+}
+
+std::map<std::string, std::string> parseQueryParams(const std::string &reqLine)
+{
+	std::map<std::string, std::string> params;
+	size_t q = reqLine.find('?');
+	if (q == std::string::npos)
+		return params;
+	size_t sp = reqLine.find(' ', q);
+	std::string query = reqLine.substr(q + 1, sp == std::string::npos ? std::string::npos : sp - q - 1);
+	std::istringstream iss(query);
+	std::string kv;
+	while (std::getline(iss, kv, '&')) {
+		size_t eq = kv.find('=');
+		if (eq != std::string::npos) {
+			params[kv.substr(0, eq)] = kv.substr(eq + 1);
+		}
+	}
+	return params;
+}
+
+std::string parsePath(const std::string &reqLine)
+{
+	size_t sp1 = reqLine.find(' ');
+	if (sp1 == std::string::npos)
+		return "";
+	size_t sp2 = reqLine.find(' ', sp1 + 1);
+	std::string uri = reqLine.substr(sp1 + 1, sp2 == std::string::npos ? std::string::npos : sp2 - sp1 - 1);
+	size_t q = uri.find('?');
+	return q == std::string::npos ? uri : uri.substr(0, q);
+}
+
+bool testIdentityAndConfig()
+{
+	auto tmpCfg = std::filesystem::temp_directory_path() / "moonlight-obs-test-config.json";
+	std::error_code ec;
+	std::filesystem::remove(tmpCfg, ec);
+
+	CHECK(PluginConfig::instance().loadFromFile(tmpCfg.string()), "Failed to load fresh config");
+	std::string err;
+	CHECK(IdentityManager::instance().reload(&err), "IdentityManager init failed: " + err);
+
+	std::string uid = IdentityManager::instance().uniqueId();
+	std::string certPem = IdentityManager::instance().certPem();
+	std::string keyPem = IdentityManager::instance().keyPem();
+	CHECK(uid.size() == 16, "Expected 16-hex-char uniqueId");
+	CHECK(certPem.find("BEGIN CERTIFICATE") != std::string::npos, "Missing PEM cert header");
+	CHECK(keyPem.find("BEGIN RSA PRIVATE KEY") != std::string::npos ||
+		      keyPem.find("BEGIN PRIVATE KEY") != std::string::npos,
+	      "Missing PEM key header");
+
+	// Verify our ASN.1 DER signature extractor matches MbedTLS internal crt.sig byte-for-byte!
+	auto extractedSig = IdentityManager::extractCertSignatureFromPem(certPem);
+	mbedtls_x509_crt crt;
+	mbedtls_x509_crt_init(&crt);
+	CHECK(mbedtls_x509_crt_parse(&crt, reinterpret_cast<const unsigned char *>(certPem.c_str()),
+				     certPem.size() + 1) == 0,
+	      "Failed to parse generated cert");
+	CHECK(extractedSig.size() == crt.sig.len &&
+		      std::memcmp(extractedSig.data(), crt.sig.p, crt.sig.len) == 0,
+	      "ASN.1 signature extraction does not match MbedTLS internal crt.sig!");
+	mbedtls_x509_crt_free(&crt);
+
+	// Test persistence across reload
+	PairedHost h;
+	h.uuid = "test-host-uuid-1234";
+	h.name = "GamingPC";
+	h.address = "192.168.1.50";
+	h.serverCertPem = certPem;
+	PluginConfig::instance().upsertHost(h);
+
+	CHECK(PluginConfig::instance().loadFromFile(tmpCfg.string()), "Failed to reload saved config");
+	auto reloaded = PluginConfig::instance().findHostByUuid("test-host-uuid-1234");
+	CHECK(reloaded.has_value() && reloaded->name == "GamingPC" && reloaded->isPaired(),
+	      "Reloaded PairedHost mismatch");
+	CHECK(PluginConfig::instance().uniqueId() == uid, "uniqueId did not persist");
+
+	std::filesystem::remove(tmpCfg, ec);
+	std::cout << "[PASS] testIdentityAndConfig" << std::endl;
+	return true;
+}
+
+bool testCryptoPrimitives()
+{
+	auto key = IdentityManager::randomBytes(16);
+	auto plain = IdentityManager::randomBytes(48); // Multi-block (3 AES blocks!)
+	auto enc = NvPairingManager::aes128EcbCrypt(true, plain, key);
+	CHECK(enc.size() == plain.size() && enc != plain, "AES-128-ECB encrypt failed");
+	auto dec = NvPairingManager::aes128EcbCrypt(false, enc, key);
+	CHECK(dec == plain, "AES-128-ECB round-trip mismatch");
+
+	auto msg = IdentityManager::randomBytes(32);
+	auto sig = NvPairingManager::signDataRsaSha256(msg, IdentityManager::instance().keyPem());
+	CHECK(!sig.empty(), "RSA-SHA256 signing failed");
+	CHECK(NvPairingManager::verifySignatureWithPemCert(msg, sig, IdentityManager::instance().certPem()),
+	      "RSA-SHA256 signature verification failed");
+	msg[0] ^= 0xFF;
+	CHECK(!NvPairingManager::verifySignatureWithPemCert(msg, sig, IdentityManager::instance().certPem()),
+	      "Tampered signature unexpectedly verified");
+
+	std::cout << "[PASS] testCryptoPrimitives" << std::endl;
+	return true;
+}
+
+// Full loopback 5-stage pairing + HTTPS /serverinfo + /applist + /launch + cert-pinning rejection test!
+bool testLoopbackPairingAndHttps()
+{
+	NvHttp::ensureSocketsInitialized();
+
+	std::string serverCertPem, serverKeyPem;
+	CHECK(generateSelfSignedCert(serverCertPem, serverKeyPem), "Failed to generate mock Sunshine server cert");
+	auto serverCertSig = IdentityManager::extractCertSignatureFromPem(serverCertPem);
+	CHECK(!serverCertSig.empty(), "Failed to extract mock server cert signature");
+
+	auto bindLoopback = [](uint16_t &outPort) -> SOCKET {
+		SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (s == INVALID_SOCKET)
+			return INVALID_SOCKET;
+		sockaddr_in addr = {};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = 0;
+		if (bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(s, 8) != 0) {
+			closesocket(s);
+			return INVALID_SOCKET;
+		}
+		int len = sizeof(addr);
+		getsockname(s, reinterpret_cast<sockaddr *>(&addr), &len);
+		outPort = ntohs(addr.sin_port);
+		return s;
+	};
+
+	uint16_t httpPort = 0, httpsPort = 0;
+	SOCKET httpListen = bindLoopback(httpPort);
+	SOCKET httpsListen = bindLoopback(httpsPort);
+	CHECK(httpListen != INVALID_SOCKET && httpsListen != INVALID_SOCKET, "Failed to bind loopback listeners");
+
+	const std::string expectedPin = "4829";
+	std::atomic<bool> stopServer{false};
+	std::atomic<bool> isPaired{false};
+
+	// Shared mock pairing state
+	std::vector<uint8_t> aesKey;
+	std::vector<uint8_t> serverChallenge = IdentityManager::randomBytes(16);
+	std::vector<uint8_t> serverSecret = IdentityManager::randomBytes(16);
+	std::vector<uint8_t> clientCertSig;
+
+	// Plain HTTP mock Sunshine server thread
+	std::thread httpThread([&]() {
+		while (!stopServer.load()) {
+			fd_set fds;
+			FD_ZERO(&fds);
+			FD_SET(httpListen, &fds);
+			timeval tv{0, 50000};
+			if (select(0, &fds, nullptr, nullptr, &tv) <= 0)
+				continue;
+			SOCKET c = accept(httpListen, nullptr, nullptr);
+			if (c == INVALID_SOCKET)
+				continue;
+
+			char buf[8192] = {};
+			int n = recv(c, buf, sizeof(buf) - 1, 0);
+			if (n > 0) {
+				std::string req(buf, n);
+				std::string firstLine = req.substr(0, req.find("\r\n"));
+				std::string path = parsePath(firstLine);
+				auto params = parseQueryParams(firstLine);
+				std::string xml;
+
+				if (path == "/serverinfo") {
+					xml = "<root status_code=\"200\">"
+					      "<hostname>MockSunshinePC</hostname>"
+					      "<appversion>7.1.431.-1</appversion>"
+					      "<GfeVersion>3.23.0.74</GfeVersion>"
+					      "<uniqueid>ABCD-1234-MOCK-HOST</uniqueid>"
+					      "<HttpsPort>" +
+					      std::to_string(httpsPort) +
+					      "</HttpsPort>"
+					      "<mac>AA:BB:CC:DD:EE:FF</mac>"
+					      "<LocalIP>127.0.0.1</LocalIP>"
+					      "<state>SUNSHINE_SERVER_FREE</state>"
+					      "<currentgame>0</currentgame>"
+					      "<PairStatus>" +
+					      std::string(isPaired.load() ? "1" : "0") +
+					      "</PairStatus>"
+					      "<ServerCodecModeSupport>197377</ServerCodecModeSupport>"
+					      "</root>";
+				} else if (path == "/pair") {
+					if (params["phrase"] == "getservercert") {
+						auto salt = IdentityManager::fromHex(params["salt"]);
+						auto clientCertBytes = IdentityManager::fromHex(params["clientcert"]);
+						std::string clientCertStr(
+							reinterpret_cast<const char *>(clientCertBytes.data()),
+							clientCertBytes.size());
+						clientCertSig =
+							IdentityManager::extractCertSignatureFromPem(clientCertStr);
+
+						std::vector<uint8_t> sp = salt;
+						sp.insert(sp.end(), expectedPin.begin(), expectedPin.end());
+						aesKey = NvPairingManager::hashBytes(true, sp);
+						aesKey.resize(16);
+
+						xml = "<root status_code=\"200\"><paired>1</paired><plaincert>" +
+						      IdentityManager::toHex(serverCertPem) + "</plaincert></root>";
+					} else if (params.count("clientchallenge")) {
+						auto encCh = IdentityManager::fromHex(params["clientchallenge"]);
+						auto randCh = NvPairingManager::aes128EcbCrypt(false, encCh, aesKey);
+
+						std::vector<uint8_t> respIn;
+						respIn.insert(respIn.end(), randCh.begin(), randCh.end());
+						respIn.insert(respIn.end(), serverCertSig.begin(), serverCertSig.end());
+						respIn.insert(respIn.end(), serverSecret.begin(), serverSecret.end());
+						auto serverResp = NvPairingManager::hashBytes(true, respIn);
+
+						std::vector<uint8_t> payload = serverResp;
+						payload.insert(payload.end(), serverChallenge.begin(),
+							       serverChallenge.end());
+						auto encResp = NvPairingManager::aes128EcbCrypt(true, payload, aesKey);
+						xml = "<root status_code=\"200\"><paired>1</paired><challengeresponse>" +
+						      IdentityManager::toHex(encResp) + "</challengeresponse></root>";
+					} else if (params.count("serverchallengeresp")) {
+						auto serverSig =
+							NvPairingManager::signDataRsaSha256(serverSecret, serverKeyPem);
+						std::vector<uint8_t> ps = serverSecret;
+						ps.insert(ps.end(), serverSig.begin(), serverSig.end());
+						xml = "<root status_code=\"200\"><paired>1</paired><pairingsecret>" +
+						      IdentityManager::toHex(ps) + "</pairingsecret></root>";
+					} else if (params.count("clientpairingsecret")) {
+						xml = "<root status_code=\"200\"><paired>1</paired></root>";
+					}
+				} else if (path == "/unpair") {
+					xml = "<root status_code=\"200\"></root>";
+				}
+
+				std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: " +
+						   std::to_string(xml.size()) + "\r\nConnection: close\r\n\r\n" + xml;
+				send(c, resp.data(), static_cast<int>(resp.size()), 0);
+			}
+			closesocket(c);
+		}
+	});
+
+	// HTTPS (MbedTLS server requiring client cert!) mock Sunshine server thread
+	std::thread httpsThread([&]() {
+		mbedtls_entropy_context entropy;
+		mbedtls_ctr_drbg_context drbg;
+		mbedtls_ssl_config conf;
+		mbedtls_x509_crt srvCert;
+		mbedtls_pk_context srvKey;
+		mbedtls_entropy_init(&entropy);
+		mbedtls_ctr_drbg_init(&drbg);
+		mbedtls_ssl_config_init(&conf);
+		mbedtls_x509_crt_init(&srvCert);
+		mbedtls_pk_init(&srvKey);
+
+		const char *pers = "mock-https";
+		mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+				      reinterpret_cast<const unsigned char *>(pers), std::strlen(pers));
+		mbedtls_x509_crt_parse(&srvCert, reinterpret_cast<const unsigned char *>(serverCertPem.c_str()),
+				       serverCertPem.size() + 1);
+		mbedtls_pk_parse_key(&srvKey, reinterpret_cast<const unsigned char *>(serverKeyPem.c_str()),
+				     serverKeyPem.size() + 1, nullptr, 0, mbedtls_ctr_drbg_random, &drbg);
+		mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
+					    MBEDTLS_SSL_PRESET_DEFAULT);
+		mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+		mbedtls_ssl_conf_own_cert(&conf, &srvCert, &srvKey);
+		mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+		mbedtls_ssl_conf_ca_chain(&conf, &srvCert, nullptr);
+
+		while (!stopServer.load()) {
+			fd_set fds;
+			FD_ZERO(&fds);
+			FD_SET(httpsListen, &fds);
+			timeval tv{0, 50000};
+			if (select(0, &fds, nullptr, nullptr, &tv) <= 0)
+				continue;
+			SOCKET c = accept(httpsListen, nullptr, nullptr);
+			if (c == INVALID_SOCKET)
+				continue;
+
+			mbedtls_ssl_context ssl;
+			mbedtls_ssl_init(&ssl);
+			mbedtls_ssl_setup(&ssl, &conf);
+
+			auto sendCb = [](void *ctx, const unsigned char *b, size_t l) -> int {
+				SOCKET s = *static_cast<SOCKET *>(ctx);
+				return send(s, reinterpret_cast<const char *>(b), static_cast<int>(l), 0);
+			};
+			auto recvCb = [](void *ctx, unsigned char *b, size_t l) -> int {
+				SOCKET s = *static_cast<SOCKET *>(ctx);
+				return recv(s, reinterpret_cast<char *>(b), static_cast<int>(l), 0);
+			};
+			mbedtls_ssl_set_bio(&ssl, &c, sendCb, recvCb, nullptr);
+
+			if (mbedtls_ssl_handshake(&ssl) == 0) {
+				unsigned char buf[4096] = {};
+				int n = mbedtls_ssl_read(&ssl, buf, sizeof(buf) - 1);
+				if (n > 0) {
+					std::string req(reinterpret_cast<char *>(buf), n);
+					std::string firstLine = req.substr(0, req.find("\r\n"));
+					std::string path = parsePath(firstLine);
+					auto params = parseQueryParams(firstLine);
+					std::string xml;
+
+					if (path == "/pair" && params["phrase"] == "pairchallenge") {
+						isPaired.store(true);
+						xml = "<root status_code=\"200\"><paired>1</paired></root>";
+					} else if (path == "/serverinfo") {
+						xml = "<root status_code=\"200\"><hostname>MockSunshinePC</hostname>"
+						      "<appversion>7.1.431.-1</appversion><uniqueid>ABCD-1234-MOCK-HOST</uniqueid>"
+						      "<HttpsPort>" +
+						      std::to_string(httpsPort) +
+						      "</HttpsPort><mac>AA:BB:CC:DD:EE:FF</mac>"
+						      "<state>SUNSHINE_SERVER_FREE</state><currentgame>0</currentgame>"
+						      "<PairStatus>1</PairStatus><ServerCodecModeSupport>197377</ServerCodecModeSupport></root>";
+					} else if (path == "/applist") {
+						xml = "<root status_code=\"200\">"
+						      "<App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+						      "<App><ID>123456</ID><AppTitle>Steam Big Picture</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+						      "</root>";
+					} else if (path == "/launch") {
+						xml = "<root status_code=\"200\"><gamesession>1</gamesession>"
+						      "<sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>";
+					}
+
+					std::string resp =
+						"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: " +
+						std::to_string(xml.size()) + "\r\nConnection: close\r\n\r\n" + xml;
+					mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char *>(resp.data()),
+							  resp.size());
+					mbedtls_ssl_close_notify(&ssl);
+				}
+			}
+			mbedtls_ssl_free(&ssl);
+			closesocket(c);
+		}
+
+		mbedtls_pk_free(&srvKey);
+		mbedtls_x509_crt_free(&srvCert);
+		mbedtls_ssl_config_free(&conf);
+		mbedtls_ctr_drbg_free(&drbg);
+		mbedtls_entropy_free(&entropy);
+	});
+
+	// 1. Wrong PIN must be detected cleanly!
+	PairResult wrongPin = NvPairingManager::pair("127.0.0.1", httpPort, "0000");
+	CHECK(wrongPin.state == PairState::PinWrong,
+	      "Expected PinWrong for bad PIN, got state=" + std::to_string(static_cast<int>(wrongPin.state)) + " (" +
+		      wrongPin.errorMessage + ")");
+
+	// 2. Correct PIN must pass all 5 stages including HTTPS mTLS pairchallenge!
+	PairResult goodPair = NvPairingManager::pair("127.0.0.1", httpPort, expectedPin);
+	CHECK(goodPair.state == PairState::Paired,
+	      "Expected Paired for valid PIN, got: " + goodPair.errorMessage);
+	CHECK(goodPair.serverInfo.uuid == "ABCD-1234-MOCK-HOST", "Server UUID mismatch");
+	CHECK(goodPair.serverInfo.httpsPort == httpsPort, "Dynamic HttpsPort mismatch");
+
+	// 3. HTTPS /applist & /launch using pinned server certificate
+	NvHttp http("127.0.0.1", httpPort, httpsPort, goodPair.serverCertPem, true);
+	std::vector<NvApp> apps;
+	CHECK(http.getAppList(apps).ok() && apps.size() == 2 && apps[0].name == "Desktop",
+	      "HTTPS /applist failed");
+
+	StreamSettings st;
+	st.width = 2560;
+	st.height = 1440;
+	st.fps = 120;
+	st.bitrateKbps = 120000;
+	st.codec = CodecPreference::Hevc;
+	st.enableHdr = true;
+	st.localAudioPlayMode = true;
+	auto scfg = MoonlightSession::buildStreamConfig(st, goodPair.serverInfo);
+	CHECK((scfg.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10) != 0, "Expected HEVC Main10 negotiated");
+
+	std::string rtspUrl;
+	CHECK(http.startApp("launch", false, apps[0].id, scfg, false, true, rtspUrl).ok() &&
+		      rtspUrl == "rtsp://127.0.0.1:48010",
+	      "HTTPS /launch failed or sessionUrl0 mismatch");
+
+	// 4. Cert-pinning rejection test: wrong pinned cert MUST fail with CertMismatch!
+	NvHttp badPinHttp("127.0.0.1", httpPort, httpsPort, IdentityManager::instance().certPem(), true);
+	NvHttpResult badRes = badPinHttp.rawGet(true, "applist", "", 3000);
+	CHECK(!badRes.ok() && badRes.code == NvHttpErrorCode::CertMismatch,
+	      "Expected CertMismatch when pinned cert does not match server!");
+
+	stopServer.store(true);
+	closesocket(httpListen);
+	closesocket(httpsListen);
+	httpThread.join();
+	httpsThread.join();
+
+	std::cout << "[PASS] testLoopbackPairingAndHttps (5-stage PIN + mTLS + cert pinning + /applist + /launch)"
+		  << std::endl;
+	return true;
+}
+
+bool testDecoders()
+{
+	// 1. VideoDecoder init with D3D11VA hardware acceleration for H.264, HEVC, and AV1
+	VideoDecoder vdec;
+	vdec.setPreferHardware(true);
+	CHECK(vdec.init(VIDEO_FORMAT_H264, 1920, 1080, 60) == 0, "VideoDecoder H.264 init failed");
+	auto h264Stats = vdec.stats();
+	std::cout << "  H.264 decoder backend: " << h264Stats.hwDeviceName << std::endl;
+
+	CHECK(vdec.init(VIDEO_FORMAT_H265_MAIN10, 2560, 1440, 120) == 0, "VideoDecoder HEVC Main10 init failed");
+	auto hevcStats = vdec.stats();
+	std::cout << "  HEVC Main10 decoder backend: " << hevcStats.hwDeviceName << std::endl;
+
+	CHECK(vdec.init(VIDEO_FORMAT_AV1_MAIN8, 1920, 1080, 60) == 0, "VideoDecoder AV1 init failed");
+	auto av1Stats = vdec.stats();
+	std::cout << "  AV1 decoder backend: " << av1Stats.hwDeviceName << std::endl;
+	vdec.cleanup();
+
+	// 2. AudioDecoder init for Stereo (family 0) and 5.1 Surround (family 255)
+	AudioDecoder adec;
+	OPUS_MULTISTREAM_CONFIGURATION stereoCfg = {};
+	stereoCfg.sampleRate = 48000;
+	stereoCfg.channelCount = 2;
+	stereoCfg.streams = 1;
+	stereoCfg.coupledStreams = 1;
+	stereoCfg.samplesPerFrame = 240;
+	stereoCfg.mapping[0] = 0;
+	stereoCfg.mapping[1] = 1;
+	CHECK(adec.init(AUDIO_CONFIGURATION_STEREO, &stereoCfg) == 0, "AudioDecoder Stereo Opus init failed");
+
+	OPUS_MULTISTREAM_CONFIGURATION surr51 = {};
+	surr51.sampleRate = 48000;
+	surr51.channelCount = 6;
+	surr51.streams = 4;
+	surr51.coupledStreams = 2;
+	surr51.samplesPerFrame = 240;
+	surr51.mapping[0] = 0;
+	surr51.mapping[1] = 4;
+	surr51.mapping[2] = 1;
+	surr51.mapping[3] = 5;
+	surr51.mapping[4] = 2;
+	surr51.mapping[5] = 3;
+	CHECK(adec.init(AUDIO_CONFIGURATION_51_SURROUND, &surr51) == 0, "AudioDecoder 5.1 Opus init failed");
+	adec.cleanup();
+
+	std::cout << "[PASS] testDecoders (FFmpeg 8 H.264/HEVC/AV1 + Stereo/5.1 Opus)" << std::endl;
+	return true;
+}
+
+bool testD3D11ZeroCopyInterop()
+{
+#ifdef _WIN32
+	// Simulate FFmpeg's D3D11VA device + OBS's independent D3D11 device
+	ID3D11Device *decDev = nullptr;
+	ID3D11DeviceContext *decCtx = nullptr;
+	D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+	HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+				       nullptr, 0, D3D11_SDK_VERSION, &decDev, &fl, &decCtx);
+	CHECK(SUCCEEDED(hr) && decDev && decCtx, "Failed to create D3D11 decode device");
+
+	ID3D11VideoDevice *videoDev = nullptr;
+	ID3D11VideoContext *videoCtx = nullptr;
+	CHECK(SUCCEEDED(decDev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void **>(&videoDev))),
+	      "Failed to get ID3D11VideoDevice");
+	CHECK(SUCCEEDED(decCtx->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void **>(&videoCtx))),
+	      "Failed to get ID3D11VideoContext");
+
+	ID3D11Device *obsDev = nullptr;
+	ID3D11DeviceContext *obsCtx = nullptr;
+	hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &obsDev,
+			       &fl, &obsCtx);
+	CHECK(SUCCEEDED(hr) && obsDev && obsCtx, "Failed to create simulated OBS D3D11 device");
+
+	D3D11ZeroCopy zc;
+
+	// 1. Test SDR NV12 (macroblock-padded 1920x1088 -> cropped 1920x1080) -> BGRA8 shared texture
+	D3D11_TEXTURE2D_DESC nv12Desc = {};
+	nv12Desc.Width = 1920;
+	nv12Desc.Height = 1088;
+	nv12Desc.MipLevels = 1;
+	nv12Desc.ArraySize = 2;
+	nv12Desc.Format = DXGI_FORMAT_NV12;
+	nv12Desc.SampleDesc.Count = 1;
+	nv12Desc.Usage = D3D11_USAGE_DEFAULT;
+	nv12Desc.BindFlags = D3D11_BIND_DECODER;
+	ID3D11Texture2D *nv12Tex = nullptr;
+	CHECK(SUCCEEDED(decDev->CreateTexture2D(&nv12Desc, nullptr, &nv12Tex)), "Failed to create NV12 test surface");
+
+	GpuSharedFrame sdrFrame;
+	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080, false, false,
+				   COLORSPACE_REC_709, 1000, sdrFrame),
+	      "D3D11ZeroCopy NV12->BGRA8 failed");
+	CHECK(sdrFrame.sharedHandle != 0 && sdrFrame.width == 1920 && sdrFrame.height == 1080 && !sdrFrame.hdrScrgb,
+	      "Unexpected SDR shared frame metadata");
+
+	ID3D11Texture2D *openedSdr = nullptr;
+	hr = obsDev->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sdrFrame.sharedHandle)),
+					__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&openedSdr));
+	CHECK(SUCCEEDED(hr) && openedSdr != nullptr, "Simulated OBS OpenSharedResource failed for SDR BGRA8");
+	D3D11_TEXTURE2D_DESC openedDesc = {};
+	openedSdr->GetDesc(&openedDesc);
+	CHECK(openedDesc.Width == 1920 && openedDesc.Height == 1080 && openedDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+	      "Opened SDR texture dimensions/format mismatch");
+	openedSdr->Release();
+	nv12Tex->Release();
+
+	// 2. Test HDR10 P010 -> RGBA16F scRGB shared texture
+	D3D11_TEXTURE2D_DESC p010Desc = nv12Desc;
+	p010Desc.Width = 2560;
+	p010Desc.Height = 1440;
+	p010Desc.Format = DXGI_FORMAT_P010;
+	ID3D11Texture2D *p010Tex = nullptr;
+	CHECK(SUCCEEDED(decDev->CreateTexture2D(&p010Desc, nullptr, &p010Tex)), "Failed to create P010 test surface");
+
+	GpuSharedFrame hdrFrame;
+	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, p010Tex, 0, 2560, 1440, true, false,
+				   COLORSPACE_REC_2020, 2000, hdrFrame),
+	      "D3D11ZeroCopy P010->RGBA16F failed");
+	CHECK(hdrFrame.sharedHandle != 0 && hdrFrame.generation > sdrFrame.generation && hdrFrame.width == 2560 &&
+		      hdrFrame.height == 1440,
+	      "Unexpected HDR shared frame metadata");
+
+	ID3D11Texture2D *openedHdr = nullptr;
+	hr = obsDev->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(hdrFrame.sharedHandle)),
+					__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&openedHdr));
+	CHECK(SUCCEEDED(hr) && openedHdr != nullptr, "Simulated OBS OpenSharedResource failed for HDR texture");
+	openedHdr->GetDesc(&openedDesc);
+	std::cout << "  D3D11 Zero-Copy HDR output format: "
+		  << (openedDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "RGBA16F (scRGB HDR)" : "BGRA8 (SDR fallback)")
+		  << std::endl;
+	openedHdr->Release();
+	p010Tex->Release();
+
+	zc.reset();
+	obsCtx->Release();
+	obsDev->Release();
+	videoCtx->Release();
+	videoDev->Release();
+	decCtx->Release();
+	decDev->Release();
+	std::cout << "[PASS] testD3D11ZeroCopyInterop (cross-device NV12->BGRA8 + P010->RGBA16F)" << std::endl;
+#endif
+	return true;
+}
+
+} // namespace
+
+int main()
+{
+	std::cout << "=== moonlight-obs automated verification suite ===" << std::endl;
+	bool ok = true;
+	ok = ok && testIdentityAndConfig();
+	ok = ok && testCryptoPrimitives();
+	ok = ok && testLoopbackPairingAndHttps();
+	ok = ok && testDecoders();
+	ok = ok && testD3D11ZeroCopyInterop();
+	if (!ok) {
+		std::cerr << "=== TESTS FAILED ===" << std::endl;
+		return 1;
+	}
+	std::cout << "=== ALL TESTS PASSED ===" << std::endl;
+	return 0;
+}

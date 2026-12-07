@@ -1,0 +1,58 @@
+/*
+ * moonlight-obs - Native Moonlight/Sunshine OBS Studio Source Plugin
+ * Copyright (C) 2026 moonlight-obs contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ */
+
+#pragma once
+
+#include <QDialog>
+#include <cstdint>
+#include <string>
+
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QTableWidget;
+class QTimer;
+
+namespace moonlight_obs {
+
+class SettingsDialog : public QDialog {
+	Q_OBJECT
+
+public:
+	explicit SettingsDialog(QWidget *parent = nullptr);
+	~SettingsDialog() override;
+
+private:
+	void refreshTables();
+	void updateButtonStates();
+	void onPairManualClicked();
+	void onPairDiscoveredClicked();
+	void onTestSelectedClicked();
+	void onWolSelectedClicked();
+	void onRemoveSelectedClicked();
+	void onScanNowClicked();
+	void onClientNameEdited();
+
+	void runPairingFlow(const std::string &address, uint16_t httpPort, const std::string &manualAddress);
+	std::string selectedPairedUuid() const;
+
+	QTableWidget *pairedTable_ = nullptr;
+	QTableWidget *discoveredTable_ = nullptr;
+	QPushButton *testBtn_ = nullptr;
+	QPushButton *wolBtn_ = nullptr;
+	QPushButton *removeBtn_ = nullptr;
+	QPushButton *pairDiscBtn_ = nullptr;
+	QLineEdit *manualHostEdit_ = nullptr;
+	QLineEdit *clientNameEdit_ = nullptr;
+	QLabel *statusBanner_ = nullptr;
+	QTimer *refreshTimer_ = nullptr;
+};
+
+} // namespace moonlight_obs
