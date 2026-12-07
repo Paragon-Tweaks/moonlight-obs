@@ -94,6 +94,25 @@ function Find-Iscc {
     return $null
 }
 
+function Invoke-NativeProbe {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $Executable @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            Output   = ($output | Out-String).Trim()
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Invoke-SignAndVerify {
     param(
         [string]$SignToolPath,
@@ -321,22 +340,32 @@ try {
 
     # 11. Tag & Publish GitHub Release unless -NoPublish
     if (-not $NoPublish) {
-        $headCommit = (& git rev-parse HEAD).Trim()
-        & git rev-parse --verify "refs/tags/$TagName" 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        $headProbe = Invoke-NativeProbe -Executable "git" -Arguments @("rev-parse", "HEAD")
+        if ($headProbe.ExitCode -ne 0) {
+            throw "Could not resolve HEAD commit: $($headProbe.Output)"
+        }
+        $headCommit = $headProbe.Output.Trim()
+
+        $tagProbe = Invoke-NativeProbe -Executable "git" -Arguments @("rev-parse", "--verify", "refs/tags/$TagName")
+        if ($tagProbe.ExitCode -ne 0) {
             Write-Host "Creating annotated git tag $TagName..."
-            & git tag -a $TagName -m "Moonlight OBS $TagName"
-            if ($LASTEXITCODE -ne 0) { throw "git tag failed" }
-        } else {
-            $tagCommit = (& git rev-parse "$TagName^{commit}").Trim()
-            if ($tagCommit -ne $headCommit) {
-                throw "Local tag '$TagName' already exists at '$tagCommit' instead of HEAD '$headCommit'."
+            $tagCreate = Invoke-NativeProbe -Executable "git" -Arguments @("tag", "-a", $TagName, "-m", "Moonlight OBS $TagName")
+            if ($tagCreate.ExitCode -ne 0) {
+                throw "git tag failed ($($tagCreate.ExitCode)): $($tagCreate.Output)"
             }
+        } else {
+            $tagCommitProbe = Invoke-NativeProbe -Executable "git" -Arguments @("rev-parse", "$TagName^{commit}")
+            if ($tagCommitProbe.ExitCode -ne 0 -or $tagCommitProbe.Output.Trim() -ne $headCommit) {
+                throw "Local tag '$TagName' already exists at '$($tagCommitProbe.Output.Trim())' instead of HEAD '$headCommit'."
+            }
+            Write-Host "Reusing existing local git tag $TagName at HEAD."
         }
 
         Write-Host "Pushing tag $TagName to origin..."
-        & git push origin $TagName
-        if ($LASTEXITCODE -ne 0) { throw "git push origin $TagName failed" }
+        $pushProbe = Invoke-NativeProbe -Executable "git" -Arguments @("push", "origin", $TagName)
+        if ($pushProbe.ExitCode -ne 0) {
+            throw "git push origin $TagName failed ($($pushProbe.ExitCode)): $($pushProbe.Output)"
+        }
 
         $ghArgs = @(
             "release", "create", $TagName,
@@ -349,8 +378,13 @@ try {
 
         $kind = if ($Draft) { "draft GitHub Release" } else { "GitHub Release" }
         Write-Host "Publishing $kind $TagName to $repoSlug..."
-        & gh @ghArgs
-        if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+        $ghProbe = Invoke-NativeProbe -Executable "gh" -Arguments $ghArgs
+        if ($ghProbe.Output) {
+            Write-Host $ghProbe.Output
+        }
+        if ($ghProbe.ExitCode -ne 0) {
+            throw "gh release create failed ($($ghProbe.ExitCode)): $($ghProbe.Output)"
+        }
 
         Write-Host "Published $kind $TagName successfully." -ForegroundColor Green
     } else {
