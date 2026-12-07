@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "codec-types.hpp"
+
 #include <Limelight.h>
 
 extern "C" {
@@ -23,17 +25,9 @@ extern "C" {
 
 namespace moonlight_obs {
 
-struct DecodedAudioFrame {
-	const uint8_t *planes[8] = {};
-	uint32_t frames = 0;
-	uint32_t sampleRate = 48000;
-	int channelCount = 2;
-	uint64_t timestampNs = 0;
-};
-
 class AudioDecoder {
 public:
-	using AudioCallback = std::function<void(const DecodedAudioFrame &)>;
+	using AudioCallback = AudioFrameCallback;
 
 	AudioDecoder();
 	~AudioDecoder();

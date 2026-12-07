@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "codec-types.hpp"
 #include "d3d11-zerocopy.hpp"
 
 #include <Limelight.h>
@@ -30,49 +31,10 @@ extern "C" {
 
 namespace moonlight_obs {
 
-enum class DecodedPixelFormat {
-	NV12,
-	P010,
-	I420,
-	I444,
-	I422,
-	BGRA,
-};
-
-struct DecodedVideoFrame {
-	uint32_t width = 0;
-	uint32_t height = 0;
-	DecodedPixelFormat format = DecodedPixelFormat::BGRA;
-	const uint8_t *data[4] = {};
-	uint32_t linesize[4] = {};
-	bool fullRange = false;
-	bool hdr = false;
-	int colorspace = COLORSPACE_REC_709;
-	uint64_t timestampNs = 0;
-};
-
-struct VideoDecoderStats {
-	uint64_t framesReceived = 0;
-	uint64_t framesDecoded = 0;
-	uint64_t idrRequests = 0;
-	uint32_t width = 0;
-	uint32_t height = 0;
-	double fps = 0.0;
-	double avgDecodeMs = 0.0;
-	double avgHostEncodeMs = 0.0;
-	double avgNetReassemblyMs = 0.0;
-	uint32_t rttMs = 0;
-	uint32_t rttVarianceMs = 0;
-	bool hardwareAccelerated = false;
-	bool zeroCopyActive = false;
-	std::string codecName;
-	std::string hwDeviceName;
-};
-
 class VideoDecoder {
 public:
-	using FrameCallback = std::function<void(const DecodedVideoFrame &)>;
-	using GpuFrameCallback = std::function<void(const GpuSharedFrame &)>;
+	using FrameCallback = VideoFrameCallback;
+	using GpuFrameCallback = GpuVideoFrameCallback;
 
 	VideoDecoder();
 	~VideoDecoder();
@@ -83,6 +45,7 @@ public:
 	void setZeroCopyEnabled(bool enabled);
 	void setConvertCpuFallbackToBgra(bool bgra);
 	void setHdrActive(bool hdrActive);
+	void setPreferredAdapterIndex(int adapterIndex);
 
 	// Called from moonlight-common-c DECODER_RENDERER_CALLBACKS
 	int init(int videoFormat, int width, int height, int redrawRate);
@@ -110,6 +73,8 @@ private:
 	bool preferHardware_ = true;
 	bool zeroCopyEnabled_ = true;
 	bool convertCpuFallbackToBgra_ = true;
+	int preferredAdapterIndex_ = -1;
+	bool threadPriorityBoosted_ = false;
 	std::atomic<bool> hdrActive_{false};
 
 	int videoFormat_ = 0;

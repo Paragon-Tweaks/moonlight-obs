@@ -7,6 +7,7 @@ project(${_name} VERSION ${_version} LANGUAGES C CXX)
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" ON)
 option(ENABLE_QT "Use Qt functionality" ON)
 option(MOONLIGHT_OBS_BUILD_TESTS "Build standalone protocol and decoder test suite" ON)
+option(MOONLIGHT_OBS_BUILD_SENDER "Build standalone Gaming PC Moonlight OBS Sender pairing app" ON)
 
 include(compilerconfig)
 include(defaults)
@@ -19,12 +20,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # --- Dependencies ---
 find_package(libobs REQUIRED)
 find_package(MbedTLS REQUIRED)
-
-# Locate FFmpeg (pre-built in obs-deps on Windows/macOS; system packages on Linux)
-find_path(FFMPEG_INCLUDE_DIR NAMES libavcodec/avcodec.h REQUIRED)
-find_library(AVCODEC_LIBRARY NAMES avcodec REQUIRED)
-find_library(AVUTIL_LIBRARY NAMES avutil REQUIRED)
-find_library(SWSCALE_LIBRARY NAMES swscale REQUIRED)
 
 # Locate nlohmann/json (header-only, pre-built in obs-deps)
 find_path(NLOHMANN_JSON_INCLUDE_DIR NAMES nlohmann/json.hpp REQUIRED)
@@ -59,7 +54,65 @@ if(MSVC)
   target_compile_options(pugixml PRIVATE /WX-)
 endif()
 
-# --- Core Library (shared by OBS plugin and unit tests) ---
+# --- Dynamic FFmpeg Sidecar Decoder Backends (Universal OBS 31/32 FFmpeg 7 + OBS 33 FFmpeg 8) ---
+function(add_moonlight_codec_backend target_name backend_label ffmpeg_root)
+  if(NOT EXISTS "${ffmpeg_root}/include/libavcodec/avcodec.h")
+    message(FATAL_ERROR "Missing FFmpeg headers for ${target_name} in ${ffmpeg_root}")
+  endif()
+
+  find_library(${target_name}_AVCODEC NAMES avcodec PATHS "${ffmpeg_root}/bin" "${ffmpeg_root}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(${target_name}_AVUTIL NAMES avutil PATHS "${ffmpeg_root}/bin" "${ffmpeg_root}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(${target_name}_SWSCALE NAMES swscale PATHS "${ffmpeg_root}/bin" "${ffmpeg_root}/lib" NO_DEFAULT_PATH REQUIRED)
+
+  add_library(
+    ${target_name}
+    SHARED
+    src/stream/codec-types.hpp
+    src/stream/codec-backend-abi.hpp
+    src/stream/codec-backend-exports.cpp
+    src/stream/d3d11-zerocopy.hpp
+    src/stream/d3d11-zerocopy.cpp
+    src/stream/video-decoder.hpp
+    src/stream/video-decoder.cpp
+    src/stream/audio-decoder.hpp
+    src/stream/audio-decoder.cpp
+  )
+  target_include_directories(
+    ${target_name}
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/deps/moonlight-common-c/src"
+      "${ffmpeg_root}/include"
+  )
+  target_compile_definitions(
+    ${target_name}
+    PRIVATE
+      MOONLIGHT_WITH_FFMPEG=1
+      MOONLIGHT_BACKEND_LABEL="${backend_label}"
+      $<$<BOOL:${WIN32}>:NOMINMAX;_CRT_SECURE_NO_WARNINGS>
+  )
+  target_link_libraries(
+    ${target_name}
+    PRIVATE
+      "${${target_name}_AVCODEC}"
+      "${${target_name}_AVUTIL}"
+      "${${target_name}_SWSCALE}"
+      $<$<BOOL:${WIN32}>:d3d11;dxgi>
+  )
+  set_target_properties(
+    ${target_name}
+    PROPERTIES
+      OUTPUT_NAME "${target_name}"
+      PREFIX ""
+  )
+endfunction()
+
+if(WIN32)
+  add_moonlight_codec_backend(moonlight-dec-ff7 "FFmpeg 7" "${MOONLIGHT_FFMPEG7_DIR}")
+  add_moonlight_codec_backend(moonlight-dec-ff8 "FFmpeg 8" "${MOONLIGHT_FFMPEG8_DIR}")
+endif()
+
+# --- Core Library (ZERO FFmpeg link dependencies; shared by OBS plugin & tests) ---
 add_library(
   moonlight-obs-core
   STATIC
@@ -73,13 +126,13 @@ add_library(
   src/network/nv-pairing.cpp
   src/network/host-discovery.hpp
   src/network/host-discovery.cpp
+  src/stream/codec-types.hpp
+  src/stream/codec-backend-abi.hpp
+  src/stream/codec-proxy.hpp
+  src/stream/codec-proxy.cpp
   src/stream/stream-interface.hpp
   src/stream/d3d11-zerocopy.hpp
   src/stream/d3d11-zerocopy.cpp
-  src/stream/video-decoder.hpp
-  src/stream/video-decoder.cpp
-  src/stream/audio-decoder.hpp
-  src/stream/audio-decoder.cpp
   src/stream/moonlight-session.hpp
   src/stream/moonlight-session.cpp
   src/stream/session-supervisor.hpp
@@ -93,7 +146,6 @@ target_include_directories(
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/deps/mdns"
-    "${FFMPEG_INCLUDE_DIR}"
     "${NLOHMANN_JSON_INCLUDE_DIR}"
 )
 target_link_libraries(
@@ -104,16 +156,13 @@ target_link_libraries(
     MbedTLS::mbedtls
     MbedTLS::mbedx509
     MbedTLS::mbedcrypto
-    "${AVCODEC_LIBRARY}"
-    "${AVUTIL_LIBRARY}"
-    "${SWSCALE_LIBRARY}"
 )
 if(WIN32)
   target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi winhttp)
   target_compile_definitions(moonlight-obs-core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()
 
-# --- OBS Studio Plugin Module ---
+# --- OBS Studio Plugin Module (built against OBS 31.1 + Qt 6.8 for universal OBS 31/32/33 loading) ---
 add_library(${CMAKE_PROJECT_NAME} MODULE)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs moonlight-obs-core)
 
@@ -150,6 +199,7 @@ target_sources(
 )
 if(WIN32)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE shell32)
+  add_dependencies(${CMAKE_PROJECT_NAME} moonlight-dec-ff7 moonlight-dec-ff8)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
@@ -160,5 +210,57 @@ if(MOONLIGHT_OBS_BUILD_TESTS)
   target_link_libraries(moonlight-obs-tests PRIVATE moonlight-obs-core)
   if(WIN32)
     target_compile_definitions(moonlight-obs-tests PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
+  endif()
+endif()
+
+# --- Gaming PC Native Pairing & Host Companion App (Zero-dependency Win32) ---
+if(WIN32 AND MOONLIGHT_OBS_BUILD_SENDER)
+  add_executable(
+    MoonlightOBS-Sender
+    WIN32
+    src/sender/sunshine-api.hpp
+    src/sender/sunshine-api.cpp
+    src/sender/sender-main.cpp
+    src/sender/sender.rc
+    src/update/update-checker.hpp
+    src/update/update-checker.cpp
+  )
+  target_include_directories(
+    MoonlightOBS-Sender
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${NLOHMANN_JSON_INCLUDE_DIR}"
+  )
+  target_compile_definitions(
+    MoonlightOBS-Sender
+    PRIVATE
+      UNICODE
+      _UNICODE
+      NOMINMAX
+      _CRT_SECURE_NO_WARNINGS
+      MOONLIGHT_SENDER_VERSION="${CMAKE_PROJECT_VERSION}"
+  )
+  target_link_libraries(
+    MoonlightOBS-Sender
+    PRIVATE
+      ws2_32
+      iphlpapi
+      bcrypt
+      crypt32
+      dxgi
+      winhttp
+      dwmapi
+      uxtheme
+      gdiplus
+      comctl32
+      shell32
+      ole32
+      advapi32
+  )
+  # Statically link VC++ CRT so MoonlightOBS-Sender.exe runs on bare Gaming PCs without needing VC++ Redist!
+  if(MSVC)
+    set_target_properties(MoonlightOBS-Sender PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_link_options(MoonlightOBS-Sender PRIVATE /MANIFEST:NO)
   endif()
 endif()

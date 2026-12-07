@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "codec-proxy.hpp"
 #include "network/nv-http.hpp"
 #include "stream-interface.hpp"
 
@@ -82,8 +83,8 @@ private:
 	std::atomic<int> failedStage_{0};
 	std::atomic<int> failedStageCode_{0};
 
-	VideoDecoder videoDecoder_;
-	AudioDecoder audioDecoder_;
+	VideoDecoderProxy videoDecoder_;
+	AudioDecoderProxy audioDecoder_;
 	SessionCallbacks callbacks_;
 };
 

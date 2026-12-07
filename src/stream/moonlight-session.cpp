@@ -10,6 +10,7 @@
 
 #include "moonlight-session.hpp"
 #include "config/identity-manager.hpp"
+#include "d3d11-zerocopy.hpp"
 
 #include <cstdarg>
 #include <cstdio>
@@ -105,13 +106,22 @@ STREAM_CONFIGURATION MoonlightSession::buildStreamConfig(const StreamSettings &s
 	};
 
 	switch (settings.codec) {
-	case CodecPreference::Av1:
-		addAv1();
+	case CodecPreference::Av1: {
+		bool allowAv1 = true;
+#ifdef _WIN32
+		auto gpuCaps = D3D11ZeroCopy::probeGpuDecodeCaps(settings.preferredAdapterIndex);
+		if (gpuCaps.probed && !gpuCaps.hasAv1Hw) {
+			allowAv1 = false;
+		}
+#endif
+		if (allowAv1)
+			addAv1();
 		if (formats == 0)
 			addHevc();
 		if (formats == 0)
 			addH264();
 		break;
+	}
 	case CodecPreference::Hevc:
 		addHevc();
 		if (formats == 0)
@@ -183,6 +193,7 @@ bool MoonlightSession::start(const ServerInfo &serverInfo, const std::string &ho
 	videoDecoder_.setZeroCopyEnabled(settings.preferHardwareDecode && static_cast<bool>(callbacks_.onGpuVideoFrame));
 	videoDecoder_.setConvertCpuFallbackToBgra(true);
 	videoDecoder_.setHdrActive(settings.enableHdr);
+	videoDecoder_.setPreferredAdapterIndex(settings.preferredAdapterIndex);
 	videoDecoder_.setFrameCallback(callbacks_.onVideoFrame);
 	videoDecoder_.setGpuFrameCallback(callbacks_.onGpuVideoFrame);
 
@@ -208,7 +219,9 @@ bool MoonlightSession::start(const ServerInfo &serverInfo, const std::string &ho
 	dr.submitDecodeUnit = &MoonlightSession::cbDrSubmitDecodeUnit;
 	// Keep CAPABILITY_DIRECT_SUBMIT off for video so moonlight-common-c's dedicated network receive
 	// thread never stalls while GPU frame decoding/transfer runs.
-	dr.capabilities = 0;
+	// Enable Reference Frame Invalidation for HEVC & AV1 so single lost packets recover smoothly
+	// without stalling OBS video for a full IDR keyframe!
+	dr.capabilities = CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
 
 	AUDIO_RENDERER_CALLBACKS ar;
 	LiInitializeAudioCallbacks(&ar);
@@ -288,7 +301,15 @@ void MoonlightSession::requestIdrFrame()
 
 VideoDecoderStats MoonlightSession::videoStats() const
 {
-	return videoDecoder_.stats();
+	VideoDecoderStats st = videoDecoder_.stats();
+	if (running_.load(std::memory_order_acquire)) {
+		uint32_t rtt = 0, rttVar = 0;
+		if (LiGetEstimatedRttInfo(&rtt, &rttVar)) {
+			st.rttMs = rtt;
+			st.rttVarianceMs = rttVar;
+		}
+	}
+	return st;
 }
 
 uint64_t MoonlightSession::lastVideoFrameTimeMs() const

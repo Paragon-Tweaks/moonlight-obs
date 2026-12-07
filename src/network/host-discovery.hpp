@@ -65,6 +65,7 @@ private:
 
 	mutable std::mutex mutex_;
 	std::atomic<bool> running_{false};
+	std::atomic<bool> cancelFlag_{false};
 	std::atomic<bool> scanRequested_{false};
 	std::thread thread_;
 

@@ -1,0 +1,139 @@
+/*
+ * moonlight-obs - Moonlight OBS Sender (Gaming PC Companion & Native Pairing App)
+ * Copyright (C) 2026 Tulantro LLC (Paragon Tweaks)
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace moonlight_sender {
+
+struct PendingPairing {
+	std::string id;
+	std::string name;
+	std::string address;
+};
+
+struct PairedClient {
+	std::string uuid;
+	std::string name;
+};
+
+enum class SunshineServiceState {
+	NotInstalled = 0,
+	Stopped,
+	Starting,
+	Running,
+	Unknown,
+};
+
+enum class GpuVendor {
+	Unknown = 0,
+	Nvidia,
+	Amd,
+	Intel,
+};
+
+enum class GpuTier {
+	OlderOrSingleEnc = 0,
+	ModernHighEnd,
+};
+
+enum class TuningPreset {
+	BestQuality = 0,
+	LowestDelay = 1,
+};
+
+struct GpuInfo {
+	GpuVendor vendor = GpuVendor::Unknown;
+	GpuTier tier = GpuTier::OlderOrSingleEnc;
+	uint32_t vendorId = 0;
+	uint32_t deviceId = 0;
+	uint64_t vramMb = 0;
+	std::string name = "Unknown GPU";
+	std::string fingerprint; // e.g. "10DE:2684:NVIDIA GeForce RTX 4090"
+	bool primaryIsWifi = false;
+	uint32_t primaryRefreshHz = 60;
+};
+
+struct SenderSettings {
+	bool autoOptimize = true;
+	TuningPreset preset = TuningPreset::BestQuality;
+	std::string lastOptimizedGpuFingerprint;
+};
+
+struct ApiPollResult {
+	bool reachable = false;
+	bool authRequired = false;
+	std::string errorMessage;
+	std::vector<PendingPairing> pendingPairings;
+	std::vector<PairedClient> pairedClients;
+};
+
+struct SunshineCredentials {
+	std::string username;
+	std::string password;
+	bool valid() const { return !username.empty() && !password.empty(); }
+};
+
+class SunshineApi {
+public:
+	static constexpr uint16_t kDefaultWebPort = 47990;
+
+	// Hardware & network detection (DXGI GPU + Ethernet/Wi-Fi + monitor refresh)
+	static GpuInfo detectHardware();
+	static std::string describeOptimalPreset(const GpuInfo &gpu, TuningPreset preset);
+
+	// Locates Sunshine installation folder (defaults to C:\Program Files\Sunshine).
+	static std::wstring findSunshineInstallDir();
+
+	// Queries Windows Service Control Manager for SunshineService status.
+	static SunshineServiceState queryServiceState();
+	static bool startOrRestartService(bool restartIfRunning, std::string &outError);
+
+	// Detects the primary wired/Wi-Fi LAN IPv4 address (skips VirtualBox, VPN, WSL, loopback).
+	static std::string getPrimaryLanIp(bool *outIsWifi = nullptr);
+	static std::string getComputerNameUtf8();
+
+	// Persisted sender settings (auto-optimize flag, advanced preset, last optimized GPU fingerprint).
+	static SenderSettings loadSettings();
+	static bool saveSettings(const SenderSettings &settings);
+	static bool setAutoTuneStartupEntry(bool enable);
+
+	// DPAPI-encrypted credential persistence (%LOCALAPPDATA% or %PROGRAMDATA%\MoonlightOBS\sender.dat).
+	static bool loadCredentials(SunshineCredentials &outCreds);
+	static bool saveCredentials(const SunshineCredentials &creds, bool preferMachineScope, std::string &outError);
+
+	// Applies GPU-tailored dual-PC optimal settings to Sunshine (via live REST /api/config + /api/restart,
+	// or direct sunshine.conf write + service restart if offline). Clears stale GPU/encoder overrides on GPU swaps.
+	static bool applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu, TuningPreset preset,
+					 bool preferLiveApi, std::string &outSummary, std::string &outError,
+					 uint16_t webPort = kDefaultWebPort);
+
+	// Runs silent first-time dual-PC configuration (--setup-sunshine).
+	static bool setupSunshineForDualPc(std::string &outLog);
+
+	// Silent boot/login GPU swap check (--auto-tune): exits fast if GPU unchanged; re-optimizes automatically on swap.
+	static bool runSilentAutoTuneIfNeeded(std::string &outLog);
+
+	// Loopback HTTPS REST API calls to https://127.0.0.1:47990
+	static ApiPollResult pollStatus(const SunshineCredentials &creds, uint16_t webPort = kDefaultWebPort);
+	static bool submitPin(const SunshineCredentials &creds, const std::string &pairingId, const std::string &pin,
+			      const std::string &clientName, std::string &outError, uint16_t webPort = kDefaultWebPort);
+	static bool cancelPairing(const SunshineCredentials &creds, const std::string &pairingId, std::string &outError,
+				  uint16_t webPort = kDefaultWebPort);
+	static bool unpairClient(const SunshineCredentials &creds, const std::string &uuid, std::string &outError,
+				 uint16_t webPort = kDefaultWebPort);
+	static bool testCredentials(const SunshineCredentials &creds, std::string &outError,
+				    uint16_t webPort = kDefaultWebPort);
+};
+
+} // namespace moonlight_sender

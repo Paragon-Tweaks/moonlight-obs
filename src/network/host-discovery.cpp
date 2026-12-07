@@ -39,7 +39,8 @@ namespace moonlight_obs {
 namespace {
 
 constexpr const char *kServiceName = "_nvstream._tcp.local.";
-constexpr int kScanIntervalMs = 5000;
+constexpr int kScanIntervalMs = 3000;
+constexpr int kHostStaleMs = 15000;
 
 struct MdnsCandidate {
 	std::string ip;
@@ -168,6 +169,7 @@ void HostDiscovery::start()
 	if (running_.exchange(true)) {
 		return;
 	}
+	cancelFlag_.store(false);
 	NvHttp::ensureSocketsInitialized();
 	scanRequested_.store(true);
 	thread_ = std::thread(&HostDiscovery::runLoop, this);
@@ -178,6 +180,7 @@ void HostDiscovery::stop()
 	if (!running_.exchange(false)) {
 		return;
 	}
+	cancelFlag_.store(true);
 	if (thread_.joinable()) {
 		thread_.join();
 	}
@@ -338,17 +341,36 @@ void HostDiscovery::queryOnce()
 		}
 	}
 
+	// Also probe saved paired/manual hosts directly so hosts on different subnets / VLANs stay live without mDNS!
+	for (const auto &saved : PluginConfig::instance().hosts()) {
+		std::string addr = !saved.manualAddress.empty() ? saved.manualAddress : saved.address;
+		if (!addr.empty()) {
+			candidates.insert({addr, saved.httpPort ? saved.httpPort : 47989});
+		}
+	}
+
 	for (const auto &cand : candidates) {
 		if (!running_.load(std::memory_order_relaxed)) {
 			break;
 		}
 		probeCandidate(cand.first, cand.second);
 	}
+
+	// Evict hosts that stopped responding so offline status updates automatically
+	auto now = std::chrono::steady_clock::now();
+	std::lock_guard<std::mutex> lock(mutex_);
+	for (auto it = hostsByUuid_.begin(); it != hostsByUuid_.end();) {
+		auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.lastSeen).count();
+		if (ageMs > kHostStaleMs) {
+			it = hostsByUuid_.erase(it);
+		} else {
+			++it;
+		}
+	}
 }
 
 void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 {
-	std::atomic<bool> cancel{false};
 	// Check if we already have a paired host matching this address so we can query HTTPS PairStatus
 	auto existing = PluginConfig::instance().findHostByAddress(ip, port);
 	std::string certPem = existing ? existing->serverCertPem : "";
@@ -356,7 +378,7 @@ void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 
 	NvHttp http(ip, port, httpsPort, certPem, existing ? !existing->isNvidiaServerSoftware : true);
 	ServerInfo info;
-	if (!http.getServerInfo(info, true, &cancel).ok() || info.uuid.empty()) {
+	if (!http.getServerInfo(info, true, &cancelFlag_).ok() || info.uuid.empty()) {
 		return;
 	}
 
@@ -367,7 +389,7 @@ void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 			// Re-verify pairing over HTTPS with pinned cert
 			NvHttp httpsCheck(ip, port, info.httpsPort, byUuid->serverCertPem, !info.isNvidiaServerSoftware);
 			ServerInfo httpsInfo;
-			if (httpsCheck.getServerInfo(httpsInfo, true, &cancel).ok()) {
+			if (httpsCheck.getServerInfo(httpsInfo, true, &cancelFlag_).ok()) {
 				info = httpsInfo;
 			}
 		}

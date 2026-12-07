@@ -15,8 +15,8 @@
 #include <QFont>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QMessageBox>
 #include <QMetaObject>
+#include <QPalette>
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
@@ -51,17 +51,18 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	root->setSpacing(10);
 	root->setContentsMargins(16, 16, 16, 16);
 
-	auto *heading = new QLabel(
-		QString("<b>Moonlight OBS v%1 is available</b>").arg(QString::fromStdString(release_.version)), this);
+	auto *heading = new QLabel(QString("<b>Moonlight OBS v%1 is available</b>")
+					   .arg(QString::fromStdString(release_.version).toHtmlEscaped()),
+				   this);
 	QFont f = heading->font();
 	f.setPointSize(f.pointSize() + 3);
 	heading->setFont(f);
 	root->addWidget(heading);
 
-	auto *sub = new QLabel(
-		QString("Installed version: <b>v%1</b>  →  Latest release: <b>v%2</b> (by Paragon Tweaks)")
-			.arg(QString::fromStdString(currentVersion_), QString::fromStdString(release_.version)),
-		this);
+	auto *sub = new QLabel(QString("Installed: <b>v%1</b>  to  Latest release: <b>v%2</b> (by Paragon Tweaks)")
+				       .arg(QString::fromStdString(currentVersion_).toHtmlEscaped(),
+					    QString::fromStdString(release_.version).toHtmlEscaped()),
+			       this);
 	root->addWidget(sub);
 
 	auto *notes = new QTextBrowser(this);
@@ -80,28 +81,31 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	progressBar_->setVisible(false);
 	root->addWidget(progressBar_);
 
+	QColor mutedCol = palette().color(QPalette::PlaceholderText);
 	statusLabel_ = new QLabel(
-		fromStartupPopup_
-			? "Dismissing hides notifications for this version until the next release."
-			: "",
+		fromStartupPopup_ ? "Dismissing hides notifications for this version until the next release." : "",
 		this);
 	statusLabel_->setWordWrap(true);
-	statusLabel_->setStyleSheet("color: #9aa0a6;");
+	statusLabel_->setStyleSheet(QString("color: %1;").arg(mutedCol.name()));
+	statusLabel_->setVisible(!statusLabel_->text().isEmpty());
 	root->addWidget(statusLabel_);
 
 	auto *btnRow = new QHBoxLayout();
 	githubBtn_ = new QPushButton("View on GitHub", this);
+	githubBtn_->setAutoDefault(false);
 	connect(githubBtn_, &QPushButton::clicked, this, &UpdateDialog::onOpenGitHubClicked);
 	btnRow->addWidget(githubBtn_);
 
 	btnRow->addStretch();
 
 	dismissBtn_ = new QPushButton(fromStartupPopup_ ? "Dismiss This Version" : "Close", this);
+	dismissBtn_->setAutoDefault(false);
 	connect(dismissBtn_, &QPushButton::clicked, this, &UpdateDialog::onDismissClicked);
 	btnRow->addWidget(dismissBtn_);
 
 	downloadBtn_ = new QPushButton(
 		release_.installerUrl.empty() ? "Download Release" : "Download && Run Installer", this);
+	downloadBtn_->setAutoDefault(false);
 	downloadBtn_->setDefault(true);
 	connect(downloadBtn_, &QPushButton::clicked, this, &UpdateDialog::onDownloadAndInstallClicked);
 	btnRow->addWidget(downloadBtn_);
@@ -119,12 +123,18 @@ UpdateDialog::~UpdateDialog()
 
 void UpdateDialog::reject()
 {
-	cancelFlag_.store(true);
+	// Closing via X / Esc should NOT permanently dismiss the update (only the explicit button does),
+	// and never freeze the UI thread waiting on the download worker.
+	if (downloading_) {
+		closeAfterCancel_ = true;
+		cancelFlag_.store(true);
+		statusLabel_->setText("Cancelling download...");
+		statusLabel_->setVisible(true);
+		dismissBtn_->setEnabled(false);
+		return;
+	}
 	if (downloadThread_.joinable()) {
 		downloadThread_.join();
-	}
-	if (fromStartupPopup_) {
-		PluginConfig::instance().setDismissedUpdateVersion(release_.version);
 	}
 	QDialog::reject();
 }
@@ -132,12 +142,17 @@ void UpdateDialog::reject()
 void UpdateDialog::onDismissClicked()
 {
 	if (downloading_) {
+		closeAfterCancel_ = false;
 		cancelFlag_.store(true);
 		statusLabel_->setText("Cancelling download...");
+		statusLabel_->setVisible(true);
 		dismissBtn_->setEnabled(false);
 		return;
 	}
-	reject();
+	if (fromStartupPopup_) {
+		PluginConfig::instance().setDismissedUpdateVersion(release_.version);
+	}
+	QDialog::reject();
 }
 
 void UpdateDialog::onOpenGitHubClicked()
@@ -156,14 +171,19 @@ void UpdateDialog::onDownloadAndInstallClicked()
 	if (downloading_) {
 		return;
 	}
+	if (downloadThread_.joinable()) {
+		downloadThread_.join();
+	}
 	downloading_ = true;
+	closeAfterCancel_ = false;
 	cancelFlag_.store(false);
 	downloadBtn_->setEnabled(false);
 	dismissBtn_->setText("Cancel");
+	dismissBtn_->setEnabled(true);
+	progressBar_->setRange(0, 0); // indeterminate until content length is known
 	progressBar_->setVisible(true);
-	progressBar_->setValue(0);
-	statusLabel_->setText(
-		QString("Downloading %1...").arg(QString::fromStdString(release_.installerFileName)));
+	statusLabel_->setText(QString("Downloading %1...").arg(QString::fromStdString(release_.installerFileName)));
+	statusLabel_->setVisible(true);
 
 	std::filesystem::path destPath = std::filesystem::temp_directory_path() /
 					 (release_.installerFileName.empty()
@@ -179,14 +199,22 @@ void UpdateDialog::onDownloadAndInstallClicked()
 		bool ok = UpdateChecker::downloadFile(
 			url, destStr, ua,
 			[guard](uint64_t done, uint64_t total) {
-				int pct = (total > 0) ? static_cast<int>((done * 100) / total) : 0;
 				if (!guard)
 					return;
 				QMetaObject::invokeMethod(
 					guard.data(),
-					[guard, pct]() {
-						if (guard && guard->progressBar_) {
+					[guard, done, total]() {
+						if (!guard || !guard->progressBar_) {
+							return;
+						}
+						if (total > 0) {
+							int pct = static_cast<int>((done * 100) / total);
+							if (guard->progressBar_->maximum() == 0) {
+								guard->progressBar_->setRange(0, 100);
+							}
 							guard->progressBar_->setValue(pct);
+						} else if (guard->progressBar_->maximum() != 0) {
+							guard->progressBar_->setRange(0, 0);
 						}
 					},
 					Qt::QueuedConnection);
@@ -218,19 +246,45 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 		dismissBtn_->setEnabled(true);
 		dismissBtn_->setText(fromStartupPopup_ ? "Dismiss This Version" : "Close");
 		progressBar_->setVisible(false);
-		statusLabel_->setText(QString("<span style='color:#e05555;'>%1</span>")
+		if (cancelFlag_.load()) {
+			if (closeAfterCancel_) {
+				QDialog::reject();
+				return;
+			}
+			statusLabel_->setText("Download cancelled.");
+			statusLabel_->setVisible(true);
+			return;
+		}
+		statusLabel_->setText(QString("<span style='color:#e06c6c;'>%1</span>")
 					      .arg(QString::fromStdString(error).toHtmlEscaped()));
+		statusLabel_->setVisible(true);
 		return;
 	}
 
+	progressBar_->setRange(0, 100);
 	progressBar_->setValue(100);
 	statusLabel_->setText("Installer downloaded! Launching setup. Please close OBS Studio when prompted.");
+	statusLabel_->setVisible(true);
 
 #ifdef _WIN32
 	std::wstring wPath = QString::fromStdString(savedPath).toStdWString();
-	ShellExecuteW(nullptr, L"open", wPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+	HINSTANCE hExec = ShellExecuteW(nullptr, L"open", wPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+	if (reinterpret_cast<intptr_t>(hExec) <= 32) {
+		downloadBtn_->setEnabled(true);
+		dismissBtn_->setEnabled(true);
+		dismissBtn_->setText(fromStartupPopup_ ? "Dismiss This Version" : "Close");
+		progressBar_->setVisible(false);
+		statusLabel_->setText(
+			"<span style='color:#e06c6c;'>Could not launch installer (admin prompt cancelled or blocked). Click Download &amp; Run Installer to retry.</span>");
+		return;
+	}
 #else
-	QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(savedPath)));
+	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(savedPath)))) {
+		downloadBtn_->setEnabled(true);
+		dismissBtn_->setEnabled(true);
+		statusLabel_->setText("<span style='color:#e06c6c;'>Could not launch downloaded installer.</span>");
+		return;
+	}
 #endif
 	accept();
 }

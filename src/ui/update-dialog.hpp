@@ -46,6 +46,7 @@ private:
 	ReleaseInfo release_;
 	bool fromStartupPopup_ = false;
 	bool downloading_ = false;
+	bool closeAfterCancel_ = false;
 
 	QLabel *statusLabel_ = nullptr;
 	QProgressBar *progressBar_ = nullptr;

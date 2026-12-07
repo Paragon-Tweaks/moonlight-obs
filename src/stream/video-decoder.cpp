@@ -17,6 +17,14 @@ extern "C" {
 
 #include <chrono>
 #include <cstring>
+#include <string>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace moonlight_obs {
 
@@ -142,8 +150,16 @@ void VideoDecoder::setHdrActive(bool hdrActive)
 	hdrActive_.store(hdrActive, std::memory_order_relaxed);
 }
 
+void VideoDecoder::setPreferredAdapterIndex(int adapterIndex)
+{
+	preferredAdapterIndex_ = adapterIndex;
+}
+
 enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts)
 {
+	if (!pixFmts) {
+		return AV_PIX_FMT_NONE;
+	}
 	auto *self = static_cast<VideoDecoder *>(ctx->opaque);
 	if (self && self->usingHardware_ && self->hwPixFmt_ != AV_PIX_FMT_NONE) {
 		for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
@@ -153,7 +169,13 @@ enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const 
 		}
 		self->usingHardware_ = false;
 	}
-	return pixFmts[0];
+	// Pick first software pixel format if available; avoid returning a dead hardware format
+	for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
+		if (*p != AV_PIX_FMT_D3D11 && *p != AV_PIX_FMT_DXVA2_VLD && *p != AV_PIX_FMT_CUDA) {
+			return *p;
+		}
+	}
+	return AV_PIX_FMT_NONE;
 }
 
 int VideoDecoder::init(int videoFormat, int width, int height, int /*redrawRate*/)
@@ -167,6 +189,7 @@ int VideoDecoder::init(int videoFormat, int width, int height, int /*redrawRate*
 	hasDecodedAnyFrame_ = false;
 	fellBackToSoftware_ = false;
 	usingZeroCopy_ = false;
+	threadPriorityBoosted_ = false;
 
 	pkt_ = av_packet_alloc();
 	frame_ = av_frame_alloc();
@@ -220,11 +243,28 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 		return false;
 	}
 
-	// For AV1 hardware decode, FFmpeg's default avcodec_find_decoder(AV_CODEC_ID_AV1) returns libdav1d (SW only),
-	// whereas the native "av1" decoder exposes D3D11VA / VideoToolbox / VAAPI hardware acceleration.
+	// Guard AV1 carefully: OBS's bundled FFmpeg "av1" decoder is hardware-only (av1dec) and crashes
+	// or fails if opened on a GPU without D3D11VA AV1 decode support or without a hw_device_ctx!
 	const AVCodec *codec = nullptr;
-	if (tryHardware && codecId == AV_CODEC_ID_AV1) {
-		codec = avcodec_find_decoder_by_name("av1");
+	if (codecId == AV_CODEC_ID_AV1) {
+		if (tryHardware) {
+#ifdef _WIN32
+			auto caps = D3D11ZeroCopy::probeGpuDecodeCaps(preferredAdapterIndex_);
+			if (caps.probed && !caps.hasAv1Hw) {
+				return false;
+			}
+#endif
+			codec = avcodec_find_decoder_by_name("av1");
+		} else {
+			// Software fallback MUST use a true software AV1 decoder (never hw-only "av1")
+			codec = avcodec_find_decoder_by_name("libdav1d");
+			if (!codec) {
+				codec = avcodec_find_decoder_by_name("libaom-av1");
+			}
+			if (!codec) {
+				return false;
+			}
+		}
 	}
 	if (!codec) {
 		codec = avcodec_find_decoder(codecId);
@@ -239,11 +279,11 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 	}
 
 	// Match moonlight-qt low-latency FFmpeg decoder configuration
+	// (intentionally omit AV_EF_EXPLODE so minor packet/SEI quirks never trigger false-positive IDR freezes!)
 	codecCtx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
 	codecCtx_->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
 	codecCtx_->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
 	codecCtx_->flags2 |= AV_CODEC_FLAG2_FAST;
-	codecCtx_->err_recognition = AV_EF_EXPLODE;
 	codecCtx_->width = width;
 	codecCtx_->height = height;
 	codecCtx_->pkt_timebase = AVRational{1, 90000};
@@ -272,16 +312,34 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 				}
 			}
 
-			if (supported && av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, nullptr, nullptr, 0) == 0) {
+			int hwRc = -1;
+			if (supported) {
+				if (preferredAdapterIndex_ >= 0) {
+					std::string adapterStr = std::to_string(preferredAdapterIndex_);
+					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, adapterStr.c_str(), nullptr,
+								      0);
+				}
+				if (hwRc < 0) {
+					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, nullptr, nullptr, 0);
+				}
+			}
+
+			if (hwRc == 0) {
 				codecCtx_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
 				codecCtx_->get_format = &VideoDecoder::getHwFormatCallback;
-				codecCtx_->extra_hw_frames = 4;
+				codecCtx_->extra_hw_frames = 8; // Ample DPB headroom for Reference Frame Invalidation
 				codecCtx_->thread_count = 1; // Zero frame-threading latency for HW decode
 				usingHardware_ = true;
 				hwPixFmt_ = pixFmt;
 				hwDeviceName_ = hwName;
 			}
 		}
+	}
+
+	if (tryHardware && codecId == AV_CODEC_ID_AV1 && !usingHardware_) {
+		// Hardware-only "av1" decoder cannot run without a hardware device context
+		closeDecoder();
+		return false;
 	}
 
 	if (!usingHardware_) {
@@ -342,6 +400,13 @@ int VideoDecoder::submitDecodeUnit(PDECODE_UNIT decodeUnit)
 	if (!decodeUnit || !decodeUnit->bufferList || decodeUnit->fullLength <= 0) {
 		return DR_OK;
 	}
+
+#ifdef _WIN32
+	if (!threadPriorityBoosted_) {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+		threadPriorityBoosted_ = true;
+	}
+#endif
 
 	size_t fullLen = static_cast<size_t>(decodeUnit->fullLength);
 	if (packetBuf_.size() < fullLen + AV_INPUT_BUFFER_PADDING_SIZE) {
@@ -486,11 +551,6 @@ int VideoDecoder::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, 
 			if (windowHostEncodeCount_ > 0) {
 				stats_.avgHostEncodeMs =
 					windowHostEncodeMsSum_ / static_cast<double>(windowHostEncodeCount_);
-			}
-			uint32_t rtt = 0, rttVar = 0;
-			if (LiGetEstimatedRttInfo(&rtt, &rttVar)) {
-				stats_.rttMs = rtt;
-				stats_.rttVarianceMs = rttVar;
 			}
 			windowStartMs_ = nowMs;
 			windowFrames_ = 0;

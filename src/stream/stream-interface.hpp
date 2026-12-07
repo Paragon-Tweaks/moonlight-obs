@@ -10,8 +10,7 @@
 
 #pragma once
 
-#include "audio-decoder.hpp"
-#include "video-decoder.hpp"
+#include "codec-types.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -64,6 +63,7 @@ struct StreamSettings {
 	bool enableYuv444 = false;
 	bool fullColorRange = false;
 	bool preferHardwareDecode = true;
+	int preferredAdapterIndex = -1; // -1 = auto; set to OBS's active D3D11 DXGI adapter index for true zero-copy
 
 	AudioMode audioMode = AudioMode::Stereo;
 	bool localAudioPlayMode = true; // Keep game audio playing on gaming PC by default!
@@ -103,9 +103,9 @@ struct StatusSnapshot {
 };
 
 struct SessionCallbacks {
-	VideoDecoder::FrameCallback onVideoFrame;
-	VideoDecoder::GpuFrameCallback onGpuVideoFrame;
-	AudioDecoder::AudioCallback onAudioFrame;
+	VideoFrameCallback onVideoFrame;
+	GpuVideoFrameCallback onGpuVideoFrame;
+	AudioFrameCallback onAudioFrame;
 	std::function<void(int errorCode, const std::string &reason)> onTerminated;
 	std::function<void(bool poor)> onConnectionQuality;
 	std::function<void(const std::string &logMsg)> onLog;

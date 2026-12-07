@@ -14,6 +14,7 @@
 #include "network/nv-http.hpp"
 #include "obs/moonlight-source.hpp"
 #include "plugin-support.h"
+#include "stream/codec-proxy.hpp"
 #include "ui/update-dialog.hpp"
 #include "update/update-checker.hpp"
 
@@ -21,7 +22,12 @@
 #include <obs-module.h>
 #include <util/bmem.h>
 
+#include <QAction>
+#include <QApplication>
+#include <QEvent>
+#include <QMenu>
 #include <QMetaObject>
+#include <QObject>
 #include <QPointer>
 #include <QWidget>
 
@@ -46,6 +52,93 @@ namespace {
 
 std::atomic<bool> g_shuttingDown{false};
 std::thread g_startupUpdateThread;
+
+bool enumCheckMoonlightSelected(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *found = static_cast<bool *>(param);
+	if (*found || !item) {
+		return false;
+	}
+	if (obs_sceneitem_is_group(item)) {
+		obs_sceneitem_group_enum_items(item, enumCheckMoonlightSelected, param);
+		return !*found;
+	}
+	if (obs_sceneitem_selected(item)) {
+		obs_source_t *src = obs_sceneitem_get_source(item);
+		if (src) {
+			const char *id = obs_source_get_id(src);
+			if (id && std::strcmp(id, "moonlight_source") == 0) {
+				*found = true;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool isMoonlightSourceSelectedInActiveScene()
+{
+	obs_source_t *sceneSrc = nullptr;
+	if (obs_frontend_preview_program_mode_active()) {
+		sceneSrc = obs_frontend_get_current_preview_scene();
+	}
+	if (!sceneSrc) {
+		sceneSrc = obs_frontend_get_current_scene();
+	}
+	if (!sceneSrc) {
+		return false;
+	}
+	bool found = false;
+	if (obs_scene_t *scene = obs_scene_from_source(sceneSrc)) {
+		obs_scene_enum_items(scene, enumCheckMoonlightSelected, &found);
+	}
+	obs_source_release(sceneSrc);
+	return found;
+}
+
+class MoonlightSourceContextMenuFilter : public QObject {
+public:
+	explicit MoonlightSourceContextMenuFilter(QObject *parent = nullptr) : QObject(parent) {}
+
+protected:
+	bool eventFilter(QObject *obj, QEvent *event) override
+	{
+		if (event && event->type() == QEvent::Show) {
+			auto *menu = qobject_cast<QMenu *>(obj);
+			auto *mainWin = static_cast<QWidget *>(obs_frontend_get_main_window());
+			if (menu && mainWin && menu->parent() == mainWin &&
+			    !menu->property("moonlight_obs_ctx_added").toBool()) {
+				const auto actions = menu->actions();
+				bool isSourceMenu = false;
+				for (QAction *act : actions) {
+					if (act && act->objectName() == "actionCopySource") {
+						isSourceMenu = true;
+						break;
+					}
+				}
+				if (isSourceMenu && isMoonlightSourceSelectedInActiveScene()) {
+					menu->setProperty("moonlight_obs_ctx_added", true);
+					QAction *insertBefore = actions.isEmpty() ? nullptr : actions.last();
+					auto *pairAct = new QAction(obs_module_text("ContextMenu.Pair"), menu);
+					QPointer<QWidget> winGuard(mainWin);
+					QObject::connect(pairAct, &QAction::triggered, mainWin, [winGuard]() {
+						if (!winGuard) {
+							return;
+						}
+						QMetaObject::invokeMethod(
+							winGuard.data(),
+							[]() { moonlight_obs::openSettingsDialog(); },
+							Qt::QueuedConnection);
+					});
+					menu->insertAction(insertBefore, pairAct);
+				}
+			}
+		}
+		return QObject::eventFilter(obj, event);
+	}
+};
+
+QPointer<MoonlightSourceContextMenuFilter> g_ctxMenuFilter;
 
 void joinStartupUpdateThread()
 {
@@ -143,8 +236,21 @@ bool obs_module_load(void)
 	moonlight_obs::HostDiscovery::instance().start();
 	moonlight_obs::registerMoonlightSource();
 
+	std::string codecErr;
+	if (moonlight_obs::CodecBackendLoader::getApi(&codecErr)) {
+		obs_log(LOG_INFO, "Codec backend loaded: %s",
+			moonlight_obs::CodecBackendLoader::activeBackendName().c_str());
+	} else {
+		obs_log(LOG_ERROR, "Codec backend load failed: %s", codecErr.c_str());
+	}
+
 	obs_frontend_add_tools_menu_item(obs_module_text("ToolsMenu"), onToolsMenuClicked, nullptr);
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
+
+	if (QApplication *app = qobject_cast<QApplication *>(QApplication::instance())) {
+		g_ctxMenuFilter = new MoonlightSourceContextMenuFilter();
+		app->installEventFilter(g_ctxMenuFilter);
+	}
 
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
@@ -152,6 +258,13 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	if (g_ctxMenuFilter) {
+		if (QApplication *app = qobject_cast<QApplication *>(QApplication::instance())) {
+			app->removeEventFilter(g_ctxMenuFilter);
+		}
+		delete g_ctxMenuFilter.data();
+		g_ctxMenuFilter = nullptr;
+	}
 	obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
 	joinStartupUpdateThread();
 	moonlight_obs::HostDiscovery::instance().stop();

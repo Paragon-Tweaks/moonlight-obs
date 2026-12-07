@@ -19,6 +19,7 @@
 #include <thread>
 
 class QLabel;
+class QProgressBar;
 class QPushButton;
 
 namespace moonlight_obs {
@@ -39,6 +40,8 @@ protected:
 
 private:
 	void startPairing();
+	void onRetryClicked();
+	void updateInstructionsText();
 	void finishPairingOnUiThread(PairResult res);
 
 	std::string hostAddress_;
@@ -48,11 +51,14 @@ private:
 
 	QLabel *pinLabel_ = nullptr;
 	QLabel *instructionsLabel_ = nullptr;
+	QProgressBar *progressBar_ = nullptr;
 	QLabel *statusLabel_ = nullptr;
+	QPushButton *retryButton_ = nullptr;
 	QPushButton *cancelButton_ = nullptr;
 
 	std::atomic<bool> cancelFlag_{false};
 	std::thread workerThread_;
+	bool workerRunning_ = false;
 	bool succeeded_ = false;
 	PairResult result_;
 };

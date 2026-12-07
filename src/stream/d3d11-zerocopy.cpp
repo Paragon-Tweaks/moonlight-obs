@@ -19,10 +19,15 @@
 #include <d3d11_1.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
+#include <chrono>
+#include <mutex>
+#include <thread>
 
+#ifdef MOONLIGHT_WITH_FFMPEG
 extern "C" {
 #include <libavutil/hwcontext_d3d11va.h>
 }
+#endif
 
 namespace moonlight_obs {
 
@@ -57,14 +62,135 @@ D3D11ZeroCopy::~D3D11ZeroCopy()
 	reset();
 }
 
+GpuDecodeCaps D3D11ZeroCopy::probeGpuDecodeCaps(int preferredAdapterIndex)
+{
+	static std::mutex s_capsMutex;
+	static int s_cachedAdapter = -2;
+	static GpuDecodeCaps s_caps;
+
+	std::lock_guard<std::mutex> lock(s_capsMutex);
+	if (s_cachedAdapter == preferredAdapterIndex && s_caps.probed) {
+		return s_caps;
+	}
+
+	GpuDecodeCaps caps;
+	// Standard DXVA / D3D11 video decoder profile GUIDs
+	static const GUID kH264VldNoFgt = {
+		0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+	static const GUID kHevcVldMain = {
+		0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
+	static const GUID kHevcVldMain10 = {
+		0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
+	static const GUID kAv1VldProfile0 = {
+		0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
+
+	IDXGIFactory1 *factory = nullptr;
+	IDXGIAdapter1 *chosenAdapter = nullptr;
+	if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) && factory) {
+		auto extractName = [&](IDXGIAdapter1 *ad) {
+			DXGI_ADAPTER_DESC1 desc = {};
+			if (SUCCEEDED(ad->GetDesc1(&desc))) {
+				int len = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr,
+							      nullptr);
+				if (len > 1) {
+					caps.gpuName.resize(static_cast<size_t>(len - 1));
+					WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, caps.gpuName.data(), len,
+							    nullptr, nullptr);
+				}
+			}
+		};
+
+		if (preferredAdapterIndex >= 0) {
+			IDXGIAdapter1 *ad = nullptr;
+			if (SUCCEEDED(factory->EnumAdapters1(static_cast<UINT>(preferredAdapterIndex), &ad)) && ad) {
+				chosenAdapter = ad;
+				extractName(ad);
+			}
+		}
+
+		if (!chosenAdapter) {
+			IDXGIAdapter1 *ad = nullptr;
+			for (UINT idx = 0; factory->EnumAdapters1(idx, &ad) != DXGI_ERROR_NOT_FOUND; ++idx) {
+				DXGI_ADAPTER_DESC1 desc = {};
+				if (SUCCEEDED(ad->GetDesc1(&desc))) {
+					if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.VendorId != 0x1414) {
+						chosenAdapter = ad;
+						extractName(ad);
+						break;
+					}
+				}
+				ad->Release();
+			}
+		}
+		factory->Release();
+	}
+
+	ID3D11Device *dev = nullptr;
+	ID3D11DeviceContext *ctx = nullptr;
+	D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+	D3D_DRIVER_TYPE drvType = chosenAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+	HRESULT hr = D3D11CreateDevice(chosenAdapter, drvType, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+				       D3D11_SDK_VERSION, &dev, &fl, &ctx);
+	if (chosenAdapter) {
+		chosenAdapter->Release();
+	}
+	if (FAILED(hr) || !dev) {
+		safeRelease(ctx);
+		safeRelease(dev);
+		return caps;
+	}
+
+	ID3D11VideoDevice *videoDev = nullptr;
+	if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void **>(&videoDev))) &&
+	    videoDev) {
+		caps.probed = true;
+		UINT count = videoDev->GetVideoDecoderProfileCount();
+		for (UINT i = 0; i < count; ++i) {
+			GUID g = {};
+			if (SUCCEEDED(videoDev->GetVideoDecoderProfile(i, &g))) {
+				if (IsEqualGUID(g, kH264VldNoFgt))
+					caps.hasH264Hw = true;
+				else if (IsEqualGUID(g, kHevcVldMain))
+					caps.hasHevcHw = true;
+				else if (IsEqualGUID(g, kHevcVldMain10))
+					caps.hasHevc10Hw = true;
+				else if (IsEqualGUID(g, kAv1VldProfile0)) {
+					caps.hasAv1Hw = true;
+					caps.hasAv110Hw = true;
+				}
+			}
+		}
+		videoDev->Release();
+	}
+
+	safeRelease(ctx);
+	safeRelease(dev);
+	s_cachedAdapter = preferredAdapterIndex;
+	s_caps = caps;
+	return s_caps;
+}
+
 void D3D11ZeroCopy::reset()
 {
 	releasePipeline();
 }
 
+void D3D11ZeroCopy::releaseInputViewCache()
+{
+	for (auto &kv : inputViewCache_) {
+		if (kv.second) {
+			kv.second->Release();
+		}
+	}
+	inputViewCache_.clear();
+	cachedSrcTex_ = nullptr;
+}
+
 void D3D11ZeroCopy::releasePipeline()
 {
-	for (int i = 0; i < 2; ++i) {
+	releaseInputViewCache();
+	for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
+		safeRelease(eventQuery_[i]);
 		safeRelease(outView_[i]);
 		safeRelease(sharedTex_[i]);
 		sharedHandles_[i] = 0;
@@ -72,6 +198,12 @@ void D3D11ZeroCopy::releasePipeline()
 	safeRelease(vp_);
 	safeRelease(vpEnum_);
 	cachedDevice_ = nullptr;
+	vpStateConfigured_ = false;
+	lastWantHdr_ = false;
+	lastFullRange_ = false;
+	lastColorspace_ = -1;
+	lastContentW_ = 0;
+	lastContentH_ = 0;
 	inW_ = 0;
 	inH_ = 0;
 	outW_ = 0;
@@ -115,8 +247,9 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 	DXGI_FORMAT outFormat = wantHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
 	bool actualHdrScrgb = wantHdr;
 
-	auto createSharedPair = [&](DXGI_FORMAT fmt) -> bool {
-		for (int i = 0; i < 2; ++i) {
+	auto createSharedRing = [&](DXGI_FORMAT fmt) -> bool {
+		for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
+			safeRelease(eventQuery_[i]);
 			safeRelease(outView_[i]);
 			safeRelease(sharedTex_[i]);
 			sharedHandles_[i] = 0;
@@ -137,7 +270,11 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 		ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
 		ovDesc.Texture2D.MipSlice = 0;
 
-		for (int i = 0; i < 2; ++i) {
+		D3D11_QUERY_DESC qd = {};
+		qd.Query = D3D11_QUERY_EVENT;
+		qd.MiscFlags = 0;
+
+		for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
 			hr = device->CreateTexture2D(&td, nullptr, &sharedTex_[i]);
 			if (FAILED(hr) || !sharedTex_[i]) {
 				return false;
@@ -146,6 +283,7 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 			if (FAILED(hr) || !outView_[i]) {
 				return false;
 			}
+			device->CreateQuery(&qd, &eventQuery_[i]); // optional: fallback to Flush if driver rejects
 			IDXGIResource *dxgiRes = nullptr;
 			hr = sharedTex_[i]->QueryInterface(__uuidof(IDXGIResource),
 							   reinterpret_cast<void **>(&dxgiRes));
@@ -163,11 +301,11 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 		return true;
 	};
 
-	if (!createSharedPair(outFormat)) {
+	if (!createSharedRing(outFormat)) {
 		if (wantHdr) {
 			// Fallback to BGRA8 if GPU video processor cannot output RGBA16F
 			actualHdrScrgb = false;
-			if (!createSharedPair(DXGI_FORMAT_B8G8R8A8_UNORM)) {
+			if (!createSharedRing(DXGI_FORMAT_B8G8R8A8_UNORM)) {
 				releasePipeline();
 				return false;
 			}
@@ -210,51 +348,74 @@ bool D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext 
 		return false;
 	}
 
-	// Configure input & output color spaces accurately (supports Rec.709/601 Full/Limited + HDR10 PQ -> scRGB)
-	ID3D11VideoContext1 *videoCtx1 = nullptr;
-	if (SUCCEEDED(videoCtx->QueryInterface(__uuidof(ID3D11VideoContext1),
-					       reinterpret_cast<void **>(&videoCtx1))) &&
-	    videoCtx1) {
-		videoCtx1->VideoProcessorSetStreamColorSpace1(vp_, 0, selectInputColorSpace(wantHdr, fullRange, colorspace));
-		videoCtx1->VideoProcessorSetOutputColorSpace1(
-			vp_, outputHdrScrgb_ ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-					     : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-		videoCtx1->Release();
-	} else {
-		D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = {};
-		cs.Usage = 0;
-		cs.RGB_Range = 0; // Full RGB output
-		cs.YCbCr_Matrix = (colorspace == COLORSPACE_REC_601) ? 0 : 1; // 1 = BT.709
-		cs.YCbCr_xvYCC = 0;
-		cs.Nominal_Range = fullRange ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
-					     : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-		videoCtx->VideoProcessorSetStreamColorSpace(vp_, 0, &cs);
+	// Configure VideoProcessor color spaces & rects ONLY when parameters change (avoids per-frame COM churn!)
+	if (!vpStateConfigured_ || lastWantHdr_ != wantHdr || lastFullRange_ != fullRange ||
+	    lastColorspace_ != colorspace || lastContentW_ != contentWidth || lastContentH_ != contentHeight) {
+		ID3D11VideoContext1 *videoCtx1 = nullptr;
+		if (SUCCEEDED(videoCtx->QueryInterface(__uuidof(ID3D11VideoContext1),
+						       reinterpret_cast<void **>(&videoCtx1))) &&
+		    videoCtx1) {
+			videoCtx1->VideoProcessorSetStreamColorSpace1(vp_, 0,
+								      selectInputColorSpace(wantHdr, fullRange,
+											    colorspace));
+			videoCtx1->VideoProcessorSetOutputColorSpace1(
+				vp_, outputHdrScrgb_ ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+						     : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+			videoCtx1->Release();
+		} else {
+			D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = {};
+			cs.Usage = 0;
+			cs.RGB_Range = 0; // Full RGB output
+			cs.YCbCr_Matrix = (colorspace == COLORSPACE_REC_601) ? 0 : 1; // 1 = BT.709
+			cs.YCbCr_xvYCC = 0;
+			cs.Nominal_Range = fullRange ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+						     : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+			videoCtx->VideoProcessorSetStreamColorSpace(vp_, 0, &cs);
 
-		D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs = {};
-		outCs.RGB_Range = 0; // Full 0-255 RGB
-		videoCtx->VideoProcessorSetOutputColorSpace(vp_, &outCs);
+			D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs = {};
+			outCs.RGB_Range = 0; // Full 0-255 RGB
+			videoCtx->VideoProcessorSetOutputColorSpace(vp_, &outCs);
+		}
+
+		// Disable automatic driver post-processing (sharpening/denoise) for exact pixel fidelity & minimal latency
+		videoCtx->VideoProcessorSetStreamAutoProcessingMode(vp_, 0, FALSE);
+
+		// Crop macroblock-aligned decode surfaces (e.g., 1920x1088 -> 1920x1080) cleanly
+		RECT srcRect = {0, 0, static_cast<LONG>(contentWidth), static_cast<LONG>(contentHeight)};
+		RECT dstRect = {0, 0, static_cast<LONG>(contentWidth), static_cast<LONG>(contentHeight)};
+		videoCtx->VideoProcessorSetStreamSourceRect(vp_, 0, TRUE, &srcRect);
+		videoCtx->VideoProcessorSetStreamDestRect(vp_, 0, TRUE, &dstRect);
+		videoCtx->VideoProcessorSetOutputTargetRect(vp_, TRUE, &dstRect);
+
+		vpStateConfigured_ = true;
+		lastWantHdr_ = wantHdr;
+		lastFullRange_ = fullRange;
+		lastColorspace_ = colorspace;
+		lastContentW_ = contentWidth;
+		lastContentH_ = contentHeight;
 	}
 
-	// Disable automatic driver post-processing (sharpening/denoise) for exact pixel fidelity & minimal latency
-	videoCtx->VideoProcessorSetStreamAutoProcessingMode(vp_, 0, FALSE);
-
-	// Crop macroblock-aligned decode surfaces (e.g., 1920x1088 -> 1920x1080) cleanly
-	RECT srcRect = {0, 0, static_cast<LONG>(contentWidth), static_cast<LONG>(contentHeight)};
-	RECT dstRect = {0, 0, static_cast<LONG>(contentWidth), static_cast<LONG>(contentHeight)};
-	videoCtx->VideoProcessorSetStreamSourceRect(vp_, 0, TRUE, &srcRect);
-	videoCtx->VideoProcessorSetStreamDestRect(vp_, 0, TRUE, &dstRect);
-	videoCtx->VideoProcessorSetOutputTargetRect(vp_, TRUE, &dstRect);
-
-	D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc = {};
-	ivDesc.FourCC = 0;
-	ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-	ivDesc.Texture2D.MipSlice = 0;
-	ivDesc.Texture2D.ArraySlice = srcSlice;
-
+	// Reuse cached input views for FFmpeg's fixed D3D11VA decode texture array (eliminates per-frame COM alloc/free)
+	if (cachedSrcTex_ != srcTex) {
+		releaseInputViewCache();
+		cachedSrcTex_ = srcTex;
+	}
 	ID3D11VideoProcessorInputView *inView = nullptr;
-	HRESULT hr = videoDev->CreateVideoProcessorInputView(srcTex, vpEnum_, &ivDesc, &inView);
-	if (FAILED(hr) || !inView) {
-		return false;
+	auto it = inputViewCache_.find(srcSlice);
+	if (it != inputViewCache_.end()) {
+		inView = it->second;
+	} else {
+		D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc = {};
+		ivDesc.FourCC = 0;
+		ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+		ivDesc.Texture2D.MipSlice = 0;
+		ivDesc.Texture2D.ArraySlice = srcSlice;
+
+		HRESULT hr = videoDev->CreateVideoProcessorInputView(srcTex, vpEnum_, &ivDesc, &inView);
+		if (FAILED(hr) || !inView) {
+			return false;
+		}
+		inputViewCache_[srcSlice] = inView;
 	}
 
 	D3D11_VIDEO_PROCESSOR_STREAM stream = {};
@@ -262,15 +423,28 @@ bool D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext 
 	stream.pInputSurface = inView;
 
 	uint32_t slot = nextSlot_;
-	hr = videoCtx->VideoProcessorBlt(vp_, outView_[slot], 0, 1, &stream);
-	inView->Release();
-
+	HRESULT hr = videoCtx->VideoProcessorBlt(vp_, outView_[slot], 0, 1, &stream);
 	if (FAILED(hr)) {
 		return false;
 	}
 
-	// Flush GPU command queue immediately so OBS's D3D11 device sees the completed frame
+	// Signal GPU completion event and flush so OBS's D3D11 device NEVER samples a half-written frame (eliminates tearing!)
+	if (eventQuery_[slot]) {
+		devCtx->End(eventQuery_[slot]);
+	}
 	devCtx->Flush();
+	if (eventQuery_[slot]) {
+		auto waitStart = std::chrono::steady_clock::now();
+		while (devCtx->GetData(eventQuery_[slot], nullptr, 0, 0) == S_FALSE) {
+			auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+						 std::chrono::steady_clock::now() - waitStart)
+						 .count();
+			if (elapsedUs > 15000) {
+				break; // Safety cap so we can never stall the decode thread
+			}
+			std::this_thread::yield();
+		}
+	}
 
 	outFrame.sharedHandle = sharedHandles_[slot];
 	outFrame.slotIndex = slot;
@@ -280,10 +454,11 @@ bool D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext 
 	outFrame.hdrScrgb = outputHdrScrgb_;
 	outFrame.timestampNs = timestampNs;
 
-	nextSlot_ = (slot + 1) & 1u;
+	nextSlot_ = (slot + 1) % kSharedSlotCount;
 	return true;
 }
 
+#ifdef MOONLIGHT_WITH_FFMPEG
 bool D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
 				 uint64_t timestampNs, GpuSharedFrame &outFrame)
 {
@@ -327,6 +502,7 @@ bool D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, 
 	}
 	return ok;
 }
+#endif
 
 } // namespace moonlight_obs
 

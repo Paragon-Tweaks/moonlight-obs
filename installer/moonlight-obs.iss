@@ -1,4 +1,4 @@
-; Moonlight OBS - Inno Setup 6 Installer Script
+; Moonlight OBS - Unified Gaming PC & Streaming PC Inno Setup 6 Installer
 ; Copyright (c) 2026 Tulantro LLC (Paragon Tweaks) - @TheTulantro @ParagonTweaks
 ; Licensed under GPL-3.0-or-later
 
@@ -8,9 +8,10 @@
 #define MyAppRepoURL "https://github.com/Paragon-Tweaks/moonlight-obs"
 #define MyAppSupportURL "https://github.com/Paragon-Tweaks/moonlight-obs/issues"
 #define MyAppUpdatesURL "https://github.com/Paragon-Tweaks/moonlight-obs/releases"
+#define SunshineMsiUrl "https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-installer.msi"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 
 #ifndef StageDir
@@ -31,7 +32,9 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppSupportURL}
 AppUpdatesURL={#MyAppUpdatesURL}
 AppCopyright=Copyright (C) 2026 Tulantro LLC (Paragon Tweaks)
-DefaultDirName={commonappdata}\obs-studio\plugins\moonlight-obs
+; Store uninstaller & shared metadata under Program Files so Gaming-only installs never touch OBS's ProgramData folder
+DefaultDirName={autopf}\Moonlight OBS
+DefaultGroupName=Moonlight OBS
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UsePreviousAppDir=no
@@ -40,7 +43,7 @@ OutputDir={#OutputDirectory}
 OutputBaseFilename=MoonlightOBS-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\moonlight-obs.ico
-UninstallDisplayName={#MyAppName} (OBS Studio Plugin)
+UninstallDisplayName={#MyAppName} (OBS Plugin & Gaming PC Sender)
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -50,7 +53,7 @@ PrivilegesRequired=admin
 MinVersion=10.0.17763
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription={#MyAppName} - Native Moonlight/Sunshine OBS Studio Plugin Setup
+VersionInfoDescription={#MyAppName} - Dual-PC Setup (Gaming PC Sender & OBS Studio Plugin)
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
 CloseApplications=no
@@ -60,47 +63,123 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "firewall"; Description: "Configure Windows Firewall rules for LAN discovery and low-latency UDP streaming"; GroupDescription: "Networking (Recommended):"
+Name: "firewall"; Description: "Configure Windows Firewall rules for LAN discovery and low-latency streaming (All network profiles)"; GroupDescription: "Networking (Recommended):"
+Name: "desktopicon"; Description: "Create a Desktop shortcut for Moonlight OBS Sender (Gaming PC)"; GroupDescription: "Shortcuts:"; Check: IsGamingRole
 
 [Files]
-Source: "{#StageDir}\bin\64bit\moonlight-obs.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
-Source: "{#StageDir}\data\locale\en-US.ini"; DestDir: "{app}\data\locale"; Flags: ignoreversion
+; Icon for Add/Remove Programs inside {app}
 Source: "..\assets\app.ico"; DestDir: "{app}"; DestName: "moonlight-obs.ico"; Flags: ignoreversion
 
+; Streaming PC (Universal OBS 31.1 / 32 / 33 plugin + dynamic FFmpeg 7 & FFmpeg 8 decoder backends)
+Source: "{#StageDir}\bin\64bit\moonlight-obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
+Source: "{#StageDir}\bin\64bit\moonlight-dec-ff7.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
+Source: "{#StageDir}\bin\64bit\moonlight-dec-ff8.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
+Source: "{#StageDir}\data\locale\en-US.ini"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\data\locale"; Flags: ignoreversion; Check: IsStreamingRole
+
+; Gaming PC (Native dark pairing & Sunshine companion app)
+Source: "{#StageDir}\sender\MoonlightOBS-Sender.exe"; DestDir: "{autopf}\Moonlight OBS Sender"; Flags: ignoreversion; Check: IsGamingRole
+
+[Icons]
+Name: "{autoprograms}\Moonlight OBS Sender"; Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Check: IsGamingRole
+Name: "{autodesktop}\Moonlight OBS Sender"; Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Tasks: desktopicon; Check: IsGamingRole
+
 [Run]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; Tasks: firewall
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (LAN & Stream)"" dir=in action=allow protocol=UDP localport=5353,47998-48010 profile=private,domain"; Flags: runhidden; Tasks: firewall
+; Streaming PC Windows Firewall rules (all profiles so Public Ethernet & cross-subnet routing never block video)
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; Tasks: firewall; Check: IsStreamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Streaming PC)"""; Flags: runhidden; Tasks: firewall; Check: IsStreamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Streaming PC)"" dir=in action=allow protocol=UDP localport=5353,47998-48010 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsStreamingRole
+
+; Gaming PC: silently install official Sunshine MSI if downloaded
+Filename: "{sys}\msiexec.exe"; Parameters: "/i ""{tmp}\Sunshine-Installer.msi"" /qn /norestart"; StatusMsg: "Installing Sunshine Host Service (official LizardByte installer)..."; Flags: runhidden waituntilterminated; Check: ShouldInstallSunshineMsi
+
+; Gaming PC: apply optimal dual-PC defaults, set fresh local pairing credentials, and start SunshineService
+Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Parameters: "--setup-sunshine"; StatusMsg: "Tuning Sunshine for dual-PC low-latency streaming..."; Flags: runhidden waituntilterminated; Check: IsGamingRole
+
+; Gaming PC Windows Firewall rules (TCP pairing/HTTPS/RTSP + UDP stream/discovery on ALL profiles)
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC TCP)"""; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC TCP)"" dir=in action=allow protocol=TCP localport=47984,47989,48010 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC UDP)"""; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC UDP)"" dir=in action=allow protocol=UDP localport=5353,47998-48010 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
+
+; Launch Moonlight OBS Sender on finish for Gaming PC
+Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Description: "Launch Moonlight OBS Sender now"; Flags: nowait postinstall skipifsilent; Check: IsGamingRole
 
 [UninstallRun]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; RunOnceId: "RemoveMoonlightObsFirewall"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; RunOnceId: "RemoveOldFirewall"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Streaming PC)"""; Flags: runhidden; RunOnceId: "RemoveStreamingFirewall"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC TCP)"""; Flags: runhidden; RunOnceId: "RemoveGamingTcpFirewall"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC UDP)"""; Flags: runhidden; RunOnceId: "RemoveGamingUdpFirewall"
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v MoonlightOBSAutoTune /f"; Flags: runhidden; RunOnceId: "RemoveAutoTuneStartup"
 
 [UninstallDelete]
-Type: dirifempty; Name: "{app}\bin\64bit"
-Type: dirifempty; Name: "{app}\bin"
-Type: dirifempty; Name: "{app}\data\locale"
-Type: dirifempty; Name: "{app}\data"
+Type: dirifempty; Name: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"
+Type: dirifempty; Name: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin"
+Type: dirifempty; Name: "{commonappdata}\obs-studio\plugins\moonlight-obs\data\locale"
+Type: dirifempty; Name: "{commonappdata}\obs-studio\plugins\moonlight-obs\data"
+Type: dirifempty; Name: "{commonappdata}\obs-studio\plugins\moonlight-obs"
+Type: dirifempty; Name: "{autopf}\Moonlight OBS Sender"
 Type: dirifempty; Name: "{app}"
 
 [Code]
-function IsObsRunning(): Boolean;
+var
+  RolePage: TInputOptionWizardPage;
+  DownloadPage: TDownloadWizardPage;
+  SunshineMsiDownloaded: Boolean;
+
+function IsObsInstalled(): Boolean;
+begin
+  Result :=
+    FileExists(ExpandConstant('{autopf}\obs-studio\bin\64bit\obs64.exe')) or
+    FileExists(ExpandConstant('{pf32}\obs-studio\bin\64bit\obs64.exe'));
+end;
+
+function IsSunshineInstalled(): Boolean;
+begin
+  Result :=
+    FileExists(ExpandConstant('{autopf}\Sunshine\sunshine.exe')) or
+    FileExists(ExpandConstant('{pf32}\Sunshine\sunshine.exe'));
+end;
+
+function IsStreamingRole(): Boolean;
+begin
+  if RolePage = nil then
+    Result := True
+  else
+    Result := (RolePage.SelectedValueIndex = 0) or (RolePage.SelectedValueIndex = 2);
+end;
+
+function IsGamingRole(): Boolean;
+begin
+  if RolePage = nil then
+    Result := False
+  else
+    Result := (RolePage.SelectedValueIndex = 1) or (RolePage.SelectedValueIndex = 2);
+end;
+
+function ShouldInstallSunshineMsi(): Boolean;
+begin
+  Result := IsGamingRole() and SunshineMsiDownloaded and FileExists(ExpandConstant('{tmp}\Sunshine-Installer.msi'));
+end;
+
+function IsProcessRunning(ExeName: String): Boolean;
 var
   ResultCode: Integer;
 begin
   Result := False;
   if Exec(ExpandConstant('{sys}\cmd.exe'),
-          '/C tasklist /FI "IMAGENAME eq obs64.exe" 2>NUL | find /I "obs64.exe" >NUL',
+          '/C tasklist /FI "IMAGENAME eq ' + ExeName + '" 2>NUL | find /I "' + ExeName + '" >NUL',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     Result := (ResultCode = 0);
   end;
 end;
 
-function EnsureObsClosed(ActionLabel: String; IsSilent: Boolean): Boolean;
+function EnsureAppClosed(ExeName: String; FriendlyName: String; ActionLabel: String; IsSilent: Boolean): Boolean;
 var
   Choice: Integer;
 begin
   Result := True;
-  while IsObsRunning() do
+  while IsProcessRunning(ExeName) do
   begin
     if IsSilent then
     begin
@@ -108,10 +187,10 @@ begin
       Exit;
     end;
     Choice := MsgBox(
-      'OBS Studio (obs64.exe) is currently running.' + #13#10 + #13#10 +
-      'Please close OBS Studio before ' + ActionLabel + ' Moonlight OBS so the plugin DLL can be updated cleanly.' + #13#10 + #13#10 +
-      'Click Retry once OBS Studio is closed, or Cancel to exit.',
-      mbError, MB_RETRYCANCEL);
+      FriendlyName + ' (' + ExeName + ') is currently running.' + #13#10 + #13#10 +
+      'Please close ' + FriendlyName + ' before ' + ActionLabel + ' Moonlight OBS so files can be updated cleanly.' + #13#10 + #13#10 +
+      'Click Retry once closed, or Cancel to exit.',
+      mbInformation, MB_RETRYCANCEL);
     if Choice = IDCANCEL then
     begin
       Result := False;
@@ -120,12 +199,164 @@ begin
   end;
 end;
 
-function InitializeSetup(): Boolean;
+procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
-  Result := EnsureObsClosed('installing', WizardSilent());
+  if RolePage <> nil then
+    SetPreviousData(PreviousDataKey, 'PCRole', IntToStr(RolePage.SelectedValueIndex));
+end;
+
+procedure InitializeWizard();
+var
+  PrevRole: String;
+  PrevIdx: Integer;
+begin
+  SunshineMsiDownloaded := False;
+
+  RolePage := CreateInputOptionPage(
+    wpLicense,
+    'Choose This PC''s Role',
+    'Which PC is this?',
+    'Run this same installer on both PCs and choose the matching role for each one:',
+    True,
+    False);
+
+  RolePage.Add('Streaming PC (the PC that runs OBS Studio)');
+  RolePage.Add('Gaming PC (the PC you play on; installs Sunshine and Moonlight OBS Sender)');
+  RolePage.Add('Both (one PC that games and streams, for testing)');
+
+  PrevRole := GetPreviousData('PCRole', '');
+  PrevIdx := StrToIntDef(PrevRole, -1);
+  if (PrevIdx >= 0) and (PrevIdx <= 2) then
+    RolePage.SelectedValueIndex := PrevIdx
+  else if IsObsInstalled() and IsSunshineInstalled() then
+    RolePage.SelectedValueIndex := 2
+  else if IsObsInstalled() then
+    RolePage.SelectedValueIndex := 0
+  else
+    RolePage.SelectedValueIndex := 1;
+
+  DownloadPage := CreateDownloadPage(
+    'Downloading Sunshine Host Service',
+    'Fetching the official LizardByte Sunshine installer from GitHub for your Gaming PC...',
+    nil);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  NeedObsClose: Boolean;
+begin
+  Result := True;
+
+  if CurPageID = RolePage.ID then
+  begin
+    NeedObsClose := IsStreamingRole();
+    if NeedObsClose then
+    begin
+      if (not WizardSilent()) and (not IsObsInstalled()) then
+      begin
+        if MsgBox(
+          'OBS Studio was not detected in Program Files on this PC.' + #13#10 + #13#10 +
+          'Install the Moonlight OBS plugin anyway? (If you use a portable OBS install, you can still use the ZIP release.)',
+          mbConfirmation, MB_YESNO) <> IDYES then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end;
+
+      if not EnsureAppClosed('obs64.exe', 'OBS Studio', 'installing', WizardSilent()) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+    if IsGamingRole() then
+    begin
+      if not EnsureAppClosed('MoonlightOBS-Sender.exe', 'Moonlight OBS Sender', 'installing', WizardSilent()) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  end;
+
+  if (CurPageID = wpReady) and IsGamingRole() and (not IsSunshineInstalled()) then
+  begin
+    DownloadPage.Clear;
+    DownloadPage.Add('{#SunshineMsiUrl}', 'Sunshine-Installer.msi', '');
+    DownloadPage.Show;
+    try
+      try
+        DownloadPage.Download;
+        SunshineMsiDownloaded := True;
+      except
+        if DownloadPage.AbortedByUser then
+        begin
+          Result := False;
+        end else
+        begin
+          MsgBox(
+            'Could not download the official Sunshine installer automatically:' + #13#10 +
+            GetExceptionMessage + #13#10 + #13#10 +
+            'Moonlight OBS Sender will still be installed. You can install Sunshine manually from https://github.com/LizardByte/Sunshine/releases and re-open Moonlight OBS Sender.',
+            mbInformation, MB_OK);
+          SunshineMsiDownloaded := False;
+        end;
+      end;
+    finally
+      DownloadPage.Hide;
+    end;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and IsStreamingRole() and (not IsGamingRole()) then
+  begin
+    WizardForm.FinishedLabel.Caption :=
+      'Moonlight OBS has been installed for OBS Studio (supports OBS 31.1, 32, and 33).' + #13#10 + #13#10 +
+      'Next step: open OBS Studio, click Tools -> Moonlight Settings (or add a Moonlight Source and right-click it -> Pair / Manage Gaming PC) to pair with your Gaming PC.';
+  end;
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  S: String;
+begin
+  S := 'Selected PC Role:' + NewLine;
+  if RolePage.SelectedValueIndex = 0 then
+    S := S + Space + 'Streaming PC (OBS Studio 31.1 / 32 / 33 Plugin)' + NewLine
+  else if RolePage.SelectedValueIndex = 1 then
+    S := S + Space + 'Gaming PC (Sunshine Host + Moonlight OBS Sender)' + NewLine
+  else
+    S := S + Space + 'Both (Streaming PC OBS Plugin + Gaming PC Sender)' + NewLine;
+
+  if IsGamingRole() then
+  begin
+    S := S + NewLine + 'Gaming PC Host Setup:' + NewLine;
+    if IsSunshineInstalled() then
+      S := S + Space + 'Existing Sunshine installation detected (credentials will be preserved)' + NewLine
+    else
+      S := S + Space + 'Official LizardByte Sunshine MSI will be downloaded and configured automatically' + NewLine;
+    S := S + Space + 'Moonlight OBS Sender will be installed to Program Files' + NewLine;
+  end;
+
+  if IsStreamingRole() then
+  begin
+    S := S + NewLine + 'OBS Studio Plugin Path (OBS 31.1, 32, and 33):' + NewLine;
+    S := S + Space + ExpandConstant('{commonappdata}\obs-studio\plugins\moonlight-obs') + NewLine;
+  end;
+
+  if MemoTasksInfo <> '' then
+    S := S + NewLine + MemoTasksInfo;
+
+  Result := S;
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  Result := EnsureObsClosed('uninstalling', UninstallSilent());
+  Result :=
+    EnsureAppClosed('obs64.exe', 'OBS Studio', 'uninstalling', UninstallSilent()) and
+    EnsureAppClosed('MoonlightOBS-Sender.exe', 'Moonlight OBS Sender', 'uninstalling', UninstallSilent());
 end;

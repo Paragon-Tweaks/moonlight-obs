@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Windows x64 (Build, Test, Package)
+    name: Windows x64 (Universal OBS 31-33 + Gaming PC Sender)
     runs-on: windows-2022
 
     steps:
@@ -37,17 +37,26 @@ jobs:
         shell: pwsh
         run: cmake --preset windows-x64
 
-      - name: Build plugin & verification suite (RelWithDebInfo)
+      - name: Build universal plugin, FF7/FF8 backends, Sender app, and tests
         shell: pwsh
         run: cmake --build --preset windows-x64 --config RelWithDebInfo --parallel
 
-      - name: Run automated verification suite
+      - name: Run automated verification suite (FFmpeg 7 / OBS 31-32 & FFmpeg 8 / OBS 33)
         shell: pwsh
         run: |
-          $depsBins = @(Get-ChildItem -Path ".deps\obs-deps-*\bin" -Directory -ErrorAction SilentlyContinue)
-          if ($depsBins.Count -gt 0) {
-            $env:PATH = (($depsBins | ForEach-Object { $_.FullName }) -join ";") + ";" + $env:PATH
-          }
+          $spec = Get-Content buildspec.json -Raw | ConvertFrom-Json
+          $ff7Bin = "$PWD\.deps\obs-deps-$($spec.dependencies.prebuilt.version)-x64\bin"
+          $ff8Bin = "$PWD\.deps\obs-deps-$($spec.dependencies.'prebuilt-ff8'.version)-x64\bin"
+          $basePath = $env:PATH
+
+          Write-Host "=== Testing FFmpeg 7 backend (OBS 31.1 / 32.x) ==="
+          $env:PATH = "$ff7Bin;$basePath"
+          $env:MOONLIGHT_OBS_CODEC_BACKEND = "ff7"
+          .\build_x64\RelWithDebInfo\moonlight-obs-tests.exe
+
+          Write-Host "=== Testing FFmpeg 8 backend (OBS 33.x) ==="
+          $env:PATH = "$ff8Bin;$basePath"
+          $env:MOONLIGHT_OBS_CODEC_BACKEND = "ff8"
           .\build_x64\RelWithDebInfo\moonlight-obs-tests.exe
 
       - name: Install Inno Setup 6 (for manual packaging)
@@ -55,7 +64,7 @@ jobs:
         shell: pwsh
         run: choco install innosetup -y --no-progress
 
-      - name: Package unsigned installer & portable zip
+      - name: Package unsigned unified installer & portable zip
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: .\scripts\build-release.ps1 -Unsigned -NoPublish -AllowDirty -SkipTests

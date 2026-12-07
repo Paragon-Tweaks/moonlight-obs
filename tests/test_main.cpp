@@ -8,10 +8,9 @@
 #include "config/plugin-config.hpp"
 #include "network/nv-http.hpp"
 #include "network/nv-pairing.hpp"
-#include "stream/audio-decoder.hpp"
+#include "stream/codec-proxy.hpp"
 #include "stream/d3d11-zerocopy.hpp"
 #include "stream/moonlight-session.hpp"
-#include "stream/video-decoder.hpp"
 #include "update/update-checker.hpp"
 
 #include <mbedtls/ctr_drbg.h>
@@ -494,8 +493,12 @@ bool testLoopbackPairingAndHttps()
 
 bool testDecoders()
 {
-	// 1. VideoDecoder init with D3D11VA hardware acceleration for H.264, HEVC, and AV1
-	VideoDecoder vdec;
+	std::string codecErr;
+	CHECK(CodecBackendLoader::getApi(&codecErr) != nullptr, "Failed to load dynamic codec backend: " + codecErr);
+	std::cout << "  Loaded dynamic codec backend: " << CodecBackendLoader::activeBackendName() << std::endl;
+
+	// 1. VideoDecoderProxy init with D3D11VA hardware acceleration for H.264, HEVC, and AV1
+	VideoDecoderProxy vdec;
 	vdec.setPreferHardware(true);
 	CHECK(vdec.init(VIDEO_FORMAT_H264, 1920, 1080, 60) == 0, "VideoDecoder H.264 init failed");
 	auto h264Stats = vdec.stats();
@@ -510,8 +513,8 @@ bool testDecoders()
 	std::cout << "  AV1 decoder backend: " << av1Stats.hwDeviceName << std::endl;
 	vdec.cleanup();
 
-	// 2. AudioDecoder init for Stereo (family 0) and 5.1 Surround (family 255)
-	AudioDecoder adec;
+	// 2. AudioDecoderProxy init for Stereo (family 0) and 5.1 Surround (family 255)
+	AudioDecoderProxy adec;
 	OPUS_MULTISTREAM_CONFIGURATION stereoCfg = {};
 	stereoCfg.sampleRate = 48000;
 	stereoCfg.channelCount = 2;
@@ -537,7 +540,8 @@ bool testDecoders()
 	CHECK(adec.init(AUDIO_CONFIGURATION_51_SURROUND, &surr51) == 0, "AudioDecoder 5.1 Opus init failed");
 	adec.cleanup();
 
-	std::cout << "[PASS] testDecoders (FFmpeg 8 H.264/HEVC/AV1 + Stereo/5.1 Opus)" << std::endl;
+	std::cout << "[PASS] testDecoders (" << CodecBackendLoader::activeBackendName()
+		  << " H.264/HEVC/AV1 + Stereo/5.1 Opus)" << std::endl;
 	return true;
 }
 
@@ -730,6 +734,22 @@ bool testUpdateChecker()
 	return true;
 }
 
+bool testGpuDecodeCaps()
+{
+#ifdef _WIN32
+	auto caps = D3D11ZeroCopy::probeGpuDecodeCaps();
+	if (caps.probed) {
+		std::cout << "  Probed Streaming PC GPU: " << caps.gpuName << " (H264=" << caps.hasH264Hw
+			  << " HEVC=" << caps.hasHevcHw << " HEVC10=" << caps.hasHevc10Hw
+			  << " AV1=" << caps.hasAv1Hw << ")" << std::endl;
+	} else {
+		std::cout << "  [SKIP] testGpuDecodeCaps (no hardware D3D11 video adapter)" << std::endl;
+	}
+#endif
+	std::cout << "[PASS] testGpuDecodeCaps" << std::endl;
+	return true;
+}
+
 } // namespace
 
 int main()
@@ -742,6 +762,7 @@ int main()
 	ok = ok && testDecoders();
 	ok = ok && testD3D11ZeroCopyInterop();
 	ok = ok && testUpdateChecker();
+	ok = ok && testGpuDecodeCaps();
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
 		return 1;

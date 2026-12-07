@@ -27,9 +27,9 @@ namespace moonlight_obs {
 class SessionSupervisor {
 public:
 	struct Callbacks {
-		VideoDecoder::FrameCallback onVideoFrame;
-		VideoDecoder::GpuFrameCallback onGpuVideoFrame;
-		AudioDecoder::AudioCallback onAudioFrame;
+		VideoFrameCallback onVideoFrame;
+		GpuVideoFrameCallback onGpuVideoFrame;
+		AudioFrameCallback onAudioFrame;
 		std::function<void()> onClearVideoFrame;
 		std::function<void(const StatusSnapshot &)> onStatusChanged;
 		std::function<void(const std::string &)> onLog;

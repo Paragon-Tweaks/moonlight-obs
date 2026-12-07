@@ -43,6 +43,7 @@ private:
 	void onCheckUpdatesClicked();
 
 	void runPairingFlow(const std::string &address, uint16_t httpPort, const std::string &manualAddress);
+	void setStatusMessage(const QString &msg, int severity = 0); // 0=neutral, 1=success, 2=error
 	std::string selectedPairedUuid() const;
 
 	QTableWidget *pairedTable_ = nullptr;
@@ -57,6 +58,9 @@ private:
 	QLineEdit *clientNameEdit_ = nullptr;
 	QLabel *statusBanner_ = nullptr;
 	QTimer *refreshTimer_ = nullptr;
+	int scanTickCount_ = 0;
+	std::string lastPairedKey_;
+	std::string lastDiscoveredKey_;
 };
 
 } // namespace moonlight_obs

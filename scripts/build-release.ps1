@@ -162,12 +162,13 @@ $StageDir = Join-Path $DistDir "stage"
 
 try {
     $buildspecPath = Join-Path $RepoRoot "buildspec.json"
+    $spec = Get-Content -Path $buildspecPath -Raw | ConvertFrom-Json
     $specVersion = Get-BuildspecVersion -BuildspecPath $buildspecPath
     if (-not $Version) {
         $Version = $specVersion
     }
     if ($Version -notmatch $SemverRegex) {
-        throw "Invalid -Version '$Version'. Expected semver like '0.1.0'."
+        throw "Invalid -Version '$Version'. Expected semver like '0.2.0'."
     }
     if ($Version -ne $specVersion) {
         throw "Version '$Version' does not match buildspec.json version '$specVersion'. Update buildspec.json first."
@@ -202,7 +203,7 @@ try {
         }
     }
 
-    Write-Host "=== Moonlight OBS Release Build ($TagName) ===" -ForegroundColor Cyan
+    Write-Host "=== Moonlight OBS Universal Release Build ($TagName) ===" -ForegroundColor Cyan
     Write-Host "  CMake    : $CMakePath"
     Write-Host "  ISCC     : $IsccPath"
     Write-Host "  Signing  : $(if ($Unsigned) { 'DISABLED (-Unsigned)' } else { $SignToolPath })"
@@ -213,40 +214,45 @@ try {
     & $CMakePath --preset windows-x64
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
-    Write-Host "Building moonlight-obs (RelWithDebInfo)..."
+    Write-Host "Building universal plugin (FF7 + FF8 backends) and Gaming PC Sender..."
     & $CMakePath --build --preset windows-x64 --config RelWithDebInfo --parallel
     if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
 
     $BuildBinDir = Join-Path $RepoRoot "build_x64\RelWithDebInfo"
     $BuiltDll = Join-Path $BuildBinDir "moonlight-obs.dll"
-    $BuiltPdb = Join-Path $BuildBinDir "moonlight-obs.pdb"
+    $BuiltFf7 = Join-Path $BuildBinDir "moonlight-dec-ff7.dll"
+    $BuiltFf8 = Join-Path $BuildBinDir "moonlight-dec-ff8.dll"
+    $BuiltSender = Join-Path $BuildBinDir "MoonlightOBS-Sender.exe"
     $TestExe = Join-Path $BuildBinDir "moonlight-obs-tests.exe"
 
-    if (-not (Test-Path -LiteralPath $BuiltDll)) {
-        throw "Built plugin DLL not found: $BuiltDll"
+    foreach ($req in @($BuiltDll, $BuiltFf7, $BuiltFf8, $BuiltSender)) {
+        if (-not (Test-Path -LiteralPath $req)) {
+            throw "Built release binary not found: $req"
+        }
     }
 
-    # 4. Run automated test suite
+    # 4. Run automated verification suite against BOTH FFmpeg 7 (OBS 31/32) AND FFmpeg 8 (OBS 33)
     if (-not $SkipTests) {
-        Write-Host "Running moonlight-obs automated verification suite..."
-        $extraPaths = @()
-        $depsBins = @(Get-ChildItem -Path (Join-Path $RepoRoot ".deps\obs-deps-*\bin") -Directory -ErrorAction SilentlyContinue)
-        foreach ($d in $depsBins) { $extraPaths += $d.FullName }
-        if (Test-Path "C:\Program Files\obs-studio\bin\64bit") {
-            $extraPaths += "C:\Program Files\obs-studio\bin\64bit"
-        }
+        $ff7Bin = Join-Path $RepoRoot ".deps\obs-deps-$($spec.dependencies.prebuilt.version)-x64\bin"
+        $ff8Bin = Join-Path $RepoRoot ".deps\obs-deps-$($spec.dependencies.'prebuilt-ff8'.version)-x64\bin"
 
         $prevPath = $env:PATH
+        $prevBackend = $env:MOONLIGHT_OBS_CODEC_BACKEND
         try {
-            if ($extraPaths.Count -gt 0) {
-                $env:PATH = ($extraPaths -join ";") + ";" + $env:PATH
-            }
+            Write-Host "Running automated suite (FFmpeg 7 backend / OBS 31-32)..."
+            $env:PATH = "$ff7Bin;$prevPath"
+            $env:MOONLIGHT_OBS_CODEC_BACKEND = "ff7"
             & $TestExe
-            if ($LASTEXITCODE -ne 0) {
-                throw "moonlight-obs-tests.exe failed with exit code $LASTEXITCODE"
-            }
+            if ($LASTEXITCODE -ne 0) { throw "moonlight-obs-tests.exe (FFmpeg 7) failed ($LASTEXITCODE)" }
+
+            Write-Host "Running automated suite (FFmpeg 8 backend / OBS 33)..."
+            $env:PATH = "$ff8Bin;$prevPath"
+            $env:MOONLIGHT_OBS_CODEC_BACKEND = "ff8"
+            & $TestExe
+            if ($LASTEXITCODE -ne 0) { throw "moonlight-obs-tests.exe (FFmpeg 8) failed ($LASTEXITCODE)" }
         } finally {
             $env:PATH = $prevPath
+            $env:MOONLIGHT_OBS_CODEC_BACKEND = $prevBackend
         }
     } else {
         Write-Host "Skipping unit tests (-SkipTests)." -ForegroundColor Yellow
@@ -259,25 +265,41 @@ try {
     }
     $StageBin = Join-Path $StageDir "bin\64bit"
     $StageLocale = Join-Path $StageDir "data\locale"
-    New-Item -ItemType Directory -Path $StageBin, $StageLocale -Force | Out-Null
+    $StageSenderDir = Join-Path $StageDir "sender"
+    New-Item -ItemType Directory -Path $StageBin, $StageLocale, $StageSenderDir -Force | Out-Null
 
     $StageDll = Join-Path $StageBin "moonlight-obs.dll"
-    Copy-Item -LiteralPath $BuiltDll -Destination $StageDll -Force
-    Copy-Item -Path (Join-Path $RepoRoot "data\locale\*.ini") -Destination $StageLocale -Force
+    $StageFf7 = Join-Path $StageBin "moonlight-dec-ff7.dll"
+    $StageFf8 = Join-Path $StageBin "moonlight-dec-ff8.dll"
+    $StageSenderExe = Join-Path $StageSenderDir "MoonlightOBS-Sender.exe"
 
-    # 6. Authenticode-sign the plugin DLL before zipping & compiling the installer
+    Copy-Item -LiteralPath $BuiltDll -Destination $StageDll -Force
+    Copy-Item -LiteralPath $BuiltFf7 -Destination $StageFf7 -Force
+    Copy-Item -LiteralPath $BuiltFf8 -Destination $StageFf8 -Force
+    Copy-Item -Path (Join-Path $RepoRoot "data\locale\*.ini") -Destination $StageLocale -Force
+    Copy-Item -LiteralPath $BuiltSender -Destination $StageSenderExe -Force
+
+    # 6. Authenticode-sign ALL plugin DLLs and the Gaming PC Sender EXE before packaging
     if (-not $Unsigned) {
-        Invoke-SignAndVerify `
-            -SignToolPath $SignToolPath `
-            -FilePath $StageDll `
-            -Description "Moonlight OBS Plugin" `
-            -Sha1Thumbprint $normalizedSha1 `
-            -SubjectName $normalizedSubject `
-            -PrimaryTimestampUrl $TimestampUrl `
-            -BackupTimestampUrl $FallbackTimestampUrl
+        $toSign = @(
+            @{ Path = $StageDll; Desc = "Moonlight OBS Plugin" },
+            @{ Path = $StageFf7; Desc = "Moonlight OBS FFmpeg 7 Decoder Backend" },
+            @{ Path = $StageFf8; Desc = "Moonlight OBS FFmpeg 8 Decoder Backend" },
+            @{ Path = $StageSenderExe; Desc = "Moonlight OBS Sender" }
+        )
+        foreach ($s in $toSign) {
+            Invoke-SignAndVerify `
+                -SignToolPath $SignToolPath `
+                -FilePath $s.Path `
+                -Description $s.Desc `
+                -Sha1Thumbprint $normalizedSha1 `
+                -SubjectName $normalizedSubject `
+                -PrimaryTimestampUrl $TimestampUrl `
+                -BackupTimestampUrl $FallbackTimestampUrl
+        }
     }
 
-    # 7. Package portable ZIP archive (drops straight into C:\ProgramData\obs-studio\plugins\)
+    # 7. Package portable Streaming PC ZIP archive (extract into C:\ProgramData\obs-studio\plugins\)
     $PortableZip = Join-Path $DistDir "moonlight-obs-$Version-windows-x64.zip"
     if (Test-Path -LiteralPath $PortableZip) {
         Remove-Item -LiteralPath $PortableZip -Force
@@ -285,19 +307,20 @@ try {
     $ZipWrapDir = Join-Path $DistDir "_zipwrap"
     if (Test-Path -LiteralPath $ZipWrapDir) { Remove-Item -LiteralPath $ZipWrapDir -Recurse -Force }
     $ZipPluginRoot = Join-Path $ZipWrapDir "moonlight-obs"
-    New-Item -ItemType Directory -Path $ZipPluginRoot -Force | Out-Null
-    Copy-Item -Path (Join-Path $StageDir "*") -Destination $ZipPluginRoot -Recurse -Force
+    New-Item -ItemType Directory -Path "$ZipPluginRoot\bin\64bit", "$ZipPluginRoot\data\locale" -Force | Out-Null
+    Copy-Item -Path (Join-Path $StageBin "*") -Destination "$ZipPluginRoot\bin\64bit" -Force
+    Copy-Item -Path (Join-Path $StageLocale "*") -Destination "$ZipPluginRoot\data\locale" -Force
     Compress-Archive -Path $ZipPluginRoot -DestinationPath $PortableZip -CompressionLevel Optimal
     Remove-Item -LiteralPath $ZipWrapDir -Recurse -Force
 
-    # 8. Compile Inno Setup installer
+    # 8. Compile unified Gaming PC + Streaming PC Inno Setup installer
     $IssPath = Join-Path $RepoRoot "installer\moonlight-obs.iss"
     $InstallerPath = Join-Path $DistDir "MoonlightOBS-Setup-$Version.exe"
     if (Test-Path -LiteralPath $InstallerPath) {
         Remove-Item -LiteralPath $InstallerPath -Force
     }
 
-    Write-Host "Compiling Inno Setup installer..."
+    Write-Host "Compiling unified Inno Setup installer..."
     & $IsccPath "/DMyAppVersion=$Version" "/DStageDir=$StageDir" "/DOutputDirectory=$DistDir" $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"

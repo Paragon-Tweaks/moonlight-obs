@@ -1,34 +1,39 @@
 param(
+    [ValidateSet("RelWithDebInfo", "Release", "Debug")]
+    [string]$Config = "RelWithDebInfo",
     [ValidateSet("System", "User")]
-    [string]$Scope = "System",
-    [string]$Config = "RelWithDebInfo"
+    [string]$Scope = "System"
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
-$DllPath = Join-Path $RepoRoot "build_x64\rundir\$Config\moonlight-obs.dll"
-$PdbPath = Join-Path $RepoRoot "build_x64\rundir\$Config\moonlight-obs.pdb"
-$DataDir = Join-Path $RepoRoot "data"
 
-if (-not (Test-Path $DllPath)) {
-    throw "Built plugin not found at $DllPath. Run cmake --build --preset windows-x64 first."
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$buildBin = Join-Path $repoRoot "build_x64\$Config"
+$dllPath = Join-Path $buildBin "moonlight-obs.dll"
+$ff7Path = Join-Path $buildBin "moonlight-dec-ff7.dll"
+$ff8Path = Join-Path $buildBin "moonlight-dec-ff8.dll"
+$localeSrc = Join-Path $repoRoot "data\locale\en-US.ini"
+
+foreach ($f in @($dllPath, $ff7Path, $ff8Path)) {
+    if (-not (Test-Path -LiteralPath $f)) {
+        throw "Required plugin binary not found: $f. Run 'cmake --build --preset windows-x64 --config $Config' first."
+    }
 }
 
-$BaseDir = if ($Scope -eq "System") {
+$pluginRoot = if ($Scope -eq "System") {
     Join-Path $env:ProgramData "obs-studio\plugins\moonlight-obs"
 } else {
     Join-Path $env:APPDATA "obs-studio\plugins\moonlight-obs"
 }
 
-$BinDest = Join-Path $BaseDir "bin\64bit"
-$DataDest = Join-Path $BaseDir "data"
+$binDir = Join-Path $pluginRoot "bin\64bit"
+$localeDir = Join-Path $pluginRoot "data\locale"
 
-New-Item -ItemType Directory -Force -Path $BinDest, $DataDest | Out-Null
-Copy-Item $DllPath (Join-Path $BinDest "moonlight-obs.dll") -Force
-if (Test-Path $PdbPath) {
-    Copy-Item $PdbPath (Join-Path $BinDest "moonlight-obs.pdb") -Force
-}
-Copy-Item (Join-Path $DataDir "*") $DataDest -Recurse -Force
+New-Item -ItemType Directory -Path $binDir, $localeDir -Force | Out-Null
+Copy-Item -LiteralPath $dllPath -Destination (Join-Path $binDir "moonlight-obs.dll") -Force
+Copy-Item -LiteralPath $ff7Path -Destination (Join-Path $binDir "moonlight-dec-ff7.dll") -Force
+Copy-Item -LiteralPath $ff8Path -Destination (Join-Path $binDir "moonlight-dec-ff8.dll") -Force
+Copy-Item -LiteralPath $localeSrc -Destination (Join-Path $localeDir "en-US.ini") -Force
 
-Write-Host "Installed moonlight-obs ($Config) to: $BaseDir" -ForegroundColor Green
+Write-Host "Installed universal moonlight-obs ($Config, OBS 31.1/32/33) to: $pluginRoot" -ForegroundColor Green
 Write-Host "Restart OBS Studio and open Tools -> Moonlight Settings to pair your gaming PC."

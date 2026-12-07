@@ -13,6 +13,7 @@
 #include "network/host-discovery.hpp"
 #include "network/nv-http.hpp"
 #include "plugin-support.h"
+#include "stream/d3d11-zerocopy.hpp"
 #include "stream/session-supervisor.hpp"
 #include "ui/settings-dialog.hpp"
 
@@ -23,12 +24,21 @@
 
 #include <QMainWindow>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <d3d11.h>
+#include <dxgi.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace moonlight_obs {
@@ -107,13 +117,66 @@ void resolveObsCanvasDefaults(int &outW, int &outH, int &outFps)
 	}
 }
 
+#ifdef _WIN32
+// Finds the exact DXGI adapter index matching OBS Studio's active D3D11 device so FFmpeg D3D11VA
+// decodes on the exact same GPU as OBS (fixes silent zero-copy failures on dual-GPU laptops/desktops!).
+int detectObsD3D11AdapterIndex()
+{
+	auto *obsDev = static_cast<ID3D11Device *>(gs_get_device_obj());
+	if (!obsDev) {
+		return -1;
+	}
+	IDXGIDevice *dxgiDev = nullptr;
+	if (FAILED(obsDev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgiDev))) || !dxgiDev) {
+		return -1;
+	}
+	IDXGIAdapter *obsAdapter = nullptr;
+	HRESULT hr = dxgiDev->GetAdapter(&obsAdapter);
+	dxgiDev->Release();
+	if (FAILED(hr) || !obsAdapter) {
+		return -1;
+	}
+	DXGI_ADAPTER_DESC obsDesc = {};
+	hr = obsAdapter->GetDesc(&obsDesc);
+	obsAdapter->Release();
+	if (FAILED(hr)) {
+		return -1;
+	}
+
+	int foundIdx = -1;
+	IDXGIFactory1 *factory = nullptr;
+	if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) && factory) {
+		IDXGIAdapter1 *ad = nullptr;
+		for (UINT i = 0; factory->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+			DXGI_ADAPTER_DESC1 desc = {};
+			if (SUCCEEDED(ad->GetDesc1(&desc))) {
+				if (desc.AdapterLuid.LowPart == obsDesc.AdapterLuid.LowPart &&
+				    desc.AdapterLuid.HighPart == obsDesc.AdapterLuid.HighPart) {
+					foundIdx = static_cast<int>(i);
+					ad->Release();
+					break;
+				}
+			}
+			ad->Release();
+		}
+		factory->Release();
+	}
+	return foundIdx;
+}
+#endif
+
 class MoonlightSourceContext {
 public:
+	static constexpr uint32_t kGpuSlots = D3D11ZeroCopy::kSharedSlotCount;
+
 	MoonlightSourceContext(obs_data_t *settings, obs_source_t *source) : source_(source)
 	{
 #ifdef _WIN32
 		obs_enter_graphics();
 		canUseD3D11ZeroCopy_ = (gs_get_device_type() == GS_DEVICE_DIRECT3D_11);
+		if (canUseD3D11ZeroCopy_) {
+			obsAdapterIndex_ = detectObsD3D11AdapterIndex();
+		}
 		obs_leave_graphics();
 #endif
 
@@ -124,7 +187,10 @@ public:
 		}
 		cbs.onAudioFrame = [this](const DecodedAudioFrame &daf) { handleAudioFrame(daf); };
 		cbs.onClearVideoFrame = [this]() { clearVideoFrame(); };
-		cbs.onStatusChanged = [this](const StatusSnapshot &) {
+		cbs.onStatusChanged = [this](const StatusSnapshot &snap) {
+			if (snap.state == ConnectionState::Streaming) {
+				maybeAutoRefreshAppsAsync();
+			}
 			if (source_) {
 				obs_source_update_properties(source_);
 			}
@@ -138,6 +204,7 @@ public:
 
 	~MoonlightSourceContext()
 	{
+		alive_->store(false);
 		if (supervisor_) {
 			supervisor_->stop();
 		}
@@ -146,9 +213,13 @@ public:
 		obs_leave_graphics();
 	}
 
+	obs_source_t *source() const { return source_; }
+	int obsAdapterIndex() const { return obsAdapterIndex_; }
+
 	void update(obs_data_t *settings)
 	{
 		StreamSettings cfg = parseSettings(settings);
+		cfg.preferredAdapterIndex = obsAdapterIndex_;
 		{
 			std::lock_guard<std::mutex> lock(appsMutex_);
 			selectedHostUuid_ = cfg.hostUuid;
@@ -220,7 +291,7 @@ public:
 				cpuH = cpuHeight_;
 				cpuSeq = cpuFrameSeq_;
 				if (cpuSeq != uploadedCpuSeq_ && !cpuBgraBuf_.empty()) {
-					renderStagingBuf_ = cpuBgraBuf_;
+					renderStagingBuf_.swap(cpuBgraBuf_);
 					needCpuUpload = true;
 				}
 			}
@@ -232,7 +303,7 @@ public:
 		if (mode == RenderMode::GpuZeroCopy && gpuHandle != 0) {
 #ifdef _WIN32
 			if (openedGpuGen_ != gpuGen) {
-				for (int i = 0; i < 2; ++i) {
+				for (uint32_t i = 0; i < kGpuSlots; ++i) {
 					if (obsSharedTex_[i]) {
 						gs_texture_destroy(obsSharedTex_[i]);
 						obsSharedTex_[i] = nullptr;
@@ -374,6 +445,33 @@ public:
 		}
 	}
 
+	void maybeAutoRefreshAppsAsync()
+	{
+		std::string targetUuid;
+		{
+			std::lock_guard<std::mutex> lock(appsMutex_);
+			targetUuid = selectedHostUuid_;
+			if (targetUuid.empty() || (cachedAppsHostUuid_ == targetUuid && !cachedApps_.empty())) {
+				return;
+			}
+		}
+		if (appsFetchInFlight_.exchange(true)) {
+			return;
+		}
+		auto alive = alive_;
+		std::thread([this, alive, targetUuid]() {
+			if (alive->load()) {
+				refreshAppsForHost(targetUuid);
+				if (alive->load() && source_) {
+					obs_source_update_properties(source_);
+				}
+			}
+			if (alive->load()) {
+				appsFetchInFlight_.store(false);
+			}
+		}).detach();
+	}
+
 	static StreamSettings parseSettings(obs_data_t *settings)
 	{
 		StreamSettings cfg;
@@ -436,7 +534,7 @@ private:
 
 	void destroyGpuResources()
 	{
-		for (int i = 0; i < 2; ++i) {
+		for (uint32_t i = 0; i < kGpuSlots; ++i) {
 			if (obsSharedTex_[i]) {
 				gs_texture_destroy(obsSharedTex_[i]);
 				obsSharedTex_[i] = nullptr;
@@ -455,6 +553,9 @@ private:
 	{
 		std::lock_guard<std::mutex> lock(frameMutex_);
 		hasFrame_ = false;
+		for (uint32_t i = 0; i < kGpuSlots; ++i) {
+			gpuSlotHandles_[i] = 0;
+		}
 	}
 
 	void handleGpuVideoFrame(const GpuSharedFrame &gf)
@@ -464,7 +565,7 @@ private:
 			std::lock_guard<std::mutex> lock(frameMutex_);
 			firstGpuFrame = !loggedActivePipeline_;
 			loggedActivePipeline_ = true;
-			uint32_t slot = gf.slotIndex & 1u;
+			uint32_t slot = gf.slotIndex % kGpuSlots;
 			gpuSlotHandles_[slot] = gf.sharedHandle;
 			gpuActiveSlot_ = slot;
 			gpuGeneration_ = gf.generation;
@@ -540,6 +641,7 @@ private:
 
 	obs_source_t *source_ = nullptr;
 	bool canUseD3D11ZeroCopy_ = false;
+	int obsAdapterIndex_ = -1;
 	std::unique_ptr<SessionSupervisor> supervisor_;
 
 	// Shared state between decode thread and OBS graphics thread
@@ -547,7 +649,7 @@ private:
 	bool hasFrame_ = false;
 	bool loggedActivePipeline_ = false;
 	RenderMode renderMode_ = RenderMode::None;
-	uint32_t gpuSlotHandles_[2] = {0, 0};
+	uint32_t gpuSlotHandles_[kGpuSlots] = {};
 	uint32_t gpuActiveSlot_ = 0;
 	uint64_t gpuGeneration_ = 0;
 	bool gpuHdrScrgb_ = false;
@@ -562,8 +664,8 @@ private:
 	std::atomic<bool> isHdrScrgb_{false};
 
 	// Owned exclusively by OBS graphics thread
-	gs_texture_t *obsSharedTex_[2] = {nullptr, nullptr};
-	uint32_t openedGpuHandles_[2] = {0, 0};
+	gs_texture_t *obsSharedTex_[kGpuSlots] = {};
+	uint32_t openedGpuHandles_[kGpuSlots] = {};
 	uint64_t openedGpuGen_ = 0;
 
 	gs_texture_t *cpuTex_ = nullptr;
@@ -571,6 +673,9 @@ private:
 	uint32_t cpuTexH_ = 0;
 	uint64_t uploadedCpuSeq_ = 0;
 	std::vector<uint8_t> renderStagingBuf_;
+
+	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+	std::atomic<bool> appsFetchInFlight_{false};
 
 	mutable std::mutex appsMutex_;
 	std::string selectedHostUuid_;
@@ -628,11 +733,29 @@ bool onResolutionChanged(obs_properties_t *props, obs_property_t * /*prop*/, obs
 	return true;
 }
 
-bool onManageHostsClicked(obs_properties_t *props, obs_property_t * /*prop*/, void * /*data*/)
+bool onManageHostsClicked(obs_properties_t *props, obs_property_t * /*prop*/, void *data)
 {
 	openSettingsDialog();
+	auto *ctx = static_cast<MoonlightSourceContext *>(data);
 	if (obs_property_t *hostProp = obs_properties_get(props, kPropHostUuid)) {
 		populateHostList(hostProp);
+	}
+	// If no host was selected yet and the user just paired one, auto-select it immediately!
+	if (ctx && ctx->selectedHostUuid().empty() && ctx->source()) {
+		auto hosts = PluginConfig::instance().hosts();
+		if (!hosts.empty()) {
+			const std::string &newUuid = hosts.front().uuid;
+			obs_data_t *s = obs_source_get_settings(ctx->source());
+			if (s) {
+				obs_data_set_string(s, kPropHostUuid, newUuid.c_str());
+				obs_source_update(ctx->source(), s);
+				obs_data_release(s);
+			}
+			ctx->setSelectedHostUuid(newUuid);
+			if (obs_property_t *appProp = obs_properties_get(props, kPropAppId)) {
+				populateAppList(appProp, ctx, newUuid);
+			}
+		}
 	}
 	return true;
 }
@@ -865,7 +988,21 @@ obs_properties_t *moonlight_source_properties(void *data)
 					OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(codecProp, obs_module_text("Prop.CodecAuto"), static_cast<int>(CodecPreference::Auto));
 	obs_property_list_add_int(codecProp, obs_module_text("Prop.CodecHevc"), static_cast<int>(CodecPreference::Hevc));
-	obs_property_list_add_int(codecProp, obs_module_text("Prop.CodecAv1"), static_cast<int>(CodecPreference::Av1));
+	bool showAv1 = true;
+#ifdef _WIN32
+	int adapterIdx = ctx ? ctx->obsAdapterIndex() : -1;
+	auto gpuCaps = D3D11ZeroCopy::probeGpuDecodeCaps(adapterIdx);
+	if (gpuCaps.probed && !gpuCaps.hasAv1Hw) {
+		showAv1 = false;
+		obs_property_set_long_description(
+			codecProp,
+			"AV1 is hidden because this Streaming PC's GPU does not have a hardware AV1 decoder. Use Auto or HEVC instead.");
+	}
+#endif
+	if (showAv1) {
+		obs_property_list_add_int(codecProp, obs_module_text("Prop.CodecAv1"),
+					  static_cast<int>(CodecPreference::Av1));
+	}
 	obs_property_list_add_int(codecProp, obs_module_text("Prop.CodecH264"), static_cast<int>(CodecPreference::H264));
 
 	obs_properties_add_bool(vidGroup, kPropHdr, obs_module_text("Prop.Hdr"));

@@ -216,6 +216,20 @@ bool SessionSupervisor::shouldBeConnectedLocked() const
 void SessionSupervisor::disconnectActiveSession(bool sendCancelIfConfigured)
 {
 	bool wasStreaming = session_.isRunning();
+	// Invalidate shared GPU texture handles before destroying the decoder's D3D11 textures
+	if (wasStreaming && callbacks_.onClearVideoFrame) {
+		StreamSettings snap;
+		bool visible = true;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			snap = settings_;
+			visible = sourceVisible_;
+		}
+		bool keepLastHidden = (!visible && snap.hiddenBehavior == HiddenBehavior::DisconnectKeepLast);
+		if (!keepLastHidden) {
+			callbacks_.onClearVideoFrame();
+		}
+	}
 	session_.stop();
 
 	if (wasStreaming && sendCancelIfConfigured && !activeAddress_.empty() && !activeServerCertPem_.empty()) {
