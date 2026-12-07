@@ -13,19 +13,23 @@ on:
         default: false
         type: boolean
 
+# Least privilege: every job is read-only unless it explicitly needs more (only the draft-release job writes).
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
     name: Windows x64 (Universal OBS 31-33 + Gaming PC Sender)
     runs-on: windows-2022
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository (with submodules)
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Cache OBS dependencies (.deps)
         uses: actions/cache@v4
@@ -79,8 +83,27 @@ jobs:
             dist/moonlight-obs-*-windows-x64.zip
             dist/SHA256SUMS.txt
 
-      - name: Create unsigned draft GitHub Release (optional)
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_draft_release == true
+  draft-release:
+    name: Create unsigned draft GitHub Release (optional)
+    needs: build-windows
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft_release == true
+    runs-on: windows-2022
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository (metadata only)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: moonlight-obs-windows-x64-unsigned
+          path: dist
+
+      - name: Create unsigned draft GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,6 +114,8 @@ jobs:
             dist/MoonlightOBS-Setup-$ver.exe `
             dist/moonlight-obs-$ver-windows-x64.zip `
             dist/SHA256SUMS.txt `
+            --repo "${{ github.repository }}" `
+            --target "${{ github.sha }}" `
             --title "Moonlight OBS $tag" `
             --generate-notes `
             --draft

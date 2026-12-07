@@ -6,6 +6,7 @@
 
 #include "config/identity-manager.hpp"
 #include "config/plugin-config.hpp"
+#include "network/host-discovery.hpp"
 #include "network/nv-http.hpp"
 #include "network/nv-pairing.hpp"
 #include "stream/codec-proxy.hpp"
@@ -30,9 +31,12 @@
 #include <d3d11.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -804,6 +808,234 @@ bool testUpdateChecker()
 	return true;
 }
 
+// M1: chunked-transfer integer overflow + response size cap
+bool testChunkedAndResponseCap()
+{
+	std::string out;
+	// Classic 64-bit wraparound: pos + 0xFFFFFFFFFFFFFFEE overflows. Must be rejected (no crash / hang / OOB read).
+	CHECK(!NvHttp::decodeChunkedBody("FFFFFFFFFFFFFFEE\r\nabc\r\n0\r\n\r\n", out),
+	      "Overflowing chunk size FFFFFFFFFFFFFFEE must be rejected");
+	CHECK(out.size() <= 3, "Overflowing chunk must not produce a body");
+	CHECK(!NvHttp::decodeChunkedBody("FFFFFFFF\r\nabc\r\n", out), "Chunk larger than buffer must be rejected");
+	CHECK(!NvHttp::decodeChunkedBody("12xz\r\nabc\r\n", out), "Non-hex chunk size must be rejected");
+	CHECK(!NvHttp::decodeChunkedBody("123456789\r\nabc\r\n", out), "Over-long chunk size must be rejected");
+	CHECK(NvHttp::decodeChunkedBody("3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\n", out) && out == "abcde",
+	      "Valid chunked body failed to decode");
+
+	// Loopback server streaming a 3 MB response: client must stop at the 2 MB cap with a clean error.
+	NvHttp::ensureSocketsInitialized();
+	SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	CHECK(listenSock != INVALID_SOCKET, "socket() failed");
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	CHECK(bind(listenSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 && listen(listenSock, 4) == 0,
+	      "bind/listen failed");
+	int alen = sizeof(addr);
+	getsockname(listenSock, reinterpret_cast<sockaddr *>(&addr), &alen);
+	uint16_t port = ntohs(addr.sin_port);
+
+	std::thread server([listenSock]() {
+		SOCKET c = accept(listenSock, nullptr, nullptr);
+		if (c == INVALID_SOCKET)
+			return;
+		char reqBuf[4096];
+		recv(c, reqBuf, sizeof(reqBuf), 0);
+		std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nConnection: close\r\n\r\n";
+		send(c, hdr.data(), static_cast<int>(hdr.size()), 0);
+		std::string junk(64 * 1024, 'A');
+		for (int i = 0; i < 48; ++i) { // 3 MB
+			if (send(c, junk.data(), static_cast<int>(junk.size()), 0) <= 0)
+				break;
+		}
+		closesocket(c);
+	});
+
+	NvHttp http("127.0.0.1", port, 0, "", true);
+	NvHttpResult res = http.rawGet(false, "serverinfo", "", 10000);
+	server.join();
+	closesocket(listenSock);
+	CHECK(!res.ok() && res.errorMessage.find("too large") != std::string::npos,
+	      "Expected oversized response to be rejected, got: " + res.errorMessage);
+
+	std::cout << "[PASS] testChunkedAndResponseCap (overflow-safe chunk decoding + 2 MB response cap)" << std::endl;
+	return true;
+}
+
+// M3 + L6 + L3: host string sanitization, mDNS target filtering, fail-closed RNG
+bool testHostStringSanitizationAndDiscoveryFilters()
+{
+	std::string evil = std::string("<a href=\"\\\\evil\\share\">Gaming&PC</a>") + '\x01' + '\x1F' + '\x7F' + "OK";
+	std::string clean = NvHttp::sanitizeHostString(evil);
+	CHECK(clean.find_first_of("<>&") == std::string::npos, "Markup characters not stripped: " + clean);
+	for (unsigned char c : clean) {
+		CHECK(c >= 0x20 && c != 0x7F, "Control character not stripped");
+	}
+	CHECK(clean.find("GamingPC") != std::string::npos && clean.find("OK") != std::string::npos,
+	      "Sanitizer removed legitimate text: " + clean);
+	CHECK(NvHttp::sanitizeHostString(std::string(500, 'x')).size() == NvHttp::kMaxHostFieldLen,
+	      "Hostname length cap not enforced");
+
+	// XML entities decode to markup inside pugixml: parsed hostname / app names must still be plain text
+	ServerInfo si;
+	CHECK(NvHttp::parseServerInfoXml("<root status_code=\"200\"><uniqueid>U1</uniqueid>"
+					 "<hostname>&lt;img src=\\\\10.0.0.5\\x&gt;PC&amp;1</hostname></root>",
+					 47989, si),
+	      "parseServerInfoXml failed");
+	CHECK(si.hostname.find_first_of("<>&") == std::string::npos, "Hostname still contains markup: " + si.hostname);
+	std::vector<NvApp> apps;
+	CHECK(NvHttp::parseAppListXml("<root status_code=\"200\"><App><ID>5</ID><AppTitle>&lt;b&gt;Steam&lt;/b&gt;"
+				      "</AppTitle></App></root>",
+				      apps) &&
+		      apps.size() == 1,
+	      "parseAppListXml failed");
+	CHECK(apps[0].name.find_first_of("<>&") == std::string::npos, "App name still contains markup");
+	NvHttpResult st = NvHttp::verifyXmlResponseStatus(
+		"<root status_code=\"500\" status_message=\"&lt;a href='file://x'&gt;oops&lt;/a&gt;\"/>");
+	CHECK(st.errorMessage.find_first_of("<>") == std::string::npos, "status_message not sanitized");
+
+	// L6: only private RFC1918 / link-local IPv4 accepted from mDNS
+	CHECK(HostDiscovery::isPrivateLanIpv4("192.168.1.50"), "192.168/16 should be private");
+	CHECK(HostDiscovery::isPrivateLanIpv4("10.20.30.40"), "10/8 should be private");
+	CHECK(HostDiscovery::isPrivateLanIpv4("172.16.0.1") && HostDiscovery::isPrivateLanIpv4("172.31.255.254"),
+	      "172.16/12 should be private");
+	CHECK(HostDiscovery::isPrivateLanIpv4("169.254.10.10"), "Link-local should be accepted");
+	CHECK(!HostDiscovery::isPrivateLanIpv4("172.32.0.1"), "172.32 is public");
+	CHECK(!HostDiscovery::isPrivateLanIpv4("8.8.8.8"), "Public IP must be rejected");
+	CHECK(!HostDiscovery::isPrivateLanIpv4("127.0.0.1"), "Loopback must be rejected");
+	CHECK(!HostDiscovery::isPrivateLanIpv4("0.0.0.0"), "0.0.0.0 must be rejected");
+	CHECK(!HostDiscovery::isPrivateLanIpv4("224.0.0.251"), "Multicast must be rejected");
+	CHECK(!HostDiscovery::isPrivateLanIpv4("fe80::1") && !HostDiscovery::isPrivateLanIpv4(""),
+	      "Non-IPv4 must be rejected");
+
+	// L3: RNG never returns zero-length/zeroed output on success; PINs are always 4 digits
+	auto r = IdentityManager::randomBytes(32);
+	CHECK(r.size() == 32, "randomBytes size mismatch");
+	bool allZero = std::all_of(r.begin(), r.end(), [](uint8_t b) { return b == 0; });
+	CHECK(!allZero, "randomBytes returned all-zero bytes");
+	for (int i = 0; i < 50; ++i) {
+		std::string pin = IdentityManager::generatePairingPin();
+		CHECK(pin.size() == 4 && std::all_of(pin.begin(), pin.end(), [](char c) { return c >= '0' && c <= '9'; }),
+		      "Invalid pairing PIN: " + pin);
+	}
+	PairResult badPin = NvPairingManager::pair("127.0.0.1", 1, "");
+	CHECK(badPin.state == PairState::Failed, "Empty PIN (RNG failure) must fail closed");
+
+	std::cout << "[PASS] testHostStringSanitizationAndDiscoveryFilters (rich-text/UNC stripping + mDNS RFC1918 filter + RNG)"
+		  << std::endl;
+	return true;
+}
+
+// M7 + L7: updater URL / redirect / filename validation and Authenticode gate
+bool testUpdaterUrlValidation()
+{
+	const std::string good =
+		"https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/MoonlightOBS-Setup-0.3.0.exe";
+	CHECK(UpdateChecker::isTrustedInstallerUrl(good), "Valid release installer URL rejected");
+	CHECK(UpdateChecker::isTrustedDownloadUrl(good), "Valid download URL rejected");
+	CHECK(UpdateChecker::isTrustedDownloadUrl(
+		      "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc"),
+	      "GitHub CDN redirect target rejected");
+	CHECK(UpdateChecker::isTrustedDownloadUrl("https://release-assets.githubusercontent.com/x/y?sig=1"),
+	      "release-assets CDN rejected");
+
+	// http://, foreign hosts, look-alike hosts, credentials, ports
+	CHECK(!UpdateChecker::isTrustedDownloadUrl(
+		      "http://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/Setup.exe"),
+	      "http:// must be rejected");
+	CHECK(!UpdateChecker::isTrustedDownloadUrl("https://evil.example.com/Setup.exe"), "Foreign host accepted");
+	CHECK(!UpdateChecker::isTrustedDownloadUrl("https://github.com.evil.com/Setup.exe"), "Look-alike host accepted");
+	CHECK(!UpdateChecker::isTrustedDownloadUrl("https://github.com@evil.com/Setup.exe"), "Userinfo trick accepted");
+	CHECK(!UpdateChecker::isTrustedDownloadUrl("https://github.com:8443/x.exe"), "Non-443 port accepted");
+	CHECK(!UpdateChecker::isTrustedDownloadUrl("file://\\\\evil\\share\\Setup.exe"), "file:// accepted");
+
+	// Installer URL must be THIS repo's release download path, no traversal
+	CHECK(!UpdateChecker::isTrustedInstallerUrl(
+		      "https://github.com/Other-Org/moonlight-obs/releases/download/v0.3.0/Setup.exe"),
+	      "Other repo accepted");
+	CHECK(!UpdateChecker::isTrustedInstallerUrl(
+		      "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/../../evil.exe"),
+	      "Path traversal accepted");
+	CHECK(!UpdateChecker::isTrustedInstallerUrl(
+		      "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/%2e%2e/evil.exe"),
+	      "Encoded traversal accepted");
+	CHECK(!UpdateChecker::isTrustedInstallerUrl(
+		      "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/Setup.zip"),
+	      "Non-.exe installer accepted");
+
+	// Release page links (L7)
+	CHECK(UpdateChecker::isTrustedReleasePageUrl(
+		      "https://github.com/Paragon-Tweaks/moonlight-obs/releases/tag/v0.3.0"),
+	      "Valid release page rejected");
+	CHECK(!UpdateChecker::isTrustedReleasePageUrl("https://github.com/Paragon-Tweaks/moonlight-obs-evil/x"),
+	      "Prefix-confusion repo accepted");
+	CHECK(!UpdateChecker::isTrustedReleasePageUrl("file:///C:/Windows/System32/calc.exe"), "file:// page accepted");
+
+	// Filename sanitization (path traversal)
+	CHECK(UpdateChecker::sanitizeInstallerFileName("..\\..\\Windows\\evil.exe") ==
+		      UpdateChecker::kSafeInstallerFileName,
+	      "Backslash traversal filename accepted");
+	CHECK(UpdateChecker::sanitizeInstallerFileName("../evil.exe") == UpdateChecker::kSafeInstallerFileName,
+	      "Slash traversal filename accepted");
+	CHECK(UpdateChecker::sanitizeInstallerFileName("C:evil.exe") == UpdateChecker::kSafeInstallerFileName,
+	      "Drive-relative filename accepted");
+	CHECK(UpdateChecker::sanitizeInstallerFileName("Setup.dll") == UpdateChecker::kSafeInstallerFileName,
+	      "Non-.exe filename accepted");
+	CHECK(UpdateChecker::sanitizeInstallerFileName("MoonlightOBS-Setup-0.3.0.exe") == "MoonlightOBS-Setup-0.3.0.exe",
+	      "Valid filename altered");
+
+	// Hostile release JSON: untrusted installer + html_url must be dropped
+	ReleaseInfo info;
+	CHECK(UpdateChecker::parseGitHubReleaseJson(R"({
+		"tag_name": "v9.0.0",
+		"html_url": "file://\\\\evil\\share",
+		"assets": [
+			{"name": "..\\..\\evil.exe", "size": 1, "browser_download_url": "http://evil.example.com/evil.exe"}
+		]
+	})",
+						    info),
+	      "parseGitHubReleaseJson failed on hostile JSON");
+	CHECK(info.installerUrl.empty(), "Untrusted installer URL was accepted");
+	CHECK(info.htmlUrl == "https://github.com/Paragon-Tweaks/moonlight-obs/releases",
+	      "Untrusted html_url not replaced: " + info.htmlUrl);
+
+	ReleaseInfo traversal;
+	CHECK(UpdateChecker::parseGitHubReleaseJson(R"({
+		"tag_name": "v9.0.0",
+		"html_url": "https://github.com/Paragon-Tweaks/moonlight-obs/releases/tag/v9.0.0",
+		"assets": [
+			{"name": "..\\..\\Start Menu\\evil.exe", "size": 1,
+			 "browser_download_url": "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v9.0.0/MoonlightOBS-Setup-9.0.0.exe"}
+		]
+	})",
+						    traversal),
+	      "parseGitHubReleaseJson failed on traversal JSON");
+	CHECK(traversal.installerFileName == UpdateChecker::kSafeInstallerFileName,
+	      "Traversal asset name not sanitized: " + traversal.installerFileName);
+
+	// downloadFile refuses untrusted URLs before any network I/O
+	std::string dlErr;
+	CHECK(!UpdateChecker::downloadFile("http://github.com/x.exe", "unused.exe", "test", nullptr, nullptr, dlErr),
+	      "downloadFile accepted http://");
+
+#ifdef _WIN32
+	// Authenticode gate: an unsigned file must be rejected
+	auto unsignedPath = std::filesystem::temp_directory_path() / "moonlight-obs-test-unsigned.exe";
+	{
+		std::ofstream f(unsignedPath, std::ios::binary | std::ios::trunc);
+		f << "MZ not a real signed installer";
+	}
+	std::string sigErr;
+	CHECK(!UpdateChecker::verifyInstallerSignature(unsignedPath.string(), sigErr), "Unsigned installer accepted");
+	std::error_code ec;
+	std::filesystem::remove(unsignedPath, ec);
+#endif
+
+	std::cout << "[PASS] testUpdaterUrlValidation (https-only + trusted hosts + traversal + Authenticode gate)"
+		  << std::endl;
+	return true;
+}
+
 bool testFractionalFpsConfig()
 {
 	ServerInfo info;
@@ -856,9 +1088,51 @@ bool testGpuDecodeCaps()
 
 } // namespace
 
+#ifdef _WIN32
+// The codec proxy loads its sidecar with LOAD_LIBRARY_SEARCH_* flags (plugin dir, OBS exe dir, System32, and
+// explicitly registered directories; never CWD or PATH). Inside OBS, FFmpeg lives next to obs64.exe. For this
+// standalone test process, explicitly register the FFmpeg bin directory that build-release.ps1 puts first on PATH.
+void registerFfmpegDllDirectoryFromPath()
+{
+	const char *backend = std::getenv("MOONLIGHT_OBS_CODEC_BACKEND");
+	std::vector<std::wstring> wanted;
+	if (backend && std::string(backend) == "ff7") {
+		wanted = {L"avcodec-61.dll"};
+	} else if (backend && std::string(backend) == "ff8") {
+		wanted = {L"avcodec-62.dll"};
+	} else {
+		wanted = {L"avcodec-62.dll", L"avcodec-61.dll"};
+	}
+	std::vector<wchar_t> buf(32768);
+	DWORD len = GetEnvironmentVariableW(L"PATH", buf.data(), static_cast<DWORD>(buf.size()));
+	if (len == 0 || len >= buf.size()) {
+		return;
+	}
+	std::wstringstream ss(std::wstring(buf.data(), len));
+	std::wstring dir;
+	while (std::getline(ss, dir, L';')) {
+		if (dir.empty()) {
+			continue;
+		}
+		for (const auto &dll : wanted) {
+			std::filesystem::path candidate = std::filesystem::path(dir) / dll;
+			std::error_code ec;
+			if (std::filesystem::exists(candidate, ec) && std::filesystem::path(dir).is_absolute()) {
+				AddDllDirectory(dir.c_str());
+				std::wcout << L"  Registered FFmpeg DLL directory for tests: " << dir << std::endl;
+				return;
+			}
+		}
+	}
+}
+#endif
+
 int main()
 {
 	std::cout << "=== moonlight-obs automated verification suite ===" << std::endl;
+#ifdef _WIN32
+	registerFfmpegDllDirectoryFromPath();
+#endif
 	bool ok = true;
 	ok = ok && testIdentityAndConfig();
 	ok = ok && testCryptoPrimitives();
@@ -866,6 +1140,9 @@ int main()
 	ok = ok && testDecoders();
 	ok = ok && testD3D11ZeroCopyInterop();
 	ok = ok && testUpdateChecker();
+	ok = ok && testChunkedAndResponseCap();
+	ok = ok && testHostStringSanitizationAndDiscoveryFilters();
+	ok = ok && testUpdaterUrlValidation();
 	ok = ok && testFractionalFpsConfig();
 	ok = ok && testGpuDecodeCaps();
 	if (!ok) {

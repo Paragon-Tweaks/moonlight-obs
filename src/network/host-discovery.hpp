@@ -31,6 +31,7 @@ struct DiscoveredHost {
 	uint16_t httpsPort = 47984;
 	std::string macAddress;
 	bool paired = false;
+	bool verified = false;
 	std::chrono::steady_clock::time_point lastSeen;
 };
 
@@ -55,6 +56,10 @@ public:
 	// Sends Wake-on-LAN magic packets to broadcast + known IP on standard & Sunshine ports.
 	static bool sendWakeOnLan(const std::string &macAddress, const std::string &lastIp = "",
 				  uint16_t httpPort = 47989);
+
+	// True only for RFC1918 private (10/8, 172.16/12, 192.168/16) and link-local (169.254/16) IPv4 literals.
+	// mDNS-advertised addresses outside these ranges are ignored so a rogue reply cannot aim probes elsewhere.
+	static bool isPrivateLanIpv4(const std::string &ip);
 
 private:
 	HostDiscovery() = default;

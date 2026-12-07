@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -24,7 +26,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <softpub.h>
+#include <wincrypt.h>
 #include <winhttp.h>
+#include <wintrust.h>
 #endif
 
 using json = nlohmann::json;
@@ -121,6 +126,20 @@ std::wstring utf8ToWide(const std::string &s)
 	return out;
 }
 
+std::string wideToUtf8(const std::wstring &w)
+{
+	if (w.empty()) {
+		return {};
+	}
+	int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+	if (len <= 0) {
+		return {};
+	}
+	std::string out(static_cast<size_t>(len), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+	return out;
+}
+
 bool winHttpGetToString(const std::string &url, const std::string &userAgent, int timeoutMs, int &outStatusCode,
 			std::string &outBody, std::string &outError)
 {
@@ -168,9 +187,9 @@ bool winHttpGetToString(const std::string &url, const std::string &userAgent, in
 		return false;
 	}
 
-	// Ensure GitHub API receives JSON + Accept header and follows redirects automatically
+	// Ensure GitHub API receives JSON + Accept header; follow redirects but never downgrade HTTPS -> HTTP
 	const wchar_t *headers = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
-	DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+	DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
 	WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
 	bool ok = false;
@@ -194,9 +213,13 @@ bool winHttpGetToString(const std::string &url, const std::string &userAgent, in
 			if (!WinHttpReadData(hRequest, buf, toRead, &bytesRead) || bytesRead == 0) {
 				break;
 			}
+			if (outBody.size() + bytesRead > (4u * 1024u * 1024u)) {
+				outError = "GitHub response too large";
+				break;
+			}
 			outBody.append(buf, bytesRead);
 		}
-		ok = true;
+		ok = outError.empty();
 	} else {
 		DWORD err = GetLastError();
 		outError = "Network error checking GitHub (WinHTTP error " + std::to_string(err) + ")";
@@ -273,7 +296,214 @@ bool UpdateChecker::shouldPromptOnStartup(const std::string &currentVersion, con
 	return true;
 }
 
-bool UpdateChecker::parseGitHubReleaseJson(const std::string &jsonBody, ReleaseInfo &outInfo)
+namespace {
+
+bool startsWith(const std::string &s, const std::string &prefix)
+{
+	return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+// Rejects control chars, whitespace, backslashes, and percent-encoded separators/dots that could smuggle
+// traversal or host confusion past simple prefix checks.
+bool hasUnsafeUrlChars(const std::string &url)
+{
+	for (unsigned char c : url) {
+		if (c <= 0x20 || c == 0x7F || c == '\\' || c == '"' || c == '<' || c == '>' || c == '`' || c == '{' ||
+		    c == '}' || c == '|' || c == '^') {
+			return true;
+		}
+	}
+	std::string low = toLowerCopy(url);
+	return low.find("%2e") != std::string::npos || low.find("%2f") != std::string::npos ||
+	       low.find("%5c") != std::string::npos || low.find("%00") != std::string::npos;
+}
+
+bool isValidRepoSlug(const std::string &repo)
+{
+	size_t slash = repo.find('/');
+	if (repo.empty() || slash == std::string::npos || slash == 0 || slash + 1 >= repo.size() ||
+	    repo.find('/', slash + 1) != std::string::npos) {
+		return false;
+	}
+	for (char c : repo) {
+		if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '/')) {
+			return false;
+		}
+	}
+	return repo.find("..") == std::string::npos;
+}
+
+} // namespace
+
+bool UpdateChecker::isTrustedDownloadUrl(const std::string &url)
+{
+	static const char *kPrefix = "https://";
+	if (!startsWith(toLowerCopy(url), kPrefix) || hasUnsafeUrlChars(url)) {
+		return false;
+	}
+	std::string rest = url.substr(std::strlen(kPrefix));
+	size_t pathStart = rest.find_first_of("/?#");
+	std::string authority = toLowerCopy(rest.substr(0, pathStart));
+	if (authority.empty() || authority.find('@') != std::string::npos) {
+		return false; // no embedded credentials / userinfo host confusion
+	}
+	// Only the default HTTPS port is allowed
+	if (authority.size() > 4 && authority.compare(authority.size() - 4, 4, ":443") == 0) {
+		authority.resize(authority.size() - 4);
+	}
+	if (authority.find(':') != std::string::npos) {
+		return false;
+	}
+	static const char *kTrustedHosts[] = {
+		"github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"github-releases.githubusercontent.com",
+	};
+	for (const char *h : kTrustedHosts) {
+		if (authority == h) {
+			if (pathStart == std::string::npos) {
+				return true;
+			}
+			std::string path = rest.substr(pathStart);
+			size_t q = path.find_first_of("?#");
+			std::string pathOnly = path.substr(0, q);
+			return pathOnly.find("/../") == std::string::npos && pathOnly.find("/./") == std::string::npos &&
+			       !(pathOnly.size() >= 3 && pathOnly.compare(pathOnly.size() - 3, 3, "/..") == 0);
+		}
+	}
+	return false;
+}
+
+bool UpdateChecker::isTrustedInstallerUrl(const std::string &url, const std::string &githubRepo)
+{
+	if (!isValidRepoSlug(githubRepo) || !isTrustedDownloadUrl(url)) {
+		return false;
+	}
+	std::string prefix = "https://github.com/" + githubRepo + "/releases/download/";
+	if (!startsWith(toLowerCopy(url), toLowerCopy(prefix))) {
+		return false;
+	}
+	std::string tail = url.substr(prefix.size());
+	if (tail.find_first_of("?#") != std::string::npos) {
+		return false;
+	}
+	// Expect exactly "<tag>/<asset>.exe" with no traversal segments
+	size_t slash = tail.find('/');
+	if (slash == std::string::npos || slash == 0 || tail.find('/', slash + 1) != std::string::npos) {
+		return false;
+	}
+	std::string tag = tail.substr(0, slash);
+	std::string asset = tail.substr(slash + 1);
+	if (tag == "." || tag == ".." || asset.empty() || asset == "." || asset == "..") {
+		return false;
+	}
+	return endsWithInsensitive(asset, ".exe");
+}
+
+bool UpdateChecker::isTrustedReleasePageUrl(const std::string &url, const std::string &githubRepo)
+{
+	if (!isValidRepoSlug(githubRepo) || !isTrustedDownloadUrl(url)) {
+		return false;
+	}
+	std::string prefix = "https://github.com/" + githubRepo;
+	std::string low = toLowerCopy(url);
+	std::string lowPrefix = toLowerCopy(prefix);
+	return low == lowPrefix || startsWith(low, lowPrefix + "/");
+}
+
+std::string UpdateChecker::sanitizeInstallerFileName(const std::string &name)
+{
+	if (name.empty() || name.size() > 128 || name.front() == '.' || name.find("..") != std::string::npos ||
+	    !endsWithInsensitive(name, ".exe")) {
+		return kSafeInstallerFileName;
+	}
+	for (char c : name) {
+		if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-')) {
+			return kSafeInstallerFileName;
+		}
+	}
+	return name;
+}
+
+bool UpdateChecker::verifyInstallerSignature(const std::string &filePath, std::string &outError)
+{
+#ifdef _WIN32
+	std::wstring wPath = utf8ToWide(filePath);
+	if (wPath.empty()) {
+		outError = "Invalid installer path";
+		return false;
+	}
+
+	WINTRUST_FILE_INFO fileInfo = {};
+	fileInfo.cbStruct = sizeof(fileInfo);
+	fileInfo.pcwszFilePath = wPath.c_str();
+
+	GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+	WINTRUST_DATA wtd = {};
+	wtd.cbStruct = sizeof(wtd);
+	wtd.dwUIChoice = WTD_UI_NONE;
+	wtd.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+	wtd.dwUnionChoice = WTD_CHOICE_FILE;
+	wtd.pFile = &fileInfo;
+	wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+	wtd.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN;
+
+	LONG status = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &wtd);
+	bool ok = false;
+	if (status != ERROR_SUCCESS) {
+		char hex[16] = {};
+		std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(status));
+		outError = std::string("Installer signature verification failed (") + hex + ")";
+	} else {
+		CRYPT_PROVIDER_DATA *provData = WTHelperProvDataFromStateData(wtd.hWVTStateData);
+		CRYPT_PROVIDER_SGNR *signer = provData ? WTHelperGetProvSignerFromChain(provData, 0, FALSE, 0) : nullptr;
+		PCCERT_CONTEXT leaf = (signer && signer->csCertChain > 0 && signer->pasCertChain)
+					      ? signer->pasCertChain[0].pCert
+					      : nullptr;
+		if (!leaf) {
+			outError = "Installer signer certificate not found";
+		} else {
+			auto extractAttr = [&](const char *oid) -> std::string {
+				DWORD len = CertGetNameStringW(leaf, CERT_NAME_ATTR_TYPE, 0,
+							       const_cast<char *>(oid), nullptr, 0);
+				if (len <= 1) {
+					return {};
+				}
+				std::wstring wbuf(len, L'\0');
+				CertGetNameStringW(leaf, CERT_NAME_ATTR_TYPE, 0, const_cast<char *>(oid),
+						   wbuf.data(), len);
+				wbuf.resize(len - 1);
+				return wideToUtf8(wbuf);
+			};
+
+			std::string cn = extractAttr(szOID_COMMON_NAME);
+			std::string org = extractAttr(szOID_ORGANIZATION_NAME);
+			static const char *kTrustedSigners[] = {"London Green", "Tulantro LLC", "Paragon Tweaks"};
+			for (const char *t : kTrustedSigners) {
+				if (cn == t || org == t) {
+					ok = true;
+					break;
+				}
+			}
+			if (!ok) {
+				outError = "Installer is signed by an unexpected publisher";
+			}
+		}
+	}
+
+	wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+	WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &wtd);
+	return ok;
+#else
+	(void)filePath;
+	outError = "Installer signature verification is only supported on Windows.";
+	return false;
+#endif
+}
+
+bool UpdateChecker::parseGitHubReleaseJson(const std::string &jsonBody, ReleaseInfo &outInfo,
+					   const std::string &githubRepo)
 {
 	try {
 		json j = json::parse(jsonBody);
@@ -295,6 +525,10 @@ bool UpdateChecker::parseGitHubReleaseJson(const std::string &jsonBody, ReleaseI
 		}
 		outInfo.releaseNotes = j.value("body", "");
 		outInfo.htmlUrl = j.value("html_url", std::string(kReleasesPageUrl));
+		if (!isTrustedReleasePageUrl(outInfo.htmlUrl, githubRepo)) {
+			outInfo.htmlUrl = isValidRepoSlug(githubRepo) ? ("https://github.com/" + githubRepo + "/releases")
+								      : std::string(kReleasesPageUrl);
+		}
 		outInfo.installerUrl.clear();
 		outInfo.installerFileName.clear();
 		outInfo.installerSize = 0;
@@ -307,9 +541,10 @@ bool UpdateChecker::parseGitHubReleaseJson(const std::string &jsonBody, ReleaseI
 					continue;
 				}
 				// Prefer Windows Inno Setup .exe installer
-				if (endsWithInsensitive(name, ".exe")) {
+				// Only accept installers served from this repo's GitHub Releases over HTTPS
+				if (endsWithInsensitive(name, ".exe") && isTrustedInstallerUrl(dlUrl, githubRepo)) {
 					outInfo.installerUrl = dlUrl;
-					outInfo.installerFileName = name;
+					outInfo.installerFileName = sanitizeInstallerFileName(name);
 					outInfo.installerSize = asset.value("size", static_cast<uint64_t>(0));
 					break;
 				}
@@ -350,7 +585,7 @@ UpdateCheckResult UpdateChecker::checkForUpdates(const std::string &currentVersi
 		return res;
 	}
 
-	if (!parseGitHubReleaseJson(body, res.latest)) {
+	if (!parseGitHubReleaseJson(body, res.latest, githubRepo)) {
 		res.status = UpdateCheckStatus::Error;
 		res.errorMessage = "Could not parse GitHub release metadata.";
 		return res;
@@ -375,18 +610,8 @@ bool UpdateChecker::downloadFile(const std::string &url, const std::string &dest
 				 const std::atomic<bool> *cancelFlag, std::string &outError)
 {
 #ifdef _WIN32
-	std::wstring wUrl = utf8ToWide(url);
-	URL_COMPONENTS uc = {};
-	uc.dwStructSize = sizeof(uc);
-	wchar_t hostBuf[256] = {};
-	wchar_t pathBuf[2048] = {};
-	uc.lpszHostName = hostBuf;
-	uc.dwHostNameLength = static_cast<DWORD>(sizeof(hostBuf) / sizeof(wchar_t));
-	uc.lpszUrlPath = pathBuf;
-	uc.dwUrlPathLength = static_cast<DWORD>(sizeof(pathBuf) / sizeof(wchar_t));
-
-	if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc)) {
-		outError = "Invalid download URL";
+	if (!isTrustedDownloadUrl(url)) {
+		outError = "Refusing to download update from an untrusted URL";
 		return false;
 	}
 
@@ -398,29 +623,90 @@ bool UpdateChecker::downloadFile(const std::string &url, const std::string &dest
 	}
 	WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 30000);
 
-	HINTERNET hConnect = WinHttpConnect(hSession, hostBuf, uc.nPort, 0);
-	if (!hConnect) {
-		WinHttpCloseHandle(hSession);
-		outError = "Failed to connect to download host";
-		return false;
-	}
+	// Follow redirects manually so EVERY hop is validated: HTTPS only, trusted GitHub download hosts only.
+	HINTERNET hConnect = nullptr;
+	HINTERNET hRequest = nullptr;
+	std::string currentUrl = url;
+	bool received = false;
+	for (int hop = 0; hop < 8 && !received; ++hop) {
+		if (!isTrustedDownloadUrl(currentUrl)) {
+			outError = "Update download was redirected to an untrusted location";
+			break;
+		}
+		std::wstring wUrl = utf8ToWide(currentUrl);
+		URL_COMPONENTS uc = {};
+		uc.dwStructSize = sizeof(uc);
+		uc.dwSchemeLength = static_cast<DWORD>(-1);
+		uc.dwHostNameLength = static_cast<DWORD>(-1);
+		uc.dwUrlPathLength = static_cast<DWORD>(-1);
+		uc.dwExtraInfoLength = static_cast<DWORD>(-1);
+		if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) ||
+		    uc.nScheme != INTERNET_SCHEME_HTTPS || !uc.lpszHostName || uc.dwHostNameLength == 0) {
+			outError = "Invalid download URL";
+			break;
+		}
+		std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+		std::wstring path = (uc.lpszUrlPath && uc.dwUrlPathLength) ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength)
+									   : std::wstring(L"/");
+		if (uc.lpszExtraInfo && uc.dwExtraInfoLength) {
+			path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+		}
 
-	DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-	HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", pathBuf, nullptr, WINHTTP_NO_REFERER,
-						WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-	if (!hRequest) {
-		WinHttpCloseHandle(hConnect);
-		WinHttpCloseHandle(hSession);
-		outError = "WinHttpOpenRequest failed";
-		return false;
-	}
+		hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
+		if (!hConnect) {
+			outError = "Failed to connect to download host";
+			break;
+		}
+		hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+					      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+		if (!hRequest) {
+			outError = "WinHttpOpenRequest failed";
+			break;
+		}
+		DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+		WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-	DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-	WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+		if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+		    !WinHttpReceiveResponse(hRequest, nullptr)) {
+			outError = "Download request failed (WinHTTP error " + std::to_string(GetLastError()) + ")";
+			break;
+		}
+
+		DWORD hopStatus = 0;
+		DWORD hopStatusSz = sizeof(hopStatus);
+		WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+				    WINHTTP_HEADER_NAME_BY_INDEX, &hopStatus, &hopStatusSz, WINHTTP_NO_HEADER_INDEX);
+		if (hopStatus == 301 || hopStatus == 302 || hopStatus == 303 || hopStatus == 307 || hopStatus == 308) {
+			DWORD locBytes = 0;
+			WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+					    WINHTTP_NO_OUTPUT_BUFFER, &locBytes, WINHTTP_NO_HEADER_INDEX);
+			std::wstring location;
+			if (locBytes > 0 && locBytes < 64 * 1024) {
+				location.resize(locBytes / sizeof(wchar_t) + 1);
+				if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+							location.data(), &locBytes, WINHTTP_NO_HEADER_INDEX)) {
+					location.resize(locBytes / sizeof(wchar_t));
+				} else {
+					location.clear();
+				}
+			}
+			WinHttpCloseHandle(hRequest);
+			WinHttpCloseHandle(hConnect);
+			hRequest = nullptr;
+			hConnect = nullptr;
+			if (location.empty()) {
+				outError = "Download redirect without a location";
+				break;
+			}
+			// Only absolute HTTPS redirect targets are accepted (validated at the top of the next hop)
+			currentUrl = wideToUtf8(location);
+			continue;
+		}
+		received = true;
+	}
 
 	bool ok = false;
-	if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-	    WinHttpReceiveResponse(hRequest, nullptr)) {
+	if (received) {
 		DWORD status = 0;
 		DWORD statusSz = sizeof(status);
 		WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -487,12 +773,16 @@ bool UpdateChecker::downloadFile(const std::string &url, const std::string &dest
 				}
 			}
 		}
-	} else {
-		outError = "Download request failed (WinHTTP error " + std::to_string(GetLastError()) + ")";
+	} else if (outError.empty()) {
+		outError = "Too many download redirects";
 	}
 
-	WinHttpCloseHandle(hRequest);
-	WinHttpCloseHandle(hConnect);
+	if (hRequest) {
+		WinHttpCloseHandle(hRequest);
+	}
+	if (hConnect) {
+		WinHttpCloseHandle(hConnect);
+	}
 	WinHttpCloseHandle(hSession);
 	return ok;
 #else

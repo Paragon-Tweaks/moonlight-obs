@@ -16,6 +16,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 namespace moonlight_obs {
 
@@ -61,6 +62,10 @@ STREAM_CONFIGURATION MoonlightSession::buildStreamConfig(const StreamSettings &s
 	// Random 16-byte AES key & IV for /launch + RTSP control
 	auto keyBytes = IdentityManager::randomBytes(16);
 	auto ivBytes = IdentityManager::randomBytes(16);
+	if (keyBytes.size() != 16 || ivBytes.size() != 16) {
+		// Fail closed: never stream with an all-zero/predictable remote input AES key or IV.
+		throw std::runtime_error("Secure random number generator unavailable");
+	}
 	std::memcpy(cfg.remoteInputAesKey, keyBytes.data(), 16);
 	std::memcpy(cfg.remoteInputAesIv, ivBytes.data(), 16);
 

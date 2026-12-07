@@ -40,13 +40,15 @@ private:
 	void onDownloadAndInstallClicked();
 	void onOpenGitHubClicked();
 	void onDismissClicked();
-	void finishDownload(bool ok, const std::string &savedPath, const std::string &error);
+	void finishDownload(bool ok, const std::string &savedPath, const std::string &error, void *lockedHandle);
+	void releaseLockedHandle();
 
 	std::string currentVersion_;
 	ReleaseInfo release_;
 	bool fromStartupPopup_ = false;
 	bool downloading_ = false;
 	bool closeAfterCancel_ = false;
+	void *lockedInstallerHandle_ = nullptr;
 
 	QLabel *statusLabel_ = nullptr;
 	QProgressBar *progressBar_ = nullptr;

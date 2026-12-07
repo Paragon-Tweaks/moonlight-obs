@@ -14,14 +14,18 @@
 #include <QDesktopServices>
 #include <QFont>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QLabel>
 #include <QMetaObject>
 #include <QPalette>
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QTextBrowser>
+#include <QTextDocument>
 #include <QUrl>
+#include <QVariant>
 #include <QVBoxLayout>
 
 #include <filesystem>
@@ -35,6 +39,36 @@
 #endif
 
 namespace moonlight_obs {
+
+namespace {
+
+// Release notes are rendered from markdown: return a non-null empty resource so QTextDocument never
+// falls through to local file / UNC reads (which could leak NTLM credentials), and never auto-open links.
+class SafeNotesBrowser : public QTextBrowser {
+public:
+	using QTextBrowser::QTextBrowser;
+	QVariant loadResource(int type, const QUrl & /*name*/) override
+	{
+		if (type == QTextDocument::ImageResource) {
+			static const QImage kEmptyImg = []() {
+				QImage img(1, 1, QImage::Format_ARGB32);
+				img.fill(Qt::transparent);
+				return img;
+			}();
+			return QVariant::fromValue(kEmptyImg);
+		}
+		return QVariant(QByteArray());
+	}
+};
+
+void openTrustedReleasePage(const std::string &url)
+{
+	const std::string target = UpdateChecker::isTrustedReleasePageUrl(url) ? url
+										  : std::string(UpdateChecker::kReleasesPageUrl);
+	QDesktopServices::openUrl(QUrl(QString::fromStdString(target)));
+}
+
+} // namespace
 
 UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo &release, bool fromStartupPopup,
 			   QWidget *parent)
@@ -65,14 +99,26 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 			       this);
 	root->addWidget(sub);
 
-	auto *notes = new QTextBrowser(this);
-	notes->setOpenExternalLinks(true);
+	auto *notes = new SafeNotesBrowser(this);
+	notes->setOpenExternalLinks(false);
+	notes->setOpenLinks(false);
 	notes->setReadOnly(true);
+	connect(notes, &QTextBrowser::anchorClicked, this, [](const QUrl &link) {
+		// Only ever open https://github.com/ links from release notes in the user's browser
+		if (link.scheme() == QLatin1String("https") && link.host().compare("github.com", Qt::CaseInsensitive) == 0 &&
+		    link.userInfo().isEmpty() && (link.port() == -1 || link.port() == 443)) {
+			QDesktopServices::openUrl(link);
+		}
+	});
 	QString body = QString::fromStdString(release_.releaseNotes);
 	if (body.trimmed().isEmpty()) {
 		body = "See the GitHub release page for full release notes.";
 	}
-	notes->setMarkdown(body);
+	// Strip markdown image tags before parsing so no external or UNC image URI is even queued
+	body.remove(QRegularExpression(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))")));
+	// Markdown only: raw HTML blocks/spans in release notes are NOT interpreted
+	notes->document()->setMarkdown(body, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub |
+									      QTextDocument::MarkdownNoHTML));
 	root->addWidget(notes, 1);
 
 	progressBar_ = new QProgressBar(this);
@@ -119,6 +165,19 @@ UpdateDialog::~UpdateDialog()
 	if (downloadThread_.joinable()) {
 		downloadThread_.join();
 	}
+	releaseLockedHandle();
+}
+
+void UpdateDialog::releaseLockedHandle()
+{
+#ifdef _WIN32
+	if (lockedInstallerHandle_) {
+		CloseHandle(static_cast<HANDLE>(lockedInstallerHandle_));
+		lockedInstallerHandle_ = nullptr;
+	}
+#else
+	lockedInstallerHandle_ = nullptr;
+#endif
 }
 
 void UpdateDialog::reject()
@@ -157,13 +216,13 @@ void UpdateDialog::onDismissClicked()
 
 void UpdateDialog::onOpenGitHubClicked()
 {
-	QDesktopServices::openUrl(QUrl(QString::fromStdString(release_.htmlUrl)));
+	openTrustedReleasePage(release_.htmlUrl);
 }
 
 void UpdateDialog::onDownloadAndInstallClicked()
 {
-	if (release_.installerUrl.empty()) {
-		QDesktopServices::openUrl(QUrl(QString::fromStdString(release_.htmlUrl)));
+	if (release_.installerUrl.empty() || !UpdateChecker::isTrustedInstallerUrl(release_.installerUrl)) {
+		openTrustedReleasePage(release_.htmlUrl);
 		accept();
 		return;
 	}
@@ -182,14 +241,16 @@ void UpdateDialog::onDownloadAndInstallClicked()
 	dismissBtn_->setEnabled(true);
 	progressBar_->setRange(0, 0); // indeterminate until content length is known
 	progressBar_->setVisible(true);
-	statusLabel_->setText(QString("Downloading %1...").arg(QString::fromStdString(release_.installerFileName)));
+	statusLabel_->setText(QString("Downloading Moonlight OBS v%1 installer...")
+				      .arg(QString::fromStdString(release_.version).toHtmlEscaped()));
 	statusLabel_->setVisible(true);
 
-	std::filesystem::path destPath = std::filesystem::temp_directory_path() /
-					 (release_.installerFileName.empty()
-						  ? ("MoonlightOBS-Setup-" + release_.version + ".exe")
-						  : release_.installerFileName);
-	std::string destStr = destPath.string();
+	// Never join the server-supplied asset name onto %TEMP%: always use a fixed, safe filename.
+	std::error_code tmpEc;
+	std::filesystem::path destPath = std::filesystem::temp_directory_path(tmpEc) /
+					 std::filesystem::path(UpdateChecker::kSafeInstallerFileName);
+	std::filesystem::remove(destPath, tmpEc);
+	std::string destStr = QString::fromStdWString(destPath.wstring()).toStdString();
 	std::string url = release_.installerUrl;
 	std::string ua = "moonlight-obs/" + currentVersion_ + " (Paragon Tweaks)";
 	QPointer<UpdateDialog> guard(this);
@@ -221,27 +282,77 @@ void UpdateDialog::onDownloadAndInstallClicked()
 			},
 			guard ? &guard->cancelFlag_ : nullptr, err);
 
-		if (!guard)
+		// Hold a FILE_SHARE_READ-only handle across Authenticode verification and ShellExecuteW so
+		// no same-user process can modify or swap the installer in %TEMP% between verify and launch.
+		void *lockHandle = nullptr;
+		if (ok) {
+#ifdef _WIN32
+			std::wstring wDest = QString::fromStdString(destStr).toStdWString();
+			HANDLE hLock = CreateFileW(wDest.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+						   FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (hLock == INVALID_HANDLE_VALUE) {
+				ok = false;
+				err = "Could not lock downloaded installer for signature verification";
+			} else {
+				lockHandle = static_cast<void *>(hLock);
+			}
+#endif
+		}
+
+		// Authenticode gate: only ever launch an installer signed by London Green / Tulantro LLC / Paragon Tweaks
+		if (ok) {
+			std::string sigErr;
+			if (!UpdateChecker::verifyInstallerSignature(destStr, sigErr)) {
+#ifdef _WIN32
+				if (lockHandle) {
+					CloseHandle(static_cast<HANDLE>(lockHandle));
+					lockHandle = nullptr;
+				}
+#endif
+				std::error_code ec;
+				std::filesystem::remove(std::filesystem::path(QString::fromStdString(destStr).toStdWString()), ec);
+				ok = false;
+				err = sigErr + ". The downloaded file was deleted. Please download the installer manually from " +
+				      std::string(UpdateChecker::kReleasesPageUrl);
+			}
+		}
+
+		if (!guard) {
+#ifdef _WIN32
+			if (lockHandle) {
+				CloseHandle(static_cast<HANDLE>(lockHandle));
+			}
+#endif
 			return;
+		}
 		QMetaObject::invokeMethod(
 			guard.data(),
-			[guard, ok, destStr, err]() {
+			[guard, ok, destStr, err, lockHandle]() {
 				if (guard) {
-					guard->finishDownload(ok, destStr, err);
+					guard->finishDownload(ok, destStr, err, lockHandle);
+				} else {
+#ifdef _WIN32
+					if (lockHandle) {
+						CloseHandle(static_cast<HANDLE>(lockHandle));
+					}
+#endif
 				}
 			},
 			Qt::QueuedConnection);
 	});
 }
 
-void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const std::string &error)
+void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const std::string &error, void *lockedHandle)
 {
 	downloading_ = false;
 	if (downloadThread_.joinable()) {
 		downloadThread_.join();
 	}
+	releaseLockedHandle();
+	lockedInstallerHandle_ = lockedHandle;
 
 	if (!ok) {
+		releaseLockedHandle();
 		downloadBtn_->setEnabled(true);
 		dismissBtn_->setEnabled(true);
 		dismissBtn_->setText(fromStartupPopup_ ? "Dismiss This Version" : "Close");
@@ -269,6 +380,7 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 #ifdef _WIN32
 	std::wstring wPath = QString::fromStdString(savedPath).toStdWString();
 	HINSTANCE hExec = ShellExecuteW(nullptr, L"open", wPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+	releaseLockedHandle();
 	if (reinterpret_cast<intptr_t>(hExec) <= 32) {
 		downloadBtn_->setEnabled(true);
 		dismissBtn_->setEnabled(true);

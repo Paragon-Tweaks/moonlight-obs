@@ -8,7 +8,11 @@
 #define MyAppRepoURL "https://github.com/Paragon-Tweaks/moonlight-obs"
 #define MyAppSupportURL "https://github.com/Paragon-Tweaks/moonlight-obs/issues"
 #define MyAppUpdatesURL "https://github.com/Paragon-Tweaks/moonlight-obs/releases"
-#define SunshineMsiUrl "https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-installer.msi"
+; Pinned, verified official Sunshine release (Inno Setup verifies this SHA-256 and aborts the install on mismatch)
+#define SunshineVersion "v2026.914.233613"
+#define SunshineMsiUrl "https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-installer.msi"
+#define SunshineMsiSha256 "1d7fed8beecd5889dc7ff14cf9f42d6d38f37c3066c13c6c2a5f4e91847e0ccf"
+#define SunshineReleasesUrl "https://github.com/SunshineStream/Sunshine/releases"
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.2.0"
@@ -63,7 +67,7 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "firewall"; Description: "Configure Windows Firewall rules for LAN discovery and low-latency streaming (All network profiles)"; GroupDescription: "Networking (Recommended):"
+Name: "firewall"; Description: "Configure Windows Firewall rules for low-latency LAN streaming (private LAN ranges, all network profiles)"; GroupDescription: "Networking (Recommended):"
 Name: "desktopicon"; Description: "Create a Desktop shortcut for Moonlight OBS Sender (Gaming PC)"; GroupDescription: "Shortcuts:"; Check: IsGamingRole
 
 [Files]
@@ -84,22 +88,25 @@ Name: "{autoprograms}\Moonlight OBS Sender"; Filename: "{autopf}\Moonlight OBS S
 Name: "{autodesktop}\Moonlight OBS Sender"; Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Tasks: desktopicon; Check: IsGamingRole
 
 [Run]
-; Streaming PC Windows Firewall rules (all profiles so Public Ethernet & cross-subnet routing never block video)
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; Tasks: firewall; Check: IsStreamingRole
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Streaming PC)"""; Flags: runhidden; Tasks: firewall; Check: IsStreamingRole
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Streaming PC)"" dir=in action=allow protocol=UDP localport=5353,47998-48010 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsStreamingRole
+; Streaming PC: no inbound rule is needed (OBS initiates every connection outbound; Windows' built-in mDNS rules
+; handle discovery). Remove inbound rules created by older Moonlight OBS versions.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; Check: IsStreamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Streaming PC)"""; Flags: runhidden; Check: IsStreamingRole
 
 ; Gaming PC: silently install official Sunshine MSI if downloaded
-Filename: "{sys}\msiexec.exe"; Parameters: "/i ""{tmp}\Sunshine-Installer.msi"" /qn /norestart"; StatusMsg: "Installing Sunshine Host Service (official LizardByte installer)..."; Flags: runhidden waituntilterminated; Check: ShouldInstallSunshineMsi
+Filename: "{sys}\msiexec.exe"; Parameters: "/i ""{tmp}\Sunshine-Installer.msi"" /qn /norestart"; StatusMsg: "Installing Sunshine Host Service (official Sunshine {#SunshineVersion} installer)..."; Flags: runhidden waituntilterminated; Check: ShouldInstallSunshineMsi
 
 ; Gaming PC: apply optimal dual-PC defaults, set fresh local pairing credentials, and start SunshineService
 Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Parameters: "--setup-sunshine"; StatusMsg: "Tuning Sunshine for dual-PC low-latency streaming..."; Flags: runhidden waituntilterminated; Check: IsGamingRole
 
-; Gaming PC Windows Firewall rules (TCP pairing/HTTPS/RTSP + UDP stream/discovery on ALL profiles)
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC TCP)"""; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC TCP)"" dir=in action=allow protocol=TCP localport=47984,47989,48010 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC UDP)"""; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC UDP)"" dir=in action=allow protocol=UDP localport=5353,47998-48010 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
+; Gaming PC Windows Firewall rules (TCP pairing/HTTPS/RTSP + UDP stream), scoped to Sunshine's own executable and
+; to private LAN + link-local source ranges. profile=any keeps "Public" Ethernet adapters and cross-subnet / VLAN
+; home setups working, while the remoteip scope blocks public internet sources and the program scope blocks
+; unrelated processes.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC TCP)"""; Flags: runhidden; Check: IsGamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC TCP)"" dir=in action=allow protocol=TCP localport=47984,47989,48010 program=""{autopf}\Sunshine\sunshine.exe"" remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC UDP)"""; Flags: runhidden; Check: IsGamingRole
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC UDP)"" dir=in action=allow protocol=UDP localport=47998-48010 program=""{autopf}\Sunshine\sunshine.exe"" remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
 
 ; Launch Moonlight OBS Sender on finish for Gaming PC
 Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Description: "Launch Moonlight OBS Sender now"; Flags: nowait postinstall skipifsilent; Check: IsGamingRole
@@ -110,6 +117,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC TCP)"""; Flags: runhidden; RunOnceId: "RemoveGamingTcpFirewall"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (Gaming PC UDP)"""; Flags: runhidden; RunOnceId: "RemoveGamingUdpFirewall"
 Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v MoonlightOBSAutoTune /f"; Flags: runhidden; RunOnceId: "RemoveAutoTuneStartup"
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKLM\Software\Microsoft\Windows\CurrentVersion\Run"" /v MoonlightOBSAutoTune /f"; Flags: runhidden; RunOnceId: "RemoveMachineAutoTuneStartup"
+; Safely clean up ProgramData\MoonlightOBS via the hardened Sender helper (refuses junctions/untrusted owners)
+Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveProgramDataSenderState"
 
 [UninstallDelete]
 Type: dirifempty; Name: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"
@@ -237,7 +247,7 @@ begin
 
   DownloadPage := CreateDownloadPage(
     'Downloading Sunshine Host Service',
-    'Fetching the official LizardByte Sunshine installer from GitHub for your Gaming PC...',
+    'Fetching the official Sunshine {#SunshineVersion} installer from GitHub for your Gaming PC (SHA-256 verified)...',
     nil);
 end;
 
@@ -283,7 +293,8 @@ begin
   if (CurPageID = wpReady) and IsGamingRole() and (not IsSunshineInstalled()) then
   begin
     DownloadPage.Clear;
-    DownloadPage.Add('{#SunshineMsiUrl}', 'Sunshine-Installer.msi', '');
+    // Third argument = expected SHA-256: Inno Setup aborts the download if the file does not match exactly.
+    DownloadPage.Add('{#SunshineMsiUrl}', 'Sunshine-Installer.msi', '{#SunshineMsiSha256}');
     DownloadPage.Show;
     try
       try
@@ -298,7 +309,7 @@ begin
           MsgBox(
             'Could not download the official Sunshine installer automatically:' + #13#10 +
             GetExceptionMessage + #13#10 + #13#10 +
-            'Moonlight OBS Sender will still be installed. You can install Sunshine manually from https://github.com/LizardByte/Sunshine/releases and re-open Moonlight OBS Sender.',
+            'Moonlight OBS Sender will still be installed. You can install Sunshine manually from {#SunshineReleasesUrl} and re-open Moonlight OBS Sender.',
             mbInformation, MB_OK);
           SunshineMsiDownloaded := False;
         end;
@@ -338,7 +349,7 @@ begin
     if IsSunshineInstalled() then
       S := S + Space + 'Existing Sunshine installation detected (credentials will be preserved)' + NewLine
     else
-      S := S + Space + 'Official LizardByte Sunshine MSI will be downloaded and configured automatically' + NewLine;
+      S := S + Space + 'Official Sunshine {#SunshineVersion} MSI will be downloaded (SHA-256 verified) and configured automatically' + NewLine;
     S := S + Space + 'Moonlight OBS Sender will be installed to Program Files' + NewLine;
   end;
 

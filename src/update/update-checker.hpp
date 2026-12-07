@@ -45,6 +45,8 @@ class UpdateChecker {
 public:
 	static constexpr const char *kGithubRepo = "Paragon-Tweaks/moonlight-obs";
 	static constexpr const char *kReleasesPageUrl = "https://github.com/Paragon-Tweaks/moonlight-obs/releases";
+	// Fixed, safe filename used for the downloaded installer inside %TEMP% (never the server-supplied name).
+	static constexpr const char *kSafeInstallerFileName = "MoonlightOBS-Setup-Update.exe";
 
 	using DownloadProgressCallback = std::function<void(uint64_t bytesDone, uint64_t bytesTotal)>;
 
@@ -56,7 +58,8 @@ public:
 	static bool shouldPromptOnStartup(const std::string &currentVersion, const std::string &latestVersion,
 					  const std::string &dismissedVersion);
 
-	// Downloads a release installer URL to destFilePath (follows GitHub CDN redirects).
+	// Downloads a release installer URL to destFilePath. HTTPS only; every redirect hop is validated against the
+	// trusted GitHub download hosts (never follows HTTPS -> HTTP or off-GitHub redirects).
 	static bool downloadFile(const std::string &url, const std::string &destFilePath,
 				 const std::string &userAgent, DownloadProgressCallback progressCb,
 				 const std::atomic<bool> *cancelFlag, std::string &outError);
@@ -65,7 +68,25 @@ public:
 	static std::string normalizeVersion(const std::string &ver);
 	// Returns < 0 if a < b, 0 if a == b, > 0 if a > b
 	static int compareSemver(const std::string &a, const std::string &b);
-	static bool parseGitHubReleaseJson(const std::string &jsonBody, ReleaseInfo &outInfo);
+	// Untrusted html_url / installer asset URLs are dropped (htmlUrl falls back to kReleasesPageUrl).
+	static bool parseGitHubReleaseJson(const std::string &jsonBody, ReleaseInfo &outInfo,
+					   const std::string &githubRepo = kGithubRepo);
+
+	// URL / filename validation (exposed for unit tests)
+	// https:// + trusted GitHub download host (github.com, objects/release-assets/github-releases.githubusercontent.com),
+	// default port, no embedded credentials, no backslashes or control characters.
+	static bool isTrustedDownloadUrl(const std::string &url);
+	// https://github.com/<repo>/releases/download/<tag>/<asset> with no path traversal.
+	static bool isTrustedInstallerUrl(const std::string &url, const std::string &githubRepo = kGithubRepo);
+	// https://github.com/<repo>/... (release page links opened in the user's browser).
+	static bool isTrustedReleasePageUrl(const std::string &url, const std::string &githubRepo = kGithubRepo);
+	// Strict filename-only component: [A-Za-z0-9._-], must end in .exe, no leading dot, no "..".
+	// Returns kSafeInstallerFileName if the input does not qualify.
+	static std::string sanitizeInstallerFileName(const std::string &name);
+
+	// Windows: WinVerifyTrust (full chain revocation) + leaf signer subject must belong to London Green,
+	// Tulantro LLC, or Paragon Tweaks. Returns false (with outError) for unsigned/tampered/foreign binaries.
+	static bool verifyInstallerSignature(const std::string &filePath, std::string &outError);
 };
 
 } // namespace moonlight_obs

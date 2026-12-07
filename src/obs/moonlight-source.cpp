@@ -62,6 +62,17 @@ constexpr const char *kPropHdr = "enable_hdr";
 constexpr const char *kPropYuv444 = "enable_yuv444";
 constexpr const char *kPropColorRange = "color_range";
 constexpr const char *kPropHwDecode = "hw_decode";
+constexpr const char *kPropBlackBarMode = "black_bar_mode";
+
+enum class BlackBarMode {
+	Off = 0,
+	AutoCrop = 1,        // Auto-detect symmetric black bars, crop & report active dimensions (matches OBS Stretch to Screen)
+	AutoCropStretch = 2, // Auto-detect symmetric black bars, crop & stretch edge-to-edge automatically
+	Crop4x3 = 3,         // Deterministic 4:3 pillarbox crop & report active 4:3 dimensions
+	Stretch4x3 = 4,      // Deterministic 4:3 pillarbox crop & stretch to full frame
+	Stretch5x4 = 5,      // Deterministic 5:4 pillarbox crop & stretch to full frame
+	Stretch16x10 = 6,    // Deterministic 16:10 pillarbox crop & stretch to full frame
+};
 
 constexpr const char *kPropAudioGroup = "audio_group";
 constexpr const char *kPropAudioChannels = "audio_channels";
@@ -231,6 +242,16 @@ public:
 		StreamSettings cfg = parseSettings(settings);
 		cfg.preferredAdapterIndex = obsAdapterIndex_;
 		lowestLatencyUnbuffered_.store(cfg.lowestLatencyUnbuffered, std::memory_order_relaxed);
+		int bbMode = static_cast<int>(obs_data_get_int(settings, kPropBlackBarMode));
+		if (bbMode < 0 || bbMode > static_cast<int>(BlackBarMode::Stretch16x10)) {
+			bbMode = 0;
+		}
+		int prevBb = blackBarMode_.exchange(bbMode, std::memory_order_relaxed);
+		if (prevBb != bbMode) {
+			detectedCropX_.store(0, std::memory_order_relaxed);
+			detectedCropY_.store(0, std::memory_order_relaxed);
+			resetBlackBarProbe_.store(true, std::memory_order_relaxed);
+		}
 		{
 			std::lock_guard<std::mutex> lock(appsMutex_);
 			selectedHostUuid_ = cfg.hostUuid;
@@ -252,8 +273,37 @@ public:
 		}
 	}
 
-	uint32_t width() const { return frameWidth_.load(std::memory_order_relaxed); }
-	uint32_t height() const { return frameHeight_.load(std::memory_order_relaxed); }
+	uint32_t width() const
+	{
+		uint32_t w = frameWidth_.load(std::memory_order_relaxed);
+		uint32_t h = frameHeight_.load(std::memory_order_relaxed);
+		if (w == 0 || h == 0) {
+			return w;
+		}
+		uint32_t cx = 0, cy = 0;
+		bool stretch = false;
+		computeEffectiveCrop(w, h, cx, cy, stretch);
+		if (!stretch && cx * 2 < w) {
+			return w - cx * 2;
+		}
+		return w;
+	}
+
+	uint32_t height() const
+	{
+		uint32_t w = frameWidth_.load(std::memory_order_relaxed);
+		uint32_t h = frameHeight_.load(std::memory_order_relaxed);
+		if (w == 0 || h == 0) {
+			return h;
+		}
+		uint32_t cx = 0, cy = 0;
+		bool stretch = false;
+		computeEffectiveCrop(w, h, cx, cy, stretch);
+		if (!stretch && cy * 2 < h) {
+			return h - cy * 2;
+		}
+		return h;
+	}
 
 	enum gs_color_space getColorSpace(size_t count, const enum gs_color_space *preferredSpaces) const
 	{
@@ -478,6 +528,47 @@ public:
 			return;
 		}
 
+		const uint32_t texW = gs_texture_get_width(texToDraw);
+		const uint32_t texH = gs_texture_get_height(texToDraw);
+		if (texW == 0 || texH == 0) {
+			return;
+		}
+
+		const auto bbMode = static_cast<BlackBarMode>(blackBarMode_.load(std::memory_order_relaxed));
+		if (bbMode == BlackBarMode::AutoCrop || bbMode == BlackBarMode::AutoCropStretch) {
+			if (mode == RenderMode::GpuZeroCopy) {
+#ifdef _WIN32
+				updateBlackBarProbeD3D11(texToDraw, texW, texH, drawAsHdrScrgb);
+#endif
+			} else if (mode == RenderMode::CpuBgra && !renderStagingBuf_.empty() && cpuW == texW &&
+				   cpuH == texH) {
+				updateBlackBarProbeCpu(renderStagingBuf_.data(), texW, texH);
+			}
+		}
+
+		uint32_t cropX = 0, cropY = 0;
+		bool stretchToFull = false;
+		computeEffectiveCrop(texW, texH, cropX, cropY, stretchToFull);
+		const bool useSubregion = (cropX > 0 || cropY > 0) && (cropX * 2 < texW) && (cropY * 2 < texH);
+		const uint32_t activeW = useSubregion ? (texW - cropX * 2) : texW;
+		const uint32_t activeH = useSubregion ? (texH - cropY * 2) : texH;
+
+		auto drawSprite = [&]() {
+			if (!useSubregion) {
+				gs_draw_sprite(texToDraw, 0, 0, 0);
+				return;
+			}
+			if (stretchToFull) {
+				gs_matrix_push();
+				gs_matrix_scale3f(static_cast<float>(texW) / static_cast<float>(activeW),
+						  static_cast<float>(texH) / static_cast<float>(activeH), 1.0f);
+				gs_draw_sprite_subregion(texToDraw, 0, cropX, cropY, activeW, activeH);
+				gs_matrix_pop();
+			} else {
+				gs_draw_sprite_subregion(texToDraw, 0, cropX, cropY, activeW, activeH);
+			}
+		};
+
 		const bool prevSrgb = gs_framebuffer_srgb_enabled();
 		gs_enable_blending(false);
 
@@ -509,14 +600,14 @@ public:
 			gs_effect_set_float(gs_effect_get_param_by_name(opaqueEffect, "multiplier"), multiplier);
 			gs_effect_set_texture_srgb(imageParam, texToDraw);
 			while (gs_effect_loop(opaqueEffect, techName)) {
-				gs_draw_sprite(texToDraw, 0, 0, 0);
+				drawSprite();
 			}
 		} else {
 			// Gamma-encoded SDR BGRA_UNORM texture drawn straight into GS_CS_SRGB
 			gs_enable_framebuffer_srgb(false);
 			gs_effect_set_texture(imageParam, texToDraw);
 			while (gs_effect_loop(opaqueEffect, "Draw")) {
-				gs_draw_sprite(texToDraw, 0, 0, 0);
+				drawSprite();
 			}
 		}
 
@@ -684,7 +775,387 @@ private:
 		}
 		cpuTexW_ = 0;
 		cpuTexH_ = 0;
+#ifdef _WIN32
+		releaseBlackBarStaging();
+#endif
 	}
+
+	void computeEffectiveCrop(uint32_t w, uint32_t h, uint32_t &outCropX, uint32_t &outCropY,
+				  bool &outStretch) const
+	{
+		outCropX = 0;
+		outCropY = 0;
+		outStretch = false;
+		if (w < 64 || h < 64) {
+			return;
+		}
+		auto mode = static_cast<BlackBarMode>(blackBarMode_.load(std::memory_order_relaxed));
+		auto aspectCropX = [&](uint32_t num, uint32_t den) {
+			uint32_t targetW = static_cast<uint32_t>((static_cast<uint64_t>(h) * num) / den) & ~1u;
+			if (targetW >= 64 && targetW + 4 <= w) {
+				outCropX = ((w - targetW) / 2) & ~1u;
+			}
+		};
+		switch (mode) {
+		case BlackBarMode::AutoCrop:
+			outCropX = detectedCropX_.load(std::memory_order_relaxed);
+			outCropY = detectedCropY_.load(std::memory_order_relaxed);
+			outStretch = false;
+			break;
+		case BlackBarMode::AutoCropStretch:
+			outCropX = detectedCropX_.load(std::memory_order_relaxed);
+			outCropY = detectedCropY_.load(std::memory_order_relaxed);
+			outStretch = true;
+			break;
+		case BlackBarMode::Crop4x3:
+			aspectCropX(4, 3);
+			outStretch = false;
+			break;
+		case BlackBarMode::Stretch4x3:
+			aspectCropX(4, 3);
+			outStretch = true;
+			break;
+		case BlackBarMode::Stretch5x4:
+			aspectCropX(5, 4);
+			outStretch = true;
+			break;
+		case BlackBarMode::Stretch16x10:
+			aspectCropX(16, 10);
+			outStretch = true;
+			break;
+		case BlackBarMode::Off:
+		default:
+			break;
+		}
+		// Clamp defensively against frame dimension changes
+		if (outCropX * 2 >= w - 64) {
+			outCropX = 0;
+		}
+		if (outCropY * 2 >= h - 64) {
+			outCropY = 0;
+		}
+	}
+
+	void applyBlackBarSample(uint32_t w, uint32_t h, uint32_t leftBar, uint32_t rightBar, uint32_t topBar,
+				 uint32_t bottomBar)
+	{
+		// Reject all-black frames (loading screens / fades) so active crop stays rock-solid
+		if (leftBar >= w / 3 || rightBar >= w / 3 || topBar >= h / 3 || bottomBar >= h / 3) {
+			return;
+		}
+
+		uint32_t candX = 0;
+		uint32_t candY = 0;
+		uint32_t diffX = (leftBar > rightBar) ? (leftBar - rightBar) : (rightBar - leftBar);
+		uint32_t minX = std::min(leftBar, rightBar);
+		if (minX >= 16 && diffX <= 8 && (w - minX * 2) >= w / 2) {
+			candX = minX & ~1u;
+		}
+		uint32_t diffY = (topBar > bottomBar) ? (topBar - bottomBar) : (bottomBar - topBar);
+		uint32_t minY = std::min(topBar, bottomBar);
+		if (minY >= 16 && diffY <= 8 && (h - minY * 2) >= h / 2) {
+			candY = minY & ~1u;
+		}
+
+		auto nearVal = [](uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 4; };
+		if (nearVal(candX, pendingCropX_) && nearVal(candY, pendingCropY_)) {
+			pendingCropStreak_++;
+		} else {
+			pendingCropX_ = candX;
+			pendingCropY_ = candY;
+			pendingCropStreak_ = 1;
+		}
+
+		// Snap back to full frame quickly (2 probes = ~0.5s); require 3 stable probes (~0.75s) to engage crop
+		const int requiredStreak = (candX == 0 && candY == 0) ? 2 : 3;
+		if (pendingCropStreak_ >= requiredStreak) {
+			detectedCropX_.store(candX, std::memory_order_relaxed);
+			detectedCropY_.store(candY, std::memory_order_relaxed);
+		}
+	}
+
+	static bool isPixelBlackBgra8(const uint8_t *px)
+	{
+		return px[0] <= 8 && px[1] <= 8 && px[2] <= 8;
+	}
+
+	static bool isPixelBlackRgba16f(const uint16_t *px)
+	{
+		// IEEE 754 half-float magnitude < ~0.01 (0x211E) across R, G, B
+		return (px[0] & 0x7FFFu) < 0x211Eu && (px[1] & 0x7FFFu) < 0x211Eu && (px[2] & 0x7FFFu) < 0x211Eu;
+	}
+
+	void updateBlackBarProbeCpu(const uint8_t *bgra, uint32_t w, uint32_t h)
+	{
+		if (resetBlackBarProbe_.exchange(false, std::memory_order_relaxed)) {
+			pendingCropX_ = 0;
+			pendingCropY_ = 0;
+			pendingCropStreak_ = 0;
+			lastProbeNs_ = 0;
+		}
+		const uint64_t nowNs = os_gettime_ns();
+		if (lastProbeNs_ != 0 && (nowNs - lastProbeNs_) < 250000000ULL) {
+			return;
+		}
+		lastProbeNs_ = nowNs;
+
+		const uint32_t rows[4] = {h * 20 / 100, h * 40 / 100, h * 60 / 100, h * 80 / 100};
+		const uint32_t cols[4] = {w * 20 / 100, w * 40 / 100, w * 60 / 100, w * 80 / 100};
+		const size_t stride = static_cast<size_t>(w) * 4;
+
+		uint32_t leftBar = w / 3;
+		for (uint32_t x = 0; x < w / 3; ++x) {
+			bool anyLit = false;
+			for (int r = 0; r < 4; ++r) {
+				if (!isPixelBlackBgra8(bgra + static_cast<size_t>(rows[r]) * stride +
+						       static_cast<size_t>(x) * 4)) {
+					anyLit = true;
+					break;
+				}
+			}
+			if (anyLit) {
+				leftBar = x;
+				break;
+			}
+		}
+
+		uint32_t rightBar = w / 3;
+		for (uint32_t d = 0; d < w / 3; ++d) {
+			uint32_t x = w - 1 - d;
+			bool anyLit = false;
+			for (int r = 0; r < 4; ++r) {
+				if (!isPixelBlackBgra8(bgra + static_cast<size_t>(rows[r]) * stride +
+						       static_cast<size_t>(x) * 4)) {
+					anyLit = true;
+					break;
+				}
+			}
+			if (anyLit) {
+				rightBar = d;
+				break;
+			}
+		}
+
+		uint32_t topBar = h / 3;
+		for (uint32_t y = 0; y < h / 3; ++y) {
+			bool anyLit = false;
+			for (int c = 0; c < 4; ++c) {
+				if (!isPixelBlackBgra8(bgra + static_cast<size_t>(y) * stride +
+						       static_cast<size_t>(cols[c]) * 4)) {
+					anyLit = true;
+					break;
+				}
+			}
+			if (anyLit) {
+				topBar = y;
+				break;
+			}
+		}
+
+		uint32_t bottomBar = h / 3;
+		for (uint32_t d = 0; d < h / 3; ++d) {
+			uint32_t y = h - 1 - d;
+			bool anyLit = false;
+			for (int c = 0; c < 4; ++c) {
+				if (!isPixelBlackBgra8(bgra + static_cast<size_t>(y) * stride +
+						       static_cast<size_t>(cols[c]) * 4)) {
+					anyLit = true;
+					break;
+				}
+			}
+			if (anyLit) {
+				bottomBar = d;
+				break;
+			}
+		}
+
+		applyBlackBarSample(w, h, leftBar, rightBar, topBar, bottomBar);
+	}
+
+#ifdef _WIN32
+	void releaseBlackBarStaging()
+	{
+		if (probeRowTex_) {
+			probeRowTex_->Release();
+			probeRowTex_ = nullptr;
+		}
+		if (probeColTex_) {
+			probeColTex_->Release();
+			probeColTex_ = nullptr;
+		}
+		probeW_ = 0;
+		probeH_ = 0;
+		probeHdr_ = false;
+		probeInFlight_ = false;
+	}
+
+	void updateBlackBarProbeD3D11(gs_texture_t *tex, uint32_t w, uint32_t h, bool isHdr)
+	{
+		if (resetBlackBarProbe_.exchange(false, std::memory_order_relaxed)) {
+			pendingCropX_ = 0;
+			pendingCropY_ = 0;
+			pendingCropStreak_ = 0;
+			lastProbeNs_ = 0;
+			probeInFlight_ = false;
+		}
+
+		auto *obsDev = static_cast<ID3D11Device *>(gs_get_device_obj());
+		auto *srcTex = static_cast<ID3D11Texture2D *>(gs_texture_get_obj(tex));
+		if (!obsDev || !srcTex || w < 64 || h < 64) {
+			return;
+		}
+
+		ID3D11DeviceContext *ctx = nullptr;
+		obsDev->GetImmediateContext(&ctx);
+		if (!ctx) {
+			return;
+		}
+
+		// 1. Harvest previous tiny staging copy non-blocking (D3D11_MAP_FLAG_DO_NOT_WAIT -> zero stall!)
+		if (probeInFlight_ && probeRowTex_ && probeColTex_ && probeW_ == w && probeH_ == h &&
+		    probeHdr_ == isHdr) {
+			D3D11_MAPPED_SUBRESOURCE mapRow = {};
+			D3D11_MAPPED_SUBRESOURCE mapCol = {};
+			HRESULT hrRow = ctx->Map(probeRowTex_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapRow);
+			if (SUCCEEDED(hrRow)) {
+				HRESULT hrCol =
+					ctx->Map(probeColTex_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapCol);
+				if (SUCCEEDED(hrCol)) {
+					const auto *rowBytes = static_cast<const uint8_t *>(mapRow.pData);
+					const auto *colBytes = static_cast<const uint8_t *>(mapCol.pData);
+					auto isBlackAt = [&](const uint8_t *base, UINT pitch, uint32_t x, uint32_t y) {
+						if (isHdr) {
+							return isPixelBlackRgba16f(reinterpret_cast<const uint16_t *>(
+								base + static_cast<size_t>(y) * pitch +
+								static_cast<size_t>(x) * 8));
+						}
+						return isPixelBlackBgra8(base + static_cast<size_t>(y) * pitch +
+									 static_cast<size_t>(x) * 4);
+					};
+
+					uint32_t leftBar = w / 3;
+					for (uint32_t x = 0; x < w / 3; ++x) {
+						bool lit = false;
+						for (uint32_t r = 0; r < 4; ++r) {
+							if (!isBlackAt(rowBytes, mapRow.RowPitch, x, r)) {
+								lit = true;
+								break;
+							}
+						}
+						if (lit) {
+							leftBar = x;
+							break;
+						}
+					}
+
+					uint32_t rightBar = w / 3;
+					for (uint32_t d = 0; d < w / 3; ++d) {
+						uint32_t x = w - 1 - d;
+						bool lit = false;
+						for (uint32_t r = 0; r < 4; ++r) {
+							if (!isBlackAt(rowBytes, mapRow.RowPitch, x, r)) {
+								lit = true;
+								break;
+							}
+						}
+						if (lit) {
+							rightBar = d;
+							break;
+						}
+					}
+
+					uint32_t topBar = h / 3;
+					for (uint32_t y = 0; y < h / 3; ++y) {
+						bool lit = false;
+						for (uint32_t c = 0; c < 4; ++c) {
+							if (!isBlackAt(colBytes, mapCol.RowPitch, c, y)) {
+								lit = true;
+								break;
+							}
+						}
+						if (lit) {
+							topBar = y;
+							break;
+						}
+					}
+
+					uint32_t bottomBar = h / 3;
+					for (uint32_t d = 0; d < h / 3; ++d) {
+						uint32_t y = h - 1 - d;
+						bool lit = false;
+						for (uint32_t c = 0; c < 4; ++c) {
+							if (!isBlackAt(colBytes, mapCol.RowPitch, c, y)) {
+								lit = true;
+								break;
+							}
+						}
+						if (lit) {
+							bottomBar = d;
+							break;
+						}
+					}
+
+					ctx->Unmap(probeColTex_, 0);
+					ctx->Unmap(probeRowTex_, 0);
+					probeInFlight_ = false;
+					applyBlackBarSample(w, h, leftBar, rightBar, topBar, bottomBar);
+				} else {
+					ctx->Unmap(probeRowTex_, 0);
+				}
+			}
+		}
+
+		// 2. Schedule next tiny 4-strip copy at most every 250ms (47 KB total, never full frame!)
+		const uint64_t nowNs = os_gettime_ns();
+		if (probeInFlight_ || (lastProbeNs_ != 0 && (nowNs - lastProbeNs_) < 250000000ULL)) {
+			ctx->Release();
+			return;
+		}
+
+		if (!probeRowTex_ || !probeColTex_ || probeW_ != w || probeH_ != h || probeHdr_ != isHdr) {
+			releaseBlackBarStaging();
+			DXGI_FORMAT fmt = isHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+			D3D11_TEXTURE2D_DESC td = {};
+			td.MipLevels = 1;
+			td.ArraySize = 1;
+			td.Format = fmt;
+			td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_STAGING;
+			td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+			td.Width = w;
+			td.Height = 4;
+			if (FAILED(obsDev->CreateTexture2D(&td, nullptr, &probeRowTex_)) || !probeRowTex_) {
+				releaseBlackBarStaging();
+				ctx->Release();
+				return;
+			}
+
+			td.Width = 4;
+			td.Height = h;
+			if (FAILED(obsDev->CreateTexture2D(&td, nullptr, &probeColTex_)) || !probeColTex_) {
+				releaseBlackBarStaging();
+				ctx->Release();
+				return;
+			}
+			probeW_ = w;
+			probeH_ = h;
+			probeHdr_ = isHdr;
+		}
+
+		const uint32_t rows[4] = {h * 20 / 100, h * 40 / 100, h * 60 / 100, h * 80 / 100};
+		const uint32_t cols[4] = {w * 20 / 100, w * 40 / 100, w * 60 / 100, w * 80 / 100};
+		for (uint32_t i = 0; i < 4; ++i) {
+			D3D11_BOX rowBox = {0, rows[i], 0, w, rows[i] + 1, 1};
+			ctx->CopySubresourceRegion(probeRowTex_, 0, 0, i, 0, srcTex, 0, &rowBox);
+			D3D11_BOX colBox = {cols[i], 0, 0, cols[i] + 1, h, 1};
+			ctx->CopySubresourceRegion(probeColTex_, 0, i, 0, 0, srcTex, 0, &colBox);
+		}
+		probeInFlight_ = true;
+		lastProbeNs_ = nowNs;
+		ctx->Release();
+	}
+#endif
 
 	struct QueuedGpuFrame {
 		uint32_t slot = 0;
@@ -920,6 +1391,10 @@ private:
 	std::atomic<uint32_t> frameHeight_{0};
 	std::atomic<bool> isHdrScrgb_{false};
 	std::atomic<bool> resetZeroCopyFallback_{false};
+	std::atomic<int> blackBarMode_{0};
+	std::atomic<uint32_t> detectedCropX_{0};
+	std::atomic<uint32_t> detectedCropY_{0};
+	std::atomic<bool> resetBlackBarProbe_{false};
 
 	// Owned exclusively by OBS graphics thread
 	gs_texture_t *obsSharedTex_[kGpuSlots] = {};
@@ -927,6 +1402,18 @@ private:
 	uint64_t openedGpuGen_ = 0;
 	int sharedOpenFailures_ = 0;
 	bool zeroCopyFallbackTriggered_ = false;
+#ifdef _WIN32
+	ID3D11Texture2D *probeRowTex_ = nullptr;
+	ID3D11Texture2D *probeColTex_ = nullptr;
+	uint32_t probeW_ = 0;
+	uint32_t probeH_ = 0;
+	bool probeHdr_ = false;
+	bool probeInFlight_ = false;
+#endif
+	uint64_t lastProbeNs_ = 0;
+	uint32_t pendingCropX_ = 0;
+	uint32_t pendingCropY_ = 0;
+	int pendingCropStreak_ = 0;
 
 	gs_texture_t *cpuTex_ = nullptr;
 	uint32_t cpuTexW_ = 0;
@@ -1045,12 +1532,27 @@ bool onRefreshAppsClicked(obs_properties_t *props, obs_property_t * /*prop*/, vo
 	return true;
 }
 
+// OBS renders OBS_TEXT_INFO descriptions through a Qt label that auto-detects rich text. Status messages can
+// embed host-supplied strings (hostname, error text), so strip anything that could form HTML markup.
+std::string plainStatusText(const std::string &msg)
+{
+	std::string out;
+	out.reserve(msg.size());
+	for (unsigned char c : msg) {
+		if (c == '<' || c == '>' || c == '&' || c < 0x20 || c == 0x7F) {
+			continue;
+		}
+		out.push_back(static_cast<char>(c));
+	}
+	return out;
+}
+
 bool onRefreshStatsClicked(obs_properties_t *props, obs_property_t * /*prop*/, void *data)
 {
 	auto *ctx = static_cast<MoonlightSourceContext *>(data);
 	if (ctx) {
 		if (obs_property_t *stProp = obs_properties_get(props, kPropStatus)) {
-			obs_property_set_description(stProp, ctx->status().message.c_str());
+			obs_property_set_description(stProp, plainStatusText(ctx->status().message).c_str());
 		}
 	}
 	return true;
@@ -1062,7 +1564,7 @@ bool onReconnectClicked(obs_properties_t *props, obs_property_t * /*prop*/, void
 	if (ctx) {
 		ctx->reconnect();
 		if (obs_property_t *stProp = obs_properties_get(props, kPropStatus)) {
-			obs_property_set_description(stProp, ctx->status().message.c_str());
+			obs_property_set_description(stProp, plainStatusText(ctx->status().message).c_str());
 		}
 	}
 	return true;
@@ -1180,6 +1682,7 @@ void moonlight_source_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, kPropYuv444, false);
 	obs_data_set_default_int(settings, kPropColorRange, 0);
 	obs_data_set_default_bool(settings, kPropHwDecode, true);
+	obs_data_set_default_int(settings, kPropBlackBarMode, static_cast<int>(BlackBarMode::Off));
 
 	obs_data_set_default_int(settings, kPropAudioChannels, static_cast<int>(AudioMode::Stereo));
 	obs_data_set_default_bool(settings, kPropLocalAudio, true);
@@ -1196,7 +1699,7 @@ obs_properties_t *moonlight_source_properties(void *data)
 	auto *ctx = static_cast<MoonlightSourceContext *>(data);
 	obs_properties_t *props = obs_properties_create();
 
-	std::string statusText = ctx ? ctx->status().message : "Not connected";
+	std::string statusText = plainStatusText(ctx ? ctx->status().message : "Not connected");
 	obs_properties_add_text(props, kPropStatus, statusText.c_str(), OBS_TEXT_INFO);
 	obs_properties_add_button2(props, kPropRefreshStats, obs_module_text("Prop.RefreshStats"),
 				   onRefreshStatsClicked, data);
@@ -1234,10 +1737,29 @@ obs_properties_t *moonlight_source_properties(void *data)
 	obs_property_list_add_string(resProp, "2560x1440 (1440p)", kRes1440p);
 	obs_property_list_add_string(resProp, "3840x2160 (4K)", kRes4k);
 	obs_property_list_add_string(resProp, obs_module_text("Prop.ResCustom"), kResCustom);
+	obs_property_set_long_description(resProp, obs_module_text("Prop.ResolutionDesc"));
 	obs_property_set_modified_callback(resProp, onResolutionChanged);
 
 	obs_properties_add_int(vidGroup, kPropCustomWidth, obs_module_text("Prop.CustomWidth"), 640, 7680, 2);
 	obs_properties_add_int(vidGroup, kPropCustomHeight, obs_module_text("Prop.CustomHeight"), 360, 4320, 2);
+
+	obs_property_t *bbProp =
+		obs_properties_add_list(vidGroup, kPropBlackBarMode, obs_module_text("Prop.BlackBarMode"),
+					OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarOff"), static_cast<int>(BlackBarMode::Off));
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarAutoCrop"),
+				  static_cast<int>(BlackBarMode::AutoCrop));
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarAutoStretch"),
+				  static_cast<int>(BlackBarMode::AutoCropStretch));
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarCrop4x3"),
+				  static_cast<int>(BlackBarMode::Crop4x3));
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarStretch4x3"),
+				  static_cast<int>(BlackBarMode::Stretch4x3));
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarStretch5x4"),
+				  static_cast<int>(BlackBarMode::Stretch5x4));
+	obs_property_list_add_int(bbProp, obs_module_text("Prop.BlackBarStretch16x10"),
+				  static_cast<int>(BlackBarMode::Stretch16x10));
+	obs_property_set_long_description(bbProp, obs_module_text("Prop.BlackBarDesc"));
 
 	obs_property_t *fpsProp =
 		obs_properties_add_list(vidGroup, kPropFps, obs_module_text("Prop.Fps"), OBS_COMBO_TYPE_LIST,

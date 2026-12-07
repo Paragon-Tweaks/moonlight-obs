@@ -18,12 +18,17 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <dpapi.h>
 #include <dxgi.h>
 #include <iphlpapi.h>
+#include <sddl.h>
 #include <shlobj.h>
+#include <tcpmib.h>
+#include <tlhelp32.h>
 #include <winhttp.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <cctype>
@@ -98,16 +103,30 @@ std::string base64Encode(const std::string &in)
 	return out;
 }
 
+// Returns an EMPTY string (fail closed) if the system RNG fails; never a predictable "AAAA..." password.
 std::string generateRandomPassword(size_t length)
 {
 	static const char kChars[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-	std::vector<uint8_t> bytes(length);
-	BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+	constexpr size_t kAlphabet = sizeof(kChars) - 1;
+	constexpr unsigned kLimit = 256u - (256u % kAlphabet); // rejection sampling: no modulo bias
 	std::string out;
 	out.reserve(length);
-	for (uint8_t b : bytes) {
-		out.push_back(kChars[b % (sizeof(kChars) - 1)]);
+	std::vector<uint8_t> bytes(64);
+	int rounds = 0;
+	while (out.size() < length) {
+		if (++rounds > 64 || !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
+								      BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+			SecureZeroMemory(bytes.data(), bytes.size());
+			return {};
+		}
+		for (uint8_t b : bytes) {
+			if (out.size() >= length)
+				break;
+			if (b < kLimit)
+				out.push_back(kChars[b % kAlphabet]);
+		}
 	}
+	SecureZeroMemory(bytes.data(), bytes.size());
 	return out;
 }
 
@@ -144,15 +163,400 @@ std::filesystem::path getLocalAppDataCredsPath()
 	return d.empty() ? std::filesystem::path() : (d / L"sender.dat");
 }
 
-bool readDpapiCredsFile(const std::filesystem::path &path, SunshineCredentials &outCreds)
-{
-	std::ifstream in(path, std::ios::binary);
-	if (!in.is_open())
-		return false;
-	std::vector<uint8_t> cipher((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-	if (cipher.empty())
-		return false;
+// ------------------------------------------------------------------------------------------------------------
+// Secure ProgramData / Sunshine config file handling (H1 + M4)
+//
+// - Non-elevated code only READS %ProgramData%\MoonlightOBS files, and only when the directory and file are plain
+//   (no reparse point / junction / symlink / extra hard links) AND owned by SYSTEM, Administrators or TrustedInstaller
+//   (another standard user can never plant such a file).
+// - Elevated code (--setup-sunshine / --reset-sunshine) takes ownership of the directory, replaces any planted
+//   junction, applies an explicit PROTECTED DACL (SYSTEM + Administrators full control, the interactive desktop
+//   user read-only, inheritance from %ProgramData% disabled), and never writes/deletes through a reparse point.
+// ------------------------------------------------------------------------------------------------------------
 
+constexpr const wchar_t *kTrustedInstallerSid = L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+bool isProcessElevated()
+{
+	HANDLE tok = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+		return false;
+	TOKEN_ELEVATION elev = {};
+	DWORD sz = 0;
+	bool elevated = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
+	CloseHandle(tok);
+	return elevated;
+}
+
+void enablePrivilege(const wchar_t *name)
+{
+	HANDLE tok = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok))
+		return;
+	TOKEN_PRIVILEGES tp = {};
+	tp.PrivilegeCount = 1;
+	tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+	if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid)) {
+		AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+	}
+	CloseHandle(tok);
+}
+
+std::wstring sidToString(PSID sid)
+{
+	if (!sid || !IsValidSid(sid))
+		return {};
+	LPWSTR str = nullptr;
+	if (!ConvertSidToStringSidW(sid, &str) || !str)
+		return {};
+	std::wstring out(str);
+	LocalFree(str);
+	return out;
+}
+
+std::wstring tokenUserSidString(HANDLE tok)
+{
+	DWORD needed = 0;
+	GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+	if (needed == 0)
+		return {};
+	std::vector<uint8_t> buf(needed);
+	if (!GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed))
+		return {};
+	return sidToString(reinterpret_cast<TOKEN_USER *>(buf.data())->User.Sid);
+}
+
+bool isUsableUserSid(const std::wstring &sid)
+{
+	// Only real user accounts (S-1-5-21-... domain/local, S-1-12-1-... Azure AD); never SYSTEM, groups, or services.
+	return sid.rfind(L"S-1-5-21-", 0) == 0 || sid.rfind(L"S-1-12-1-", 0) == 0;
+}
+
+// The Windows account that owns the interactive desktop (the gamer), even when this process was elevated with
+// another administrator's credentials ("over-the-shoulder" UAC).
+std::wstring getInteractiveUserSidString()
+{
+	std::wstring sid;
+	enablePrivilege(SE_DEBUG_NAME);
+
+	// 1. The shell (explorer.exe) of the desktop this process runs on
+	if (HWND shell = GetShellWindow()) {
+		DWORD pid = 0;
+		GetWindowThreadProcessId(shell, &pid);
+		if (pid != 0) {
+			if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+				HANDLE tok = nullptr;
+				if (OpenProcessToken(proc, TOKEN_QUERY, &tok)) {
+					sid = tokenUserSidString(tok);
+					CloseHandle(tok);
+				}
+				CloseHandle(proc);
+			}
+		}
+	}
+
+	// 2. Active console session user (works when running as SYSTEM)
+	if (!isUsableUserSid(sid)) {
+		DWORD session = WTSGetActiveConsoleSessionId();
+		HANDLE tok = nullptr;
+		if (session != 0xFFFFFFFF && WTSQueryUserToken(session, &tok)) {
+			sid = tokenUserSidString(tok);
+			CloseHandle(tok);
+		}
+	}
+
+	// 3. This process's own user (UAC split token: elevated as the same gamer account)
+	if (!isUsableUserSid(sid)) {
+		HANDLE tok = nullptr;
+		if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+			sid = tokenUserSidString(tok);
+			CloseHandle(tok);
+		}
+	}
+	return isUsableUserSid(sid) ? sid : std::wstring();
+}
+
+// Owner = Administrators, PROTECTED DACL: SYSTEM + Administrators full control, interactive user read-only.
+struct SecureSecurityDescriptor {
+	PSECURITY_DESCRIPTOR sd = nullptr;
+
+	explicit SecureSecurityDescriptor(bool forDirectory)
+	{
+		std::wstring userSid = getInteractiveUserSidString();
+		const wchar_t *inherit = forDirectory ? L"OICI" : L"";
+		std::wstring sddl = std::wstring(L"O:BAD:P") + L"(A;" + inherit + L";FA;;;SY)" + L"(A;" + inherit +
+				    L";FA;;;BA)";
+		if (!userSid.empty()) {
+			sddl += std::wstring(L"(A;") + inherit + L";FRFX;;;" + userSid + L")";
+		}
+		if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+			sd = nullptr;
+		}
+	}
+	~SecureSecurityDescriptor()
+	{
+		if (sd)
+			LocalFree(sd);
+	}
+	SecureSecurityDescriptor(const SecureSecurityDescriptor &) = delete;
+	SecureSecurityDescriptor &operator=(const SecureSecurityDescriptor &) = delete;
+};
+
+bool isTrustedOwnerSid(PSID owner)
+{
+	if (!owner || !IsValidSid(owner))
+		return false;
+	if (IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid))
+		return true;
+	return sidToString(owner) == kTrustedInstallerSid;
+}
+
+// Verifies an open handle is a plain (non-reparse) file/directory, single hard link for files, and optionally
+// owned by SYSTEM / Administrators / TrustedInstaller.
+bool handleIsSafe(HANDLE h, bool expectDirectory, bool requireTrustedOwner)
+{
+	BY_HANDLE_FILE_INFORMATION info = {};
+	if (!GetFileInformationByHandle(h, &info))
+		return false;
+	if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+		return false;
+	bool isDir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+	if (isDir != expectDirectory)
+		return false;
+	if (!expectDirectory && info.nNumberOfLinks != 1)
+		return false;
+	if (requireTrustedOwner) {
+		PSID owner = nullptr;
+		PSECURITY_DESCRIPTOR sd = nullptr;
+		if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
+				    &sd) != ERROR_SUCCESS) {
+			return false;
+		}
+		bool trusted = isTrustedOwnerSid(owner);
+		LocalFree(sd);
+		if (!trusted)
+			return false;
+	}
+	return true;
+}
+
+// Existing directory that is NOT a junction/symlink and is owned by SYSTEM / Administrators / TrustedInstaller.
+bool isTrustedDirectory(const std::filesystem::path &dir)
+{
+	HANDLE h = CreateFileW(dir.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+			       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	bool ok = handleIsSafe(h, true, true);
+	CloseHandle(h);
+	return ok;
+}
+
+// Reads a file only if it AND its parent directory are plain and owned by SYSTEM / Administrators / TrustedInstaller.
+bool readTrustedFile(const std::filesystem::path &path, std::string &out, FILETIME *outWriteTime = nullptr)
+{
+	out.clear();
+	if (!isTrustedDirectory(path.parent_path()))
+		return false;
+	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL,
+			       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			       FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	bool ok = handleIsSafe(h, false, true);
+	if (ok && outWriteTime) {
+		ok = GetFileTime(h, nullptr, nullptr, outWriteTime) != FALSE;
+	}
+	if (ok) {
+		LARGE_INTEGER size = {};
+		ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0 && size.QuadPart <= (1 << 20);
+		if (ok && size.QuadPart > 0) {
+			out.resize(static_cast<size_t>(size.QuadPart));
+			DWORD read = 0;
+			ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) &&
+			     read == static_cast<DWORD>(out.size());
+		}
+	}
+	CloseHandle(h);
+	if (!ok)
+		out.clear();
+	return ok;
+}
+
+// Removes a reparse point (junction / symlink) or stray file sitting where a directory is expected.
+bool removePlantedEntry(const std::filesystem::path &path, DWORD attrs)
+{
+	if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+		// RemoveDirectoryW on a junction/directory symlink removes the link itself, never the target's contents.
+		return RemoveDirectoryW(path.c_str()) != FALSE;
+	}
+	// DeleteFileW never follows a symlink; it deletes the link (or this hard link name) only.
+	SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+	return DeleteFileW(path.c_str()) != FALSE;
+}
+
+// ELEVATED ONLY: create or repair %ProgramData%\MoonlightOBS with an explicit protected DACL.
+bool ensureSecureProgramDataDir(std::string &outError)
+{
+	if (!isProcessElevated()) {
+		outError = "Administrator rights required to update shared Sender data.";
+		return false;
+	}
+	enablePrivilege(SE_RESTORE_NAME);
+	enablePrivilege(SE_TAKE_OWNERSHIP_NAME);
+	enablePrivilege(SE_BACKUP_NAME);
+
+	std::filesystem::path dir = getProgramDataDir();
+	SecureSecurityDescriptor secure(true);
+	if (!secure.sd) {
+		outError = "Could not build secure ProgramData permissions.";
+		return false;
+	}
+
+	DWORD attrs = GetFileAttributesW(dir.c_str());
+	if (attrs != INVALID_FILE_ATTRIBUTES &&
+	    ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) || !(attrs & FILE_ATTRIBUTE_DIRECTORY))) {
+		if (!removePlantedEntry(dir, attrs)) {
+			outError = "Refusing to use ProgramData\\MoonlightOBS: it is a junction/link that could not be removed.";
+			return false;
+		}
+		attrs = INVALID_FILE_ATTRIBUTES;
+	}
+	if (attrs == INVALID_FILE_ATTRIBUTES) {
+		SECURITY_ATTRIBUTES sa = {sizeof(sa), secure.sd, FALSE};
+		if (!CreateDirectoryW(dir.c_str(), &sa) && GetLastError() != ERROR_ALREADY_EXISTS) {
+			outError = "Could not create ProgramData\\MoonlightOBS (" + std::to_string(GetLastError()) + ")";
+			return false;
+		}
+	}
+
+	// Open WITHOUT following reparse points and verify it is a real directory.
+	// Never adopt a pre-existing directory owned by an untrusted user (prevents handle-held rename/junction swaps!).
+	HANDLE h = CreateFileW(dir.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+			       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (h == INVALID_HANDLE_VALUE) {
+		outError = "Could not open ProgramData\\MoonlightOBS (" + std::to_string(GetLastError()) + ")";
+		return false;
+	}
+	if (!handleIsSafe(h, true, true)) {
+		CloseHandle(h);
+		// Pre-existing directory is not owned by SYSTEM/Administrators (or is a reparse point):
+		// refuse to adopt it. Remove it only if empty and recreate cleanly with protected DACL.
+		if (!RemoveDirectoryW(dir.c_str())) {
+			outError = "Refusing to adopt untrusted ProgramData\\MoonlightOBS directory.";
+			return false;
+		}
+		SECURITY_ATTRIBUTES sa = {sizeof(sa), secure.sd, FALSE};
+		if (!CreateDirectoryW(dir.c_str(), &sa)) {
+			outError = "Could not recreate secure ProgramData\\MoonlightOBS (" +
+				   std::to_string(GetLastError()) + ")";
+			return false;
+		}
+		h = CreateFileW(dir.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+				FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (h == INVALID_HANDLE_VALUE || !handleIsSafe(h, true, true)) {
+			if (h != INVALID_HANDLE_VALUE)
+				CloseHandle(h);
+			outError = "Recreated ProgramData\\MoonlightOBS failed trust check.";
+			return false;
+		}
+	}
+	BOOL present = FALSE, defaulted = FALSE;
+	PACL dacl = nullptr;
+	PSID owner = nullptr;
+	GetSecurityDescriptorDacl(secure.sd, &present, &dacl, &defaulted);
+	GetSecurityDescriptorOwner(secure.sd, &owner, &defaulted);
+	DWORD rc = SetSecurityInfo(h, SE_FILE_OBJECT,
+				   OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+					   PROTECTED_DACL_SECURITY_INFORMATION,
+				   owner, nullptr, dacl, nullptr);
+	bool ok = (rc == ERROR_SUCCESS) && handleIsSafe(h, true, true);
+	CloseHandle(h);
+	if (!ok) {
+		outError = "Could not secure ProgramData\\MoonlightOBS permissions (" + std::to_string(rc) + ")";
+		return false;
+	}
+	return true;
+}
+
+// ELEVATED ONLY: delete a file inside the secured ProgramData directory without following links.
+void deleteProgramDataFile(const wchar_t *name)
+{
+	std::filesystem::path dir = getProgramDataDir();
+	DWORD dirAttrs = GetFileAttributesW(dir.c_str());
+	if (dirAttrs == INVALID_FILE_ATTRIBUTES)
+		return;
+	std::string err;
+	if (!ensureSecureProgramDataDir(err))
+		return;
+	std::filesystem::path p = dir / name;
+	DWORD attrs = GetFileAttributesW(p.c_str());
+	if (attrs != INVALID_FILE_ATTRIBUTES) {
+		removePlantedEntry(p, attrs);
+	}
+}
+
+// ELEVATED ONLY: atomically (re)create a file in the secured ProgramData directory with an explicit DACL.
+bool writeSecureProgramDataFile(const wchar_t *name, const void *data, size_t len, std::string &outError)
+{
+	if (!ensureSecureProgramDataDir(outError))
+		return false;
+	std::filesystem::path p = getProgramDataDir() / name;
+	DWORD attrs = GetFileAttributesW(p.c_str());
+	if (attrs != INVALID_FILE_ATTRIBUTES && !removePlantedEntry(p, attrs)) {
+		outError = "Could not replace existing " + std::filesystem::path(name).string();
+		return false;
+	}
+	SecureSecurityDescriptor secure(false);
+	if (!secure.sd) {
+		outError = "Could not build secure file permissions.";
+		return false;
+	}
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), secure.sd, FALSE};
+	// CREATE_NEW never opens an existing file/link that may have been raced in.
+	HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
+			       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (h == INVALID_HANDLE_VALUE) {
+		outError = "Could not create secure file (" + std::to_string(GetLastError()) + ")";
+		return false;
+	}
+	DWORD written = 0;
+	bool ok = WriteFile(h, data, static_cast<DWORD>(len), &written, nullptr) && written == len;
+	CloseHandle(h);
+	if (!ok) {
+		DeleteFileW(p.c_str());
+		outError = "Failed writing secure file";
+	}
+	return ok;
+}
+
+// Sunshine's install + config directories must be plain directories owned by SYSTEM / Administrators /
+// TrustedInstaller before anything elevated reads, writes or deletes inside them.
+bool isSafeSunshineConfigDir(const std::filesystem::path &configDir)
+{
+	return isTrustedDirectory(configDir.parent_path()) && isTrustedDirectory(configDir);
+}
+
+// Deletes a file inside Sunshine's config directory without following junctions/symlinks.
+void deleteSunshineConfigFile(const std::filesystem::path &configDir, const wchar_t *name)
+{
+	if (!isSafeSunshineConfigDir(configDir))
+		return;
+	std::filesystem::path p = configDir / name;
+	DWORD attrs = GetFileAttributesW(p.c_str());
+	if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+		removePlantedEntry(p, attrs);
+	}
+}
+
+bool decryptCredsBlob(const std::string &cipherText, SunshineCredentials &outCreds)
+{
+	if (cipherText.empty())
+		return false;
+	std::vector<uint8_t> cipher(cipherText.begin(), cipherText.end());
 	DATA_BLOB inBlob = {static_cast<DWORD>(cipher.size()), cipher.data()};
 	DATA_BLOB outBlob = {};
 	if (!CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
@@ -164,24 +568,29 @@ bool readDpapiCredsFile(const std::filesystem::path &path, SunshineCredentials &
 
 	try {
 		json j = json::parse(plain);
+		SecureZeroMemory(plain.data(), plain.size());
 		outCreds.username = j.value("username", "");
 		outCreds.password = j.value("password", "");
 		return outCreds.valid();
 	} catch (...) {
+		SecureZeroMemory(plain.data(), plain.size());
 		return false;
 	}
 }
 
-bool writeDpapiCredsFile(const std::filesystem::path &path, const SunshineCredentials &creds, bool machineScope,
-			 std::string &outError)
+// Per-user (%LOCALAPPDATA%) credentials: the directory is private to the current user.
+bool readUserCredsFile(const std::filesystem::path &path, SunshineCredentials &outCreds)
 {
-	try {
-		std::filesystem::create_directories(path.parent_path());
-	} catch (const std::exception &e) {
-		outError = e.what();
+	std::ifstream in(path, std::ios::binary);
+	if (!in.is_open())
 		return false;
-	}
+	std::string cipher((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	return decryptCredsBlob(cipher, outCreds);
+}
 
+bool encryptCredsBlob(const SunshineCredentials &creds, bool machineScope, std::string &outCipher,
+		      std::string &outError)
+{
 	json j;
 	j["username"] = creds.username;
 	j["password"] = creds.password;
@@ -190,21 +599,37 @@ bool writeDpapiCredsFile(const std::filesystem::path &path, const SunshineCreden
 	DATA_BLOB inBlob = {static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE *>(plain.data())};
 	DATA_BLOB outBlob = {};
 	DWORD flags = CRYPTPROTECT_UI_FORBIDDEN | (machineScope ? CRYPTPROTECT_LOCAL_MACHINE : 0);
-	if (!CryptProtectData(&inBlob, L"MoonlightOBSSender", nullptr, nullptr, nullptr, flags, &outBlob)) {
+	BOOL ok = CryptProtectData(&inBlob, L"MoonlightOBSSender", nullptr, nullptr, nullptr, flags, &outBlob);
+	SecureZeroMemory(plain.data(), plain.size());
+	if (!ok) {
 		outError = "DPAPI CryptProtectData failed (" + std::to_string(GetLastError()) + ")";
 		return false;
 	}
+	outCipher.assign(reinterpret_cast<const char *>(outBlob.pbData), outBlob.cbData);
+	LocalFree(outBlob.pbData);
+	return true;
+}
 
+// Per-user DPAPI (flags = 0) into %LOCALAPPDATA%\MoonlightOBS\sender.dat
+bool writeUserCredsFile(const std::filesystem::path &path, const SunshineCredentials &creds, std::string &outError)
+{
+	try {
+		std::filesystem::create_directories(path.parent_path());
+	} catch (const std::exception &e) {
+		outError = e.what();
+		return false;
+	}
+	std::string cipher;
+	if (!encryptCredsBlob(creds, false, cipher, outError))
+		return false;
 	std::ofstream out(path, std::ios::binary | std::ios::trunc);
 	if (!out.is_open()) {
-		LocalFree(outBlob.pbData);
 		outError = "Could not open credential file for writing";
 		return false;
 	}
-	out.write(reinterpret_cast<const char *>(outBlob.pbData), outBlob.cbData);
+	out.write(cipher.data(), static_cast<std::streamsize>(cipher.size()));
 	bool good = out.good();
 	out.close();
-	LocalFree(outBlob.pbData);
 	if (!good) {
 		outError = "Failed writing credential file";
 		return false;
@@ -244,15 +669,152 @@ HINTERNET getSharedWinHttpSession()
 
 struct LoopbackHttpResp {
 	bool connected = false;
+	bool listenerRejected = false; // port 47990 is owned by something other than SunshineService
 	int statusCode = 0;
 	std::string body;
 	std::string error;
 };
 
+const wchar_t *kSunshineServiceNames[] = {L"SunshineService", L"sunshinesvc"};
+
+SC_HANDLE openSunshineService(SC_HANDLE scm, DWORD desiredAccess)
+{
+	for (const wchar_t *svcName : kSunshineServiceNames) {
+		SC_HANDLE svc = OpenServiceW(scm, svcName, desiredAccess);
+		if (svc)
+			return svc;
+	}
+	return nullptr;
+}
+
+// PID of the running SunshineService process (0 if not running / not installed).
+DWORD querySunshineServicePid()
+{
+	SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+	if (!scm)
+		return 0;
+	DWORD pid = 0;
+	if (SC_HANDLE svc = openSunshineService(scm, SERVICE_QUERY_STATUS)) {
+		SERVICE_STATUS_PROCESS ssp = {};
+		DWORD needed = 0;
+		if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp),
+					 &needed) &&
+		    ssp.dwCurrentState == SERVICE_RUNNING) {
+			pid = ssp.dwProcessId;
+		}
+		CloseServiceHandle(svc);
+	}
+	CloseServiceHandle(scm);
+	return pid;
+}
+
+// PIDs of every process LISTENING on the given local TCP port (IPv4 + IPv6).
+std::vector<DWORD> findTcpListenerPids(uint16_t port)
+{
+	std::vector<DWORD> pids;
+	auto collect = [&](ULONG family) {
+		DWORD size = 0;
+		DWORD rc = GetExtendedTcpTable(nullptr, &size, FALSE, family, TCP_TABLE_OWNER_PID_LISTENER, 0);
+		for (int attempt = 0; attempt < 4 && rc == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+			std::vector<uint8_t> buf(size + 4096);
+			size = static_cast<DWORD>(buf.size());
+			rc = GetExtendedTcpTable(buf.data(), &size, FALSE, family, TCP_TABLE_OWNER_PID_LISTENER, 0);
+			if (rc != NO_ERROR)
+				continue;
+			if (family == AF_INET) {
+				auto *table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID *>(buf.data());
+				for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+					if (ntohs(static_cast<u_short>(table->table[i].dwLocalPort)) == port)
+						pids.push_back(table->table[i].dwOwningPid);
+				}
+			} else {
+				auto *table = reinterpret_cast<MIB_TCP6TABLE_OWNER_PID *>(buf.data());
+				for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+					if (ntohs(static_cast<u_short>(table->table[i].dwLocalPort)) == port)
+						pids.push_back(table->table[i].dwOwningPid);
+				}
+			}
+		}
+	};
+	collect(AF_INET);
+	collect(AF_INET6);
+	return pids;
+}
+
+// True if pid is SunshineService itself, or a DIRECT child of it whose image is sunshine.exe (the service spawns
+// sunshine.exe into the user session). Parent PIDs cannot be spoofed by a standard user against a SYSTEM service.
+bool isSunshineOwnedPid(DWORD pid, DWORD servicePid)
+{
+	if (pid == 0 || servicePid == 0)
+		return false;
+	if (pid == servicePid)
+		return true;
+	bool ok = false;
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE)
+		return false;
+	PROCESSENTRY32W pe = {};
+	pe.dwSize = sizeof(pe);
+	if (Process32FirstW(snap, &pe)) {
+		do {
+			if (pe.th32ProcessID == pid) {
+				ok = (pe.th32ParentProcessID == servicePid) && (_wcsicmp(pe.szExeFile, L"sunshine.exe") == 0);
+				break;
+			}
+		} while (Process32NextW(snap, &pe));
+	}
+	CloseHandle(snap);
+	if (!ok)
+		return false;
+
+	// Extra check when we are allowed to query the image path: it must be the installed Sunshine binary.
+	if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+		wchar_t imageBuf[MAX_PATH * 2] = {};
+		DWORD len = static_cast<DWORD>(sizeof(imageBuf) / sizeof(wchar_t));
+		if (QueryFullProcessImageNameW(proc, 0, imageBuf, &len)) {
+			std::wstring expected = SunshineApi::findSunshineInstallDir() + L"\\sunshine.exe";
+			ok = (_wcsicmp(imageBuf, expected.c_str()) == 0);
+		}
+		CloseHandle(proc);
+	}
+	return ok;
+}
+
+// Before sending Basic Auth to 127.0.0.1:<port>, make sure EVERY listener on that port is Sunshine.
+bool verifyLoopbackListenerIsSunshine(uint16_t port, std::string &outError)
+{
+	DWORD servicePid = querySunshineServicePid();
+	if (servicePid == 0) {
+		outError = "Sunshine service is not running.";
+		return false;
+	}
+	std::vector<DWORD> pids = findTcpListenerPids(port);
+	if (pids.empty()) {
+		outError = "Local Sunshine is not listening yet.";
+		return false;
+	}
+	for (DWORD pid : pids) {
+		if (!isSunshineOwnedPid(pid, servicePid)) {
+			outError = "Another program is listening on Sunshine's web port " + std::to_string(port) +
+				   "; refusing to send your Sunshine login to it.";
+			return false;
+		}
+	}
+	return true;
+}
+
 LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, const SunshineCredentials &creds,
 				 const std::string &jsonBody, uint16_t port, int timeoutMs = 4000)
 {
 	LoopbackHttpResp resp;
+	if (creds.valid()) {
+		std::string listenerErr;
+		if (!verifyLoopbackListenerIsSunshine(port, listenerErr)) {
+			resp.error = listenerErr;
+			resp.listenerRejected = (listenerErr.find("Another program") != std::string::npos);
+			return resp;
+		}
+	}
 	HINTERNET hSession = getSharedWinHttpSession();
 	if (!hSession) {
 		resp.error = "WinHttpOpen failed";
@@ -327,18 +889,6 @@ LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, con
 	return resp;
 }
 
-const wchar_t *kSunshineServiceNames[] = {L"SunshineService", L"sunshinesvc"};
-
-SC_HANDLE openSunshineService(SC_HANDLE scm, DWORD desiredAccess)
-{
-	for (const wchar_t *svcName : kSunshineServiceNames) {
-		SC_HANDLE svc = OpenServiceW(scm, svcName, desiredAccess);
-		if (svc)
-			return svc;
-	}
-	return nullptr;
-}
-
 bool runHiddenProcess(const std::wstring &exePath, const std::wstring &args, DWORD &outExitCode)
 {
 	std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
@@ -403,7 +953,7 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 	cfg["mouse"] = "disabled";
 	cfg["upnp"] = "disabled";
 	cfg["system_tray"] = "disabled";
-	cfg["origin_pin_allowed"] = "lan";
+	cfg["origin_pin_allowed"] = "pc"; // Lock down PIN UI to loopback even on upgraded older Sunshine installs
 	cfg["fec_percentage"] = "20";
 	cfg["av1_mode"] = "0";
 	cfg["hevc_mode"] = "0";
@@ -453,15 +1003,45 @@ bool writeConfigMapToSunshineConf(const std::filesystem::path &confPath, const s
 				  bool overwriteExisting)
 {
 	std::error_code ec;
-	std::filesystem::create_directories(confPath.parent_path(), ec);
+	std::filesystem::path configDir = confPath.parent_path();
+	if (!std::filesystem::exists(configDir, ec)) {
+		std::filesystem::create_directories(configDir, ec);
+	}
+	// Never read or write through a junction/symlink planted in place of Sunshine's folders
+	if (!isSafeSunshineConfigDir(configDir))
+		return false;
+
+	// Open the config WITHOUT following reparse points and refuse symlinks / hard links to other files
+	HANDLE h = CreateFileW(confPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			       nullptr, OPEN_ALWAYS,
+			       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	if (!handleIsSafe(h, false, false)) {
+		CloseHandle(h);
+		return false;
+	}
+
+	std::string existing;
+	LARGE_INTEGER size = {};
+	if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart <= (4 << 20)) {
+		existing.resize(static_cast<size_t>(size.QuadPart));
+		DWORD read = 0;
+		if (!ReadFile(h, existing.data(), static_cast<DWORD>(existing.size()), &read, nullptr)) {
+			CloseHandle(h);
+			return false;
+		}
+		existing.resize(read);
+	}
 
 	std::vector<std::string> lines;
 	std::map<std::string, size_t> keyLineIndex;
-
-	if (std::filesystem::exists(confPath)) {
-		std::ifstream in(confPath);
+	{
+		std::istringstream in(existing);
 		std::string line;
 		while (std::getline(in, line)) {
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
 			size_t idx = lines.size();
 			lines.push_back(line);
 			size_t eq = line.find('=');
@@ -491,13 +1071,21 @@ bool writeConfigMapToSunshineConf(const std::filesystem::path &confPath, const s
 		}
 	}
 
-	std::ofstream out(confPath, std::ios::trunc);
-	if (!out.is_open())
-		return false;
+	std::string text;
 	for (const auto &l : lines) {
-		out << l << "\n";
+		text += l;
+		text += "\r\n";
 	}
-	return out.good();
+
+	LARGE_INTEGER zero = {};
+	bool ok = SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+	if (ok && !text.empty()) {
+		DWORD written = 0;
+		ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
+		     written == static_cast<DWORD>(text.size());
+	}
+	CloseHandle(h);
+	return ok;
 }
 
 } // namespace
@@ -806,24 +1394,34 @@ std::string SunshineApi::getComputerNameUtf8()
 SenderSettings SunshineApi::loadSettings()
 {
 	SenderSettings st;
-	std::vector<std::filesystem::path> paths;
-	auto localDir = getLocalAppDataDir();
-	if (!localDir.empty())
-		paths.push_back(localDir / L"sender-settings.json");
-	paths.push_back(getProgramDataDir() / L"sender-settings.json");
-
-	for (const auto &p : paths) {
-		std::ifstream in(p);
-		if (!in.is_open())
-			continue;
+	auto applyJson = [&](const std::string &text) -> bool {
 		try {
-			json j = json::parse(in);
+			json j = json::parse(text);
+			if (!j.is_object())
+				return false;
 			st.autoOptimize = j.value("autoOptimize", true);
 			st.preset = (j.value("preset", 0) == 1) ? TuningPreset::LowestDelay : TuningPreset::BestQuality;
 			st.lastOptimizedGpuFingerprint = j.value("lastOptimizedGpuFingerprint", "");
-			return st;
+			return true;
 		} catch (...) {
+			return false;
 		}
+	};
+
+	// 1. Per-user settings (private %LOCALAPPDATA%)
+	auto localDir = getLocalAppDataDir();
+	if (!localDir.empty()) {
+		std::ifstream in(localDir / L"sender-settings.json", std::ios::binary);
+		if (in.is_open()) {
+			std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			if (applyJson(text))
+				return st;
+		}
+	}
+	// 2. Shared defaults written by the elevated installer (only if owned by SYSTEM/Administrators, no links)
+	std::string shared;
+	if (readTrustedFile(getProgramDataDir() / L"sender-settings.json", shared)) {
+		applyJson(shared);
 	}
 	return st;
 }
@@ -853,50 +1451,121 @@ bool SunshineApi::saveSettings(const SenderSettings &settings)
 	auto localDir = getLocalAppDataDir();
 	if (!localDir.empty())
 		writeOne(localDir / L"sender-settings.json");
-	// Also mirror to ProgramData if writable (when elevated during --setup-sunshine)
-	writeOne(getProgramDataDir() / L"sender-settings.json");
+	// Mirror to the locked-down ProgramData folder ONLY when elevated (--setup-sunshine), never through links
+	if (isProcessElevated()) {
+		std::string err;
+		std::string line = text + "\n";
+		if (writeSecureProgramDataFile(L"sender-settings.json", line.data(), line.size(), err))
+			savedAny = true;
+	}
 	return savedAny;
 }
 
 bool SunshineApi::setAutoTuneStartupEntry(bool enable)
 {
-	HKEY hKey = nullptr;
-	if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
-			    KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
-		return false;
+	static const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+	static const wchar_t *kValueName = L"MoonlightOBSAutoTune";
+
+	auto deleteValue = [](HKEY root) -> bool {
+		HKEY hKey = nullptr;
+		LSTATUS st = RegOpenKeyExW(root, kRunKey, 0, KEY_SET_VALUE, &hKey);
+		if (st == ERROR_FILE_NOT_FOUND)
+			return true;
+		if (st != ERROR_SUCCESS)
+			return false;
+		st = RegDeleteValueW(hKey, kValueName);
+		RegCloseKey(hKey);
+		return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
+	};
+	auto valueExists = [](HKEY root) -> bool {
+		HKEY hKey = nullptr;
+		if (RegOpenKeyExW(root, kRunKey, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+			return false;
+		LSTATUS st = RegQueryValueExW(hKey, kValueName, nullptr, nullptr, nullptr, nullptr);
+		RegCloseKey(hKey);
+		return st == ERROR_SUCCESS;
+	};
+
+	const bool elevated = isProcessElevated();
+	if (!enable) {
+		bool ok = deleteValue(HKEY_CURRENT_USER);
+		// Clean the machine-wide entry too (only possible when elevated; --auto-tune also honors autoOptimize=false)
+		bool machineOk = deleteValue(HKEY_LOCAL_MACHINE);
+		return ok && (machineOk || !elevated);
 	}
 
-	bool ok = false;
-	if (enable) {
-		wchar_t selfPath[MAX_PATH * 2] = {};
-		DWORD len = GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(sizeof(selfPath) / sizeof(wchar_t)));
-		if (len > 0) {
-			std::wstring cmd = L"\"" + std::wstring(selfPath, len) + L"\" --auto-tune";
-			ok = (RegSetValueExW(hKey, L"MoonlightOBSAutoTune", 0, REG_SZ,
-					     reinterpret_cast<const BYTE *>(cmd.c_str()),
-					     static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
-		}
-	} else {
-		LSTATUS st = RegDeleteValueW(hKey, L"MoonlightOBSAutoTune");
-		ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+	// Machine-wide registration already present (installed elevated): avoid a duplicate per-user entry.
+	if (!elevated && valueExists(HKEY_LOCAL_MACHINE))
+		return true;
+
+	wchar_t selfPath[MAX_PATH * 2] = {};
+	DWORD len = GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(sizeof(selfPath) / sizeof(wchar_t)));
+	if (len == 0 || len >= static_cast<DWORD>(sizeof(selfPath) / sizeof(wchar_t)))
+		return false;
+	std::wstring cmd = L"\"" + std::wstring(selfPath, len) + L"\" --auto-tune";
+
+	// Elevated (installer / over-the-shoulder admin): HKLM so auto-tune runs for the actual gamer account.
+	HKEY root = elevated ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+	HKEY hKey = nullptr;
+	if (RegCreateKeyExW(root, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+		return false;
 	}
+	bool ok = (RegSetValueExW(hKey, kValueName, 0, REG_SZ, reinterpret_cast<const BYTE *>(cmd.c_str()),
+				  static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
 	RegCloseKey(hKey);
+	if (ok && elevated) {
+		deleteValue(HKEY_CURRENT_USER); // the admin's own HKCU copy would duplicate the machine-wide entry
+	}
 	return ok;
 }
 
 bool SunshineApi::loadCredentials(SunshineCredentials &outCreds)
 {
+	// 1. Per-user DPAPI credentials (%LOCALAPPDATA%, user scope)
+	SunshineCredentials userCreds;
+	FILETIME userTime = {};
+	bool haveUser = false;
 	auto userPath = getLocalAppDataCredsPath();
-	if (!userPath.empty() && readDpapiCredsFile(userPath, outCreds)) {
+	if (!userPath.empty() && readUserCredsFile(userPath, userCreds)) {
+		haveUser = true;
+		WIN32_FILE_ATTRIBUTE_DATA fad = {};
+		if (GetFileAttributesExW(userPath.c_str(), GetFileExInfoStandard, &fad))
+			userTime = fad.ftLastWriteTime;
+	}
+
+	// 2. Installer-provisioned machine credentials (%ProgramData%), ONLY if the file and folder are plain and
+	//    owned by SYSTEM/Administrators (a file planted by another standard user is ignored).
+	SunshineCredentials sharedCreds;
+	FILETIME sharedTime = {};
+	std::string sharedCipher;
+	bool haveShared = readTrustedFile(getProgramDataCredsPath(), sharedCipher, &sharedTime) &&
+			  decryptCredsBlob(sharedCipher, sharedCreds);
+
+	if (haveShared && (!haveUser || CompareFileTime(&sharedTime, &userTime) > 0)) {
+		// Newer installer-provisioned login (fresh install / reset): migrate it into per-user DPAPI so future
+		// launches use the current user's own encrypted copy.
+		if (!isProcessElevated() && !userPath.empty() &&
+		    (!haveUser || userCreds.username != sharedCreds.username ||
+		     userCreds.password != sharedCreds.password)) {
+			std::string err;
+			writeUserCredsFile(userPath, sharedCreds, err);
+		}
+		outCreds = std::move(sharedCreds);
 		return true;
 	}
-	return readDpapiCredsFile(getProgramDataCredsPath(), outCreds);
+	if (haveUser) {
+		outCreds = std::move(userCreds);
+		return true;
+	}
+	return false;
 }
 
 bool SunshineApi::saveCredentials(const SunshineCredentials &creds, bool preferMachineScope, std::string &outError)
 {
-	if (preferMachineScope) {
-		if (writeDpapiCredsFile(getProgramDataCredsPath(), creds, true, outError)) {
+	if (preferMachineScope && isProcessElevated()) {
+		std::string cipher;
+		if (encryptCredsBlob(creds, true, cipher, outError) &&
+		    writeSecureProgramDataFile(L"sender.dat", cipher.data(), cipher.size(), outError)) {
 			std::error_code ec;
 			auto userPath = getLocalAppDataCredsPath();
 			if (!userPath.empty())
@@ -905,23 +1574,25 @@ bool SunshineApi::saveCredentials(const SunshineCredentials &creds, bool preferM
 		}
 	}
 	auto userPath = getLocalAppDataCredsPath();
-	if (!userPath.empty()) {
-		return writeDpapiCredsFile(userPath, creds, false, outError);
+	if (userPath.empty()) {
+		if (outError.empty())
+			outError = "Could not locate %LOCALAPPDATA% to save credentials";
+		return false;
 	}
-	return writeDpapiCredsFile(getProgramDataCredsPath(), creds, true, outError);
+	outError.clear();
+	return writeUserCredsFile(userPath, creds, outError);
 }
 
 void SunshineApi::clearLocalSenderData()
 {
+	// Non-elevated safe: only the current user's own %LOCALAPPDATA% data. ProgramData is only touched by the
+	// elevated --reset-sunshine path (after junction/owner checks).
 	std::error_code ec;
 	auto localDir = getLocalAppDataDir();
 	if (!localDir.empty()) {
 		std::filesystem::remove(localDir / L"sender.dat", ec);
 		std::filesystem::remove(localDir / L"sender-settings.json", ec);
 	}
-	auto progDir = getProgramDataDir();
-	std::filesystem::remove(progDir / L"sender.dat", ec);
-	std::filesystem::remove(progDir / L"sender-settings.json", ec);
 }
 
 bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu, TuningPreset preset,
@@ -992,6 +1663,10 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 	std::filesystem::path configDir = sunshineDir / L"config";
 	std::error_code ec;
 	std::filesystem::create_directories(configDir, ec);
+	if (!isSafeSunshineConfigDir(configDir)) {
+		outLog = "Refusing to modify Sunshine config: folder is a link or has an untrusted owner.";
+		return false;
+	}
 
 	// 1. Detect Gaming PC GPU & apply optimal dual-PC settings into sunshine.conf
 	GpuInfo gpu = detectHardware();
@@ -1002,10 +1677,10 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 	// 2. Auto-configure local credentials ONLY if Sunshine doesn't have a user login yet
 	std::filesystem::path statePath = configDir / L"sunshine_state.json";
 	bool hasExistingCreds = false;
-	if (std::filesystem::exists(statePath)) {
+	std::string stateText;
+	if (readTrustedFile(statePath, stateText)) {
 		try {
-			std::ifstream in(statePath);
-			json j = json::parse(in);
+			json j = json::parse(stateText);
 			if (j.contains("root") && j["root"].is_object()) {
 				const auto &r = j["root"];
 				hasExistingCreds = !r.value("username", "").empty() && !r.value("password", "").empty();
@@ -1014,6 +1689,9 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 			}
 		} catch (...) {
 		}
+	} else if (GetFileAttributesW(statePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+		// State file exists but is a link / untrusted / unreadable: never overwrite the user's Sunshine login.
+		hasExistingCreds = true;
 	}
 
 	bool createdFreshCreds = false;
@@ -1021,6 +1699,11 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 		SunshineCredentials creds;
 		creds.username = "moonlightobs";
 		creds.password = generateRandomPassword(24);
+		if (creds.password.size() != 24) {
+			// Fail closed: never provision a predictable Sunshine password
+			outLog = "Secure random number generator unavailable; Sunshine login was not created.";
+			return false;
+		}
 		DWORD exitCode = 1;
 		std::wstring args = L"--creds " + utf8ToWide(creds.username) + L" " + utf8ToWide(creds.password);
 		if (runHiddenProcess(sunshineExe.wstring(), args, exitCode) && exitCode == 0) {
@@ -1092,19 +1775,42 @@ bool SunshineApi::resetSunshineLoginAndConfig(std::string &outLog)
 	CloseServiceHandle(svc);
 	CloseServiceHandle(scm);
 
-	// 2. Clear local Sunshine config, saved password/state, and Sender local data completely
-	std::error_code ec;
+	// 2. Clear local Sunshine config, saved password/state, and Sender data completely (never through links)
 	std::filesystem::path configDir = sunshineDir / L"config";
-	std::filesystem::remove(configDir / L"sunshine_state.json", ec);
-	std::filesystem::remove(configDir / L"sunshine_state.json.bak", ec);
-	std::filesystem::remove(configDir / L"sunshine.conf", ec);
+	if (!isSafeSunshineConfigDir(configDir)) {
+		outLog = "Refusing to reset Sunshine config: folder is a link or has an untrusted owner.";
+		return false;
+	}
+	deleteSunshineConfigFile(configDir, L"sunshine_state.json");
+	deleteSunshineConfigFile(configDir, L"sunshine_state.json.bak");
+	deleteSunshineConfigFile(configDir, L"sunshine.conf");
 	clearLocalSenderData();
+	if (isProcessElevated()) {
+		deleteProgramDataFile(L"sender.dat");
+		deleteProgramDataFile(L"sender-settings.json");
+	}
 
 	// 3. Re-initialize fresh Sunshine login, DPAPI saved credentials, optimal GPU config, and restart service
 	if (!setupSunshineForDualPc(outLog)) {
 		return false;
 	}
 	outLog = "Reset complete. Fresh Sunshine login and optimal settings applied.";
+	return true;
+}
+
+bool SunshineApi::uninstallProgramDataCleanup()
+{
+	if (!isProcessElevated()) {
+		return false;
+	}
+	std::filesystem::path dir = getProgramDataDir();
+	// Only ever clean up a genuine admin-owned directory (never follow a planted junction or symlink)
+	if (!isTrustedDirectory(dir)) {
+		return false;
+	}
+	deleteProgramDataFile(L"sender.dat");
+	deleteProgramDataFile(L"sender-settings.json");
+	RemoveDirectoryW(dir.c_str()); // succeeds only if empty, never follows junctions
 	return true;
 }
 
@@ -1126,9 +1832,12 @@ bool SunshineApi::runSilentAutoTuneIfNeeded(std::string &outLog)
 	SunshineCredentials creds;
 	loadCredentials(creds);
 	for (int i = 0; i < 10; ++i) {
-		auto poll = pollStatus(creds);
-		if (poll.reachable)
-			break;
+		// Never send the Sunshine login anywhere until SunshineService is actually running
+		if (queryServiceState() == SunshineServiceState::Running) {
+			auto poll = pollStatus(creds);
+			if (poll.reachable)
+				break;
+		}
 		Sleep(1000);
 	}
 
@@ -1257,7 +1966,7 @@ bool SunshineApi::testCredentials(const SunshineCredentials &creds, std::string 
 {
 	auto resp = loopbackRequest(L"GET", L"/api/pin", creds, "", webPort, 4000);
 	if (!resp.connected) {
-		outError = "Local Sunshine is not running yet.";
+		outError = resp.listenerRejected ? resp.error : "Local Sunshine is not running yet.";
 		return false;
 	}
 	if (resp.statusCode == 401 || resp.statusCode == 403) {

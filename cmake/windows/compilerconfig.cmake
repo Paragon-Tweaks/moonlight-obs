@@ -49,7 +49,12 @@ add_compile_definitions(
   $<$<CONFIG:DEBUG>:_DEBUG>
 )
 
+# Exploit mitigations for every MSVC-built binary: Control Flow Guard + CET shadow-stack compatibility
+add_compile_options("$<$<COMPILE_LANG_AND_ID:C,MSVC>:/guard:cf>" "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/guard:cf>")
+
 add_link_options(
+  /GUARD:CF
+  /CETCOMPAT
   $<$<NOT:$<CONFIG:Debug>>:/OPT:REF>
   $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>
   $<$<NOT:$<CONFIG:Debug>>:/LTCG>

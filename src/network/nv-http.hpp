@@ -55,6 +55,8 @@ struct ServerInfo {
 	bool isNvidiaServerSoftware = false;
 	int serverCodecModeSupport = 0;
 	int maxLumaPixelsHevc = 0;
+	// True only when this info was received over mutual TLS with the pinned server certificate.
+	bool verifiedTls = false;
 };
 
 struct NvApp {
@@ -106,6 +108,15 @@ public:
 	static std::vector<int> parseQuad(const std::string &quad);
 	static bool parseServerInfoXml(const std::string &xml, uint16_t httpPort, ServerInfo &outInfo);
 	static bool parseAppListXml(const std::string &xml, std::vector<NvApp> &outApps);
+
+	// HTTP/1.1 chunked transfer decoding (overflow-safe; rejects malformed or oversized chunks).
+	static bool decodeChunkedBody(const std::string &raw, std::string &outBody);
+
+	// Strips markup-significant characters (< > &), control chars and DEL from host-supplied strings and
+	// caps the length so they can never be rendered as rich text or UNC/HTML links.
+	static constexpr size_t kMaxHostFieldLen = 128;
+	static constexpr size_t kMaxHostMessageLen = 256;
+	static std::string sanitizeHostString(const std::string &input, size_t maxLen = kMaxHostFieldLen);
 
 	// Initialize OS networking once (WSAStartup on Windows)
 	static void ensureSocketsInitialized();

@@ -229,6 +229,8 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 
 	statusBanner_ = new QLabel(" ", this);
 	statusBanner_->setWordWrap(true);
+	// Banner text can include host-supplied names/errors: never interpret it as rich text (HTML/UNC links).
+	statusBanner_->setTextFormat(Qt::PlainText);
 	statusBanner_->setMinimumHeight(statusBanner_->fontMetrics().height() + 4);
 	root->addWidget(statusBanner_);
 
@@ -561,11 +563,15 @@ void SettingsDialog::onRemoveSelectedClicked()
 	auto hostOpt = PluginConfig::instance().findHostByUuid(uuid);
 	QString name = hostOpt ? QString::fromStdString(hostOpt->name.empty() ? hostOpt->address : hostOpt->name)
 			       : "this Gaming PC";
-	auto reply = QMessageBox::question(
-		this, "Remove Gaming PC",
-		QString("Remove \"%1\" from your paired list in OBS? You can pair it again anytime.").arg(name),
-		QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-	if (reply != QMessageBox::Yes) {
+	QMessageBox confirmBox(this);
+	confirmBox.setIcon(QMessageBox::Question);
+	confirmBox.setWindowTitle("Remove Gaming PC");
+	confirmBox.setTextFormat(Qt::PlainText);
+	confirmBox.setText(
+		QString("Remove \"%1\" from your paired list in OBS? You can pair it again anytime.").arg(name));
+	confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+	confirmBox.setDefaultButton(QMessageBox::No);
+	if (confirmBox.exec() != QMessageBox::Yes) {
 		return;
 	}
 	PluginConfig::instance().removeHost(uuid);

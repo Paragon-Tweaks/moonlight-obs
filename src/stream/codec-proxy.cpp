@@ -51,10 +51,17 @@ std::wstring getCurrentModuleDir()
 
 const MoonlightCodecBackendApi *tryLoadBackendDll(const std::wstring &dir, const wchar_t *dllName)
 {
-	std::wstring fullPath = dir.empty() ? std::wstring(dllName) : (dir + L"\\" + dllName);
-	// LOAD_WITH_ALTERED_SEARCH_PATH ensures Windows finds sibling DLLs cleanly while still resolving
-	// OBS's already-loaded avcodec-*.dll / avutil-*.dll / swscale-*.dll from the host process!
-	HMODULE mod = LoadLibraryExW(fullPath.c_str(), nullptr, 0);
+	// Fail closed: never load a bare relative DLL name (would search CWD / PATH for a planted DLL).
+	if (dir.empty()) {
+		return nullptr;
+	}
+	std::wstring fullPath = dir + L"\\" + dllName;
+	// Load the sidecar from the exact plugin directory and resolve its avcodec/avutil/swscale imports ONLY from
+	// the sidecar's own directory, OBS's executable directory (or OBS's already-loaded modules), System32, and
+	// directories the process explicitly registered via AddDllDirectory. Never from CWD or arbitrary PATH.
+	constexpr DWORD kSearchFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+				       LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS;
+	HMODULE mod = LoadLibraryExW(fullPath.c_str(), nullptr, kSearchFlags);
 	if (!mod) {
 		return nullptr;
 	}

@@ -101,7 +101,7 @@ int mdnsQueryCallback(int /*sock*/, const struct sockaddr *from, size_t /*addrle
 		if (ptr.length > 0) {
 			state->serviceInstances.insert(toLowerCopy(std::string(ptr.str, ptr.length)));
 			std::string senderIp = ipFromSockaddr(from);
-			if (!senderIp.empty()) {
+			if (HostDiscovery::isPrivateLanIpv4(senderIp)) {
 				state->directCandidates.push_back({senderIp, 47989});
 			}
 		}
@@ -117,7 +117,7 @@ int mdnsQueryCallback(int /*sock*/, const struct sockaddr *from, size_t /*addrle
 			uint16_t port = srv.port ? srv.port : 47989;
 			state->srvTargets[entryStr] = {targetHost, port};
 			std::string senderIp = ipFromSockaddr(from);
-			if (!senderIp.empty()) {
+			if (HostDiscovery::isPrivateLanIpv4(senderIp)) {
 				state->directCandidates.push_back({senderIp, port});
 			}
 		}
@@ -125,7 +125,8 @@ int mdnsQueryCallback(int /*sock*/, const struct sockaddr *from, size_t /*addrle
 		struct sockaddr_in addr = {};
 		mdns_record_parse_a(data, size, record_offset, record_length, &addr);
 		char ipBuf[INET_ADDRSTRLEN] = {};
-		if (inet_ntop(AF_INET, &addr.sin_addr, ipBuf, sizeof(ipBuf))) {
+		if (inet_ntop(AF_INET, &addr.sin_addr, ipBuf, sizeof(ipBuf)) &&
+		    HostDiscovery::isPrivateLanIpv4(std::string(ipBuf))) {
 			state->hostIps[entryStr] = std::string(ipBuf);
 		}
 	}
@@ -250,7 +251,11 @@ void HostDiscovery::runLoop()
 										      : kScanIntervalMs;
 		bool due = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastScan).count() >= intervalMs;
 		if (due || scanRequested_.exchange(false)) {
-			queryOnce();
+			// Never let a malformed network reply escape this worker thread and terminate OBS.
+			try {
+				queryOnce();
+			} catch (...) {
+			}
 			lastScan = std::chrono::steady_clock::now();
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -341,29 +346,40 @@ void HostDiscovery::queryOnce()
 		mdns_socket_close(sockets[i]);
 	}
 
-	// Deduplicate resolved (ip, port) pairs
-	std::set<std::pair<std::string, uint16_t>> candidates;
-	for (const auto &kv : state.srvTargets) {
-		auto ipIt = state.hostIps.find(kv.second.first);
-		if (ipIt != state.hostIps.end() && !ipIt->second.empty()) {
-			candidates.insert({ipIt->second, kv.second.second});
+	// Deduplicate resolved (ip, port) pairs; prioritize saved paired/manual hosts first and cap mDNS flood
+	constexpr size_t kMaxCandidatesPerScan = 32;
+	std::vector<std::pair<std::string, uint16_t>> orderedCandidates;
+	std::set<std::pair<std::string, uint16_t>> seenCandidates;
+	auto addCandidate = [&](const std::string &ip, uint16_t port) {
+		if (orderedCandidates.size() >= kMaxCandidatesPerScan) {
+			return;
 		}
-	}
-	for (const auto &c : state.directCandidates) {
-		if (!c.ip.empty() && c.ip.rfind("127.", 0) != 0) {
-			candidates.insert({c.ip, c.port});
+		auto key = std::make_pair(ip, port);
+		if (seenCandidates.insert(key).second) {
+			orderedCandidates.push_back(std::move(key));
 		}
-	}
+	};
 
-	// Also probe saved paired/manual hosts directly so hosts on different subnets / VLANs stay live without mDNS!
+	// Probe saved paired/manual hosts first so cross-subnet / VLAN hosts stay live and cannot be starved by mDNS
 	for (const auto &saved : PluginConfig::instance().hosts()) {
 		std::string addr = !saved.manualAddress.empty() ? saved.manualAddress : saved.address;
 		if (!addr.empty()) {
-			candidates.insert({addr, saved.httpPort ? saved.httpPort : 47989});
+			addCandidate(addr, saved.httpPort ? saved.httpPort : 47989);
+		}
+	}
+	for (const auto &kv : state.srvTargets) {
+		auto ipIt = state.hostIps.find(kv.second.first);
+		if (ipIt != state.hostIps.end() && isPrivateLanIpv4(ipIt->second)) {
+			addCandidate(ipIt->second, kv.second.second);
+		}
+	}
+	for (const auto &c : state.directCandidates) {
+		if (isPrivateLanIpv4(c.ip)) {
+			addCandidate(c.ip, c.port);
 		}
 	}
 
-	for (const auto &cand : candidates) {
+	for (const auto &cand : orderedCandidates) {
 		if (!running_.load(std::memory_order_relaxed)) {
 			break;
 		}
@@ -399,19 +415,31 @@ void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 
 	// If we didn't find by IP (DHCP changed!), check by UUID so we keep paired metadata updated
 	auto byUuid = PluginConfig::instance().findHostByUuid(info.uuid);
+	bool entryVerified = false;
 	if (byUuid && byUuid->isPaired()) {
-		if (certPem.empty()) {
-			// Re-verify pairing over HTTPS with pinned cert
-			NvHttp httpsCheck(ip, port, info.httpsPort, byUuid->serverCertPem, !info.isNvidiaServerSoftware);
+		// A paired host's saved record (address/ports/name/MAC) may ONLY be updated from a reply that proved
+		// the host's identity over mutual TLS with the pinned server certificate.
+		// If pinned TLS fails (e.g. user reset Sunshine), NEVER modify the saved record, and only surface an
+		// unverified paired=false entry for the UI's "Needs Re-pair" flow when no fresh verified entry exists.
+		bool verified = info.verifiedTls && existing && existing->uuid == byUuid->uuid;
+		if (!verified) {
+			NvHttp httpsCheck(ip, port, info.httpsPort, byUuid->serverCertPem, !byUuid->isNvidiaServerSoftware);
 			ServerInfo httpsInfo;
-			if (httpsCheck.getServerInfo(httpsInfo, true, &cancelFlag_).ok()) {
+			if (httpsCheck.getServerInfo(httpsInfo, true, &cancelFlag_).ok() && httpsInfo.verifiedTls &&
+			    httpsInfo.uuid == byUuid->uuid) {
 				info = httpsInfo;
+				verified = true;
 			}
 		}
-		PluginConfig::instance().updateHostNetworkInfo(info.uuid, ip, port, info.httpsPort, info.hostname,
-							       info.macAddress, info.appVersion, info.gfeVersion,
-							       info.isNvidiaServerSoftware,
-							       info.serverCodecModeSupport);
+		if (verified) {
+			entryVerified = true;
+			PluginConfig::instance().updateHostNetworkInfo(info.uuid, ip, port, info.httpsPort,
+								       info.hostname, info.macAddress, info.appVersion,
+								       info.gfeVersion, info.isNvidiaServerSoftware,
+								       info.serverCodecModeSupport);
+		} else {
+			info.paired = false;
+		}
 	}
 
 	DiscoveredHost dh;
@@ -422,21 +450,63 @@ void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 	dh.httpsPort = info.httpsPort;
 	dh.macAddress = info.macAddress;
 	dh.paired = info.paired;
+	dh.verified = entryVerified;
 	dh.lastSeen = std::chrono::steady_clock::now();
 
 	std::vector<HostUpdatedCallback> cbs;
+	bool published = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
+		auto it = hostsByUuid_.find(dh.uuid);
+		if (it != hostsByUuid_.end() && it->second.verified && !dh.verified) {
+			auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(dh.lastSeen -
+													   it->second.lastSeen)
+					     .count();
+			if (ageMs <= kHostStaleMs) {
+				// Keep the fresh TLS-verified entry; never let an unverified peer overwrite it
+				return;
+			}
+		}
 		hostsByUuid_[dh.uuid] = dh;
+		published = true;
 		cbs.reserve(listeners_.size());
 		for (const auto &kv : listeners_) {
 			cbs.push_back(kv.second);
 		}
 	}
 
-	for (const auto &cb : cbs) {
-		cb(dh);
+	if (published && (!byUuid || entryVerified)) {
+		for (const auto &cb : cbs) {
+			cb(dh);
+		}
 	}
+}
+
+bool HostDiscovery::isPrivateLanIpv4(const std::string &ip)
+{
+	if (ip.empty()) {
+		return false;
+	}
+	struct in_addr a = {};
+	if (inet_pton(AF_INET, ip.c_str(), &a) != 1) {
+		return false;
+	}
+	uint32_t v = ntohl(a.s_addr);
+	uint8_t b0 = static_cast<uint8_t>(v >> 24);
+	uint8_t b1 = static_cast<uint8_t>((v >> 16) & 0xFF);
+	if (b0 == 10) {
+		return true;
+	}
+	if (b0 == 172 && b1 >= 16 && b1 <= 31) {
+		return true;
+	}
+	if (b0 == 192 && b1 == 168) {
+		return true;
+	}
+	if (b0 == 169 && b1 == 254) {
+		return true;
+	}
+	return false;
 }
 
 bool HostDiscovery::sendWakeOnLan(const std::string &macAddress, const std::string &lastIp, uint16_t httpPort)

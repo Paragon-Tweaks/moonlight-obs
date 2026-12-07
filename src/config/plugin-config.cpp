@@ -136,6 +136,17 @@ bool PluginConfig::loadFromFile(const std::string &filePath)
 			for (const auto &hj : root["hosts"]) {
 				PairedHost h = hostFromJson(hj);
 				if (!h.uuid.empty()) {
+					// Sanitize persisted host display names so legacy/poisoned entries never inject markup
+					std::string cleanName;
+					cleanName.reserve(std::min<size_t>(h.name.size(), 128));
+					for (unsigned char c : h.name) {
+						if (cleanName.size() >= 128)
+							break;
+						if (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '&')
+							continue;
+						cleanName.push_back(static_cast<char>(c));
+					}
+					h.name = std::move(cleanName);
 					hosts_.push_back(std::move(h));
 				}
 			}

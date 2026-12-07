@@ -13,6 +13,13 @@ include(compilerconfig)
 include(defaults)
 include(helpers)
 
+# Security Development Lifecycle checks (/sdl) for our own targets only (not vendored third-party code)
+function(moonlight_enable_sdl target_name)
+  if(MSVC)
+    target_compile_options(${target_name} PRIVATE /sdl)
+  endif()
+endfunction()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -105,6 +112,7 @@ function(add_moonlight_codec_backend target_name backend_label ffmpeg_root)
       OUTPUT_NAME "${target_name}"
       PREFIX ""
   )
+  moonlight_enable_sdl(${target_name})
 endfunction()
 
 if(WIN32)
@@ -141,6 +149,7 @@ add_library(
   src/update/update-checker.cpp
 )
 set_target_properties(moonlight-obs-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+moonlight_enable_sdl(moonlight-obs-core)
 target_include_directories(
   moonlight-obs-core
   PUBLIC
@@ -158,13 +167,14 @@ target_link_libraries(
     MbedTLS::mbedcrypto
 )
 if(WIN32)
-  target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi winhttp)
+  target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi winhttp wintrust crypt32)
   target_compile_definitions(moonlight-obs-core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()
 
 # --- OBS Studio Plugin Module (built against OBS 31.1 + Qt 6.8 for universal OBS 31/32/33 loading) ---
 add_library(${CMAKE_PROJECT_NAME} MODULE)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs moonlight-obs-core)
+moonlight_enable_sdl(${CMAKE_PROJECT_NAME})
 
 if(ENABLE_FRONTEND_API)
   find_package(obs-frontend-api REQUIRED)
@@ -208,6 +218,7 @@ set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_nam
 if(MOONLIGHT_OBS_BUILD_TESTS)
   add_executable(moonlight-obs-tests tests/test_main.cpp)
   target_link_libraries(moonlight-obs-tests PRIVATE moonlight-obs-core)
+  moonlight_enable_sdl(moonlight-obs-tests)
   if(WIN32)
     target_compile_definitions(moonlight-obs-tests PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
@@ -248,6 +259,8 @@ if(WIN32 AND MOONLIGHT_OBS_BUILD_SENDER)
       iphlpapi
       bcrypt
       crypt32
+      wintrust
+      wtsapi32
       dxgi
       winhttp
       dwmapi
@@ -261,6 +274,8 @@ if(WIN32 AND MOONLIGHT_OBS_BUILD_SENDER)
   # Statically link VC++ CRT so MoonlightOBS-Sender.exe runs on bare Gaming PCs without needing VC++ Redist!
   if(MSVC)
     set_target_properties(MoonlightOBS-Sender PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    target_link_options(MoonlightOBS-Sender PRIVATE /MANIFEST:NO)
+    # /DEPENDENTLOADFLAG:0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32 for all static imports (no app-dir/CWD DLL planting)
+    target_link_options(MoonlightOBS-Sender PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800)
   endif()
+  moonlight_enable_sdl(MoonlightOBS-Sender)
 endif()

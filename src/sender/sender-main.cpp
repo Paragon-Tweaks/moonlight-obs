@@ -1406,7 +1406,14 @@ void startPollThread()
 				credsCopy = g_app.creds;
 			}
 			auto svc = SunshineApi::queryServiceState();
-			auto poll = SunshineApi::pollStatus(credsCopy);
+			// Never send the Sunshine login (Basic Auth) to port 47990 unless SunshineService is actually running
+			ApiPollResult poll;
+			if (svc == SunshineServiceState::Running) {
+				poll = SunshineApi::pollStatus(credsCopy);
+			} else {
+				poll.reachable = false;
+				poll.errorMessage = "Sunshine service is not running.";
+			}
 			bool isWifi = false;
 			auto ip = SunshineApi::getPrimaryLanIp(&isWifi);
 
@@ -2124,7 +2131,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 						   L").\n\nOpen the GitHub release page to download it?";
 				if (MessageBoxW(hwnd, msg.c_str(), L"Moonlight OBS Update Available",
 						MB_YESNO | MB_ICONINFORMATION) == IDYES) {
-					ShellExecuteW(hwnd, L"open", utf8ToWide(res->latest.htmlUrl).c_str(), nullptr,
+					// Only ever open this repo's GitHub page (never an arbitrary server-supplied URL)
+					const std::string releaseUrl =
+						moonlight_obs::UpdateChecker::isTrustedReleasePageUrl(res->latest.htmlUrl)
+							? res->latest.htmlUrl
+							: std::string(moonlight_obs::UpdateChecker::kReleasesPageUrl);
+					ShellExecuteW(hwnd, L"open", utf8ToWide(releaseUrl).c_str(), nullptr,
 						      nullptr, SW_SHOWNORMAL);
 				}
 				setFeedback("Update available: v" + res->latest.version, false, true);
@@ -2185,6 +2197,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 		std::string log;
 		bool ok = SunshineApi::resetSunshineLoginAndConfig(log);
 		return ok ? 0 : 1;
+	}
+	if (cmd.find(L"--uninstall-cleanup") != std::wstring::npos) {
+		return SunshineApi::uninstallProgramDataCleanup() ? 0 : 1;
 	}
 
 	HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\ParagonTweaks_MoonlightOBSSender_SingleInstance");

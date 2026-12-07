@@ -18,6 +18,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 
 namespace moonlight_obs {
 
@@ -277,6 +278,33 @@ void SessionSupervisor::waitInterruptibleMs(int ms)
 
 void SessionSupervisor::runLoop()
 {
+	// A malformed network reply (or any unexpected exception) must never escape this worker thread and terminate
+	// OBS via std::terminate. Recover by tearing down the session and restarting the supervisor loop.
+	while (running_.load(std::memory_order_relaxed)) {
+		try {
+			runLoopBody();
+			return;
+		} catch (const std::exception &e) {
+			log(std::string("Session supervisor recovered from unexpected error: ") + e.what());
+		} catch (...) {
+			log("Session supervisor recovered from unexpected error");
+		}
+		try {
+			disconnectActiveSession(true);
+			setStatus(ConnectionState::ReconnectWait, "Unexpected connection error. Retrying in 3s...");
+		} catch (...) {
+		}
+		waitInterruptibleMs(3000);
+	}
+	try {
+		disconnectActiveSession(true);
+		setStatus(ConnectionState::Disconnected, "Disconnected");
+	} catch (...) {
+	}
+}
+
+void SessionSupervisor::runLoopBody()
+{
 	int backoffMs = kInitialBackoffMs;
 
 	while (running_.load(std::memory_order_relaxed)) {
@@ -361,7 +389,7 @@ void SessionSupervisor::runLoop()
 		ServerInfo liveInfo;
 		CandidateAddr chosen;
 		bool reached = false;
-		bool authFailed = false;
+		bool sawUnverified = false;
 		std::string probeError;
 
 		for (const auto &cand : candidates) {
@@ -376,6 +404,14 @@ void SessionSupervisor::runLoop()
 				// Guard against DHCP IP reassignment to a *different* PC!
 				if (!info.uuid.empty() && info.uuid != host.uuid) {
 					log("IP " + cand.ip + " responded with different host UUID; waiting for mDNS update");
+					continue;
+				}
+				// Only trust a candidate that proved itself over pinned mutual TLS. A candidate that failed
+				// pinning (unauthenticated HTTP fallback reports paired=false) may be a stale IP or an impostor,
+				// so keep trying the remaining addresses before declaring the pairing reset.
+				if (!info.paired || !info.verifiedTls) {
+					sawUnverified = true;
+					log("Host at " + cand.ip + " did not pass pinned certificate verification; trying next address");
 					continue;
 				}
 				liveInfo = info;
@@ -393,6 +429,14 @@ void SessionSupervisor::runLoop()
 			continue;
 		}
 
+		if (!reached && sawUnverified) {
+			HostDiscovery::instance().triggerImmediateScan();
+			setStatus(ConnectionState::AuthError,
+				  "Pairing was reset on " + host.name + ". Re-pair in Tools -> Moonlight Settings.");
+			waitInterruptibleMs(5000);
+			continue;
+		}
+
 		if (!reached) {
 			HostDiscovery::instance().triggerImmediateScan();
 			setStatus(ConnectionState::ReconnectWait,
@@ -402,17 +446,6 @@ void SessionSupervisor::runLoop()
 			waitInterruptibleMs(backoffMs);
 			backoffMs = std::min(backoffMs * 2, kMaxBackoffMs);
 			continue;
-		}
-
-		if (!liveInfo.paired) {
-			authFailed = true;
-			setStatus(ConnectionState::AuthError,
-				  "Pairing was reset on " + host.name +
-					  ". Re-pair in Tools -> Moonlight Settings.");
-			waitInterruptibleMs(5000);
-			if (authFailed) {
-				continue;
-			}
 		}
 
 		// Persist any updated IP/port/MAC/codec capabilities discovered from live /serverinfo

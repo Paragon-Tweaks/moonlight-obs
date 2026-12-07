@@ -18,6 +18,7 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/x509_crt.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace moonlight_obs {
@@ -25,6 +26,9 @@ namespace moonlight_obs {
 namespace {
 
 constexpr int kPairStageTimeoutMs = 10000;
+// Stage 1 waits for the user to type the PIN on the Gaming PC, but a stalled/rogue host must never hang the
+// pairing worker forever: enforce an overall 120 second deadline.
+constexpr int kPairStage1TimeoutMs = 120000;
 
 std::vector<uint8_t> computeDigest(mbedtls_md_type_t mdType, const std::vector<uint8_t> &input)
 {
@@ -147,6 +151,13 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 {
 	PairResult result;
 
+	// The PIN must be exactly 4 ASCII digits (an empty PIN means secure RNG failed; fail closed).
+	if (pin.size() != 4 || !std::all_of(pin.begin(), pin.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+		result.state = PairState::Failed;
+		result.errorMessage = "Could not generate a secure pairing PIN";
+		return result;
+	}
+
 	std::string idErr;
 	if (!IdentityManager::instance().ensureInitialized(&idErr)) {
 		result.state = PairState::Failed;
@@ -169,13 +180,18 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 	http.setHttpsPort(info.httpsPort);
 	result.serverInfo = info;
 
-	auto quad = NvHttp::parseQuad(info.appVersion);
-	int serverMajor = quad.empty() ? 7 : quad[0];
-	bool useSha256 = (serverMajor >= 7);
-	size_t hashLen = useSha256 ? 32 : 20;
+	// Always use SHA-256 pairing (all Sunshine, Apollo, and modern GameStream hosts support SHA-256),
+	// eliminating any unauthenticated serverinfo-based downgrade to SHA-1.
+	constexpr bool useSha256 = true;
+	constexpr size_t hashLen = 32;
 
 	// Derive 16-byte AES-128-ECB key from random 16-byte salt + ASCII PIN
 	std::vector<uint8_t> salt = IdentityManager::randomBytes(16);
+	if (salt.size() != 16) {
+		result.state = PairState::Failed;
+		result.errorMessage = "Secure random number generator unavailable";
+		return result;
+	}
 	std::vector<uint8_t> saltedPin = salt;
 	saltedPin.insert(saltedPin.end(), pin.begin(), pin.end());
 
@@ -200,11 +216,11 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 		return result;
 	};
 
-	// Stage 1: getservercert (timeoutMs=0 so user has time to type PIN in Sunshine/Apollo Web UI)
+	// Stage 1: getservercert (long 120s deadline so user has time to type PIN in Sunshine/Apollo Web UI)
 	std::string stage1Args = "devicename=roth&updateState=1&phrase=getservercert&salt=" +
 				 IdentityManager::toHex(salt) + "&clientcert=" + IdentityManager::toHex(clientCertPem);
 
-	NvHttpResult s1 = http.rawGet(false, "pair", stage1Args, 0, cancelFlag);
+	NvHttpResult s1 = http.rawGet(false, "pair", stage1Args, kPairStage1TimeoutMs, cancelFlag);
 	if (!s1.ok()) {
 		return failAndUnpair(s1.code == NvHttpErrorCode::Cancelled ? PairState::Cancelled : PairState::Failed,
 				     "Pairing stage #1 network error: " + s1.errorMessage);
@@ -236,6 +252,9 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 
 	// Stage 2: clientchallenge
 	std::vector<uint8_t> randomChallenge = IdentityManager::randomBytes(16);
+	if (randomChallenge.size() != 16) {
+		return failAndUnpair(PairState::Failed, "Secure random number generator unavailable");
+	}
 	std::vector<uint8_t> encChallenge = aes128EcbCrypt(true, randomChallenge, aesKey);
 	std::string stage2Args = "devicename=roth&updateState=1&clientchallenge=" + IdentityManager::toHex(encChallenge);
 
@@ -261,6 +280,9 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 
 	// Stage 3: serverchallengeresp
 	std::vector<uint8_t> clientSecret = IdentityManager::randomBytes(16);
+	if (clientSecret.size() != 16) {
+		return failAndUnpair(PairState::Failed, "Secure random number generator unavailable");
+	}
 	std::vector<uint8_t> challengeRespInput;
 	challengeRespInput.reserve(16 + clientCertSig.size() + 16);
 	challengeRespInput.insert(challengeRespInput.end(), serverChallenge.begin(), serverChallenge.end());

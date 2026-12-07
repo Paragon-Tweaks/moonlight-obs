@@ -20,6 +20,14 @@
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -102,6 +110,12 @@ bool IdentityManager::ensureInitialized(std::string *errorOut)
 
 	if (uniqueId_.empty()) {
 		auto bytes = randomBytes(8);
+		if (bytes.size() != 8) {
+			if (errorOut) {
+				*errorOut = "Secure random number generator unavailable";
+			}
+			return false;
+		}
 		uniqueId_ = toHex(bytes);
 		needSave = true;
 	}
@@ -351,15 +365,23 @@ bool IdentityManager::isValidPemCertificate(const std::string &pemCert)
 
 std::vector<uint8_t> IdentityManager::randomBytes(size_t count)
 {
+	// Fails closed: returns an EMPTY vector (never zero-filled bytes) if no secure RNG is available.
 	std::vector<uint8_t> out(count);
 	if (count == 0) {
 		return out;
 	}
-	RngContext rng("moonlight-obs-rand");
-	if (rng.valid) {
-		mbedtls_ctr_drbg_random(&rng.ctrDrbg, out.data(), out.size());
+#ifdef _WIN32
+	if (count <= 0xFFFFFFFFu &&
+	    BCRYPT_SUCCESS(BCryptGenRandom(nullptr, out.data(), static_cast<ULONG>(out.size()),
+					   BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+		return out;
 	}
-	return out;
+#endif
+	RngContext rng("moonlight-obs-rand");
+	if (rng.valid && mbedtls_ctr_drbg_random(&rng.ctrDrbg, out.data(), out.size()) == 0) {
+		return out;
+	}
+	return {};
 }
 
 std::string IdentityManager::toHex(const uint8_t *data, size_t len)
@@ -410,12 +432,24 @@ std::vector<uint8_t> IdentityManager::fromHex(const std::string &hex)
 
 std::string IdentityManager::generatePairingPin()
 {
-	auto bytes = randomBytes(4);
-	uint32_t val = (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
-		       (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
-	char buf[8] = {};
-	std::snprintf(buf, sizeof(buf), "%04u", val % 10000u);
-	return std::string(buf);
+	// Rejection sampling keeps all 10000 PINs uniformly likely. Returns "" if secure randomness is unavailable
+	// (NvPairingManager::pair() rejects any PIN that is not exactly 4 digits).
+	constexpr uint32_t kLimit = 0xFFFFFFFFu - (0xFFFFFFFFu % 10000u);
+	for (int attempt = 0; attempt < 16; ++attempt) {
+		auto bytes = randomBytes(4);
+		if (bytes.size() != 4) {
+			return {};
+		}
+		uint32_t val = (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
+			       (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
+		if (val >= kLimit) {
+			continue;
+		}
+		char buf[8] = {};
+		std::snprintf(buf, sizeof(buf), "%04u", val % 10000u);
+		return std::string(buf);
+	}
+	return {};
 }
 
 std::string IdentityManager::generateRequestUuid()

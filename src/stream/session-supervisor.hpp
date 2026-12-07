@@ -51,6 +51,7 @@ public:
 
 private:
 	void runLoop();
+	void runLoopBody();
 	void setStatus(ConnectionState state, const std::string &message, bool poor = false);
 	bool shouldBeConnectedLocked() const;
 	void disconnectActiveSession(bool sendCancelIfConfigured);

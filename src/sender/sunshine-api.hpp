@@ -126,6 +126,9 @@ public:
 	// auto-managed credentials and optimal dual-PC settings (--reset-sunshine; requires Admin).
 	static bool resetSunshineLoginAndConfig(std::string &outLog);
 
+	// Elevated uninstaller cleanup: safely deletes ProgramData\MoonlightOBS files without following junctions.
+	static bool uninstallProgramDataCleanup();
+
 	// Silent boot/login GPU swap check (--auto-tune): exits fast if GPU unchanged; re-optimizes automatically on swap.
 	static bool runSilentAutoTuneIfNeeded(std::string &outLog);
 

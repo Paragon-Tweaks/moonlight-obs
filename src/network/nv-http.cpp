@@ -81,6 +81,8 @@ namespace {
 constexpr int kFastFailTimeoutMs = 2000;
 constexpr int kRequestTimeoutMs = 5000;
 constexpr int kConnectTimeoutMs = 5000;
+// Hard cap on any GameStream HTTP/HTTPS response (serverinfo/applist/pair replies are a few KB).
+constexpr size_t kMaxResponseBytes = 2u * 1024u * 1024u;
 constexpr int kLaunchTimeoutMs = 120000;
 constexpr int kResumeTimeoutMs = 30000;
 constexpr int kQuitTimeoutMs = 30000;
@@ -338,7 +340,7 @@ std::string trimAscii(const std::string &s)
 	return s.substr(b, e - b);
 }
 
-bool decodeChunkedBody(const std::string &raw, std::string &outBody)
+bool decodeChunkedBodyImpl(const std::string &raw, std::string &outBody)
 {
 	outBody.clear();
 	size_t pos = 0;
@@ -353,20 +355,33 @@ bool decodeChunkedBody(const std::string &raw, std::string &outBody)
 			sizeHex.resize(semi);
 		}
 		sizeHex = trimAscii(sizeHex);
-		if (sizeHex.empty()) {
+		// Reject empty, non-hex, or absurdly long chunk-size fields BEFORE any arithmetic (max 8 hex digits).
+		if (sizeHex.empty() || sizeHex.size() > 8) {
 			return false;
 		}
 		size_t chunkSize = 0;
-		try {
-			chunkSize = std::stoull(sizeHex, nullptr, 16);
-		} catch (...) {
-			return false;
+		for (char c : sizeHex) {
+			int v;
+			if (c >= '0' && c <= '9') {
+				v = c - '0';
+			} else if (c >= 'a' && c <= 'f') {
+				v = c - 'a' + 10;
+			} else if (c >= 'A' && c <= 'F') {
+				v = c - 'A' + 10;
+			} else {
+				return false;
+			}
+			chunkSize = (chunkSize << 4) | static_cast<size_t>(v);
 		}
 		pos = lineEnd + 2;
 		if (chunkSize == 0) {
 			return true;
 		}
-		if (pos + chunkSize > raw.size()) {
+		// Overflow-safe bounds check (never computes pos + chunkSize)
+		if (pos > raw.size() || chunkSize > raw.size() - pos) {
+			return false;
+		}
+		if (outBody.size() + chunkSize > kMaxResponseBytes) {
 			return false;
 		}
 		outBody.append(raw, pos, chunkSize);
@@ -426,7 +441,8 @@ bool parseHttpResponse(const std::string &rawResponse, int &outStatusCode, std::
 	}
 
 	if (chunked) {
-		if (!decodeChunkedBody(bodyPart, outBody)) {
+		if (!decodeChunkedBodyImpl(bodyPart, outBody)) {
+			// Malformed chunk framing: hand the (size-capped) raw body to the XML parser, which rejects junk.
 			outBody = std::move(bodyPart);
 		}
 	} else if (contentLength >= 0 && static_cast<size_t>(contentLength) <= bodyPart.size()) {
@@ -443,6 +459,45 @@ bool endsWith(const std::string &str, const std::string &suffix)
 }
 
 } // namespace
+
+bool NvHttp::decodeChunkedBody(const std::string &raw, std::string &outBody)
+{
+	return decodeChunkedBodyImpl(raw, outBody);
+}
+
+std::string NvHttp::sanitizeHostString(const std::string &input, size_t maxLen)
+{
+	// Host-supplied strings end up in Qt labels, OBS property text, and logs. Strip anything that could be
+	// interpreted as markup (<, >, &), control characters, and DEL, then cap the length.
+	std::string out;
+	out.reserve(std::min(input.size(), maxLen));
+	for (unsigned char c : input) {
+		if (out.size() >= maxLen) {
+			break;
+		}
+		if (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '&') {
+			continue;
+		}
+		out.push_back(static_cast<char>(c));
+	}
+	// Never leave a truncated (invalid) UTF-8 sequence at the end
+	size_t i = out.size();
+	size_t cont = 0;
+	while (i > 0 && (static_cast<unsigned char>(out[i - 1]) & 0xC0) == 0x80 && cont < 3) {
+		--i;
+		++cont;
+	}
+	if (i > 0) {
+		unsigned char lead = static_cast<unsigned char>(out[i - 1]);
+		size_t need = (lead >= 0xF0) ? 3 : (lead >= 0xE0) ? 2 : (lead >= 0xC0) ? 1 : 0;
+		if (lead >= 0x80 && need != cont) {
+			out.resize(i - 1);
+		}
+	} else if (cont > 0) {
+		out.clear();
+	}
+	return out;
+}
 
 void NvHttp::ensureSocketsInitialized()
 {
@@ -589,6 +644,12 @@ NvHttpResult NvHttp::performHttpRequest(bool useTls, uint16_t port, const std::s
 					result.code = NvHttpErrorCode::ConnectFailed;
 					result.errorMessage = "HTTP read failed";
 				}
+				return result;
+			}
+			if (rawResp.size() + static_cast<size_t>(recvd) > kMaxResponseBytes) {
+				closeSocket(sock);
+				result.code = NvHttpErrorCode::HttpError;
+				result.errorMessage = "HTTP response from host is too large";
 				return result;
 			}
 			rawResp.append(reinterpret_cast<const char *>(buf), static_cast<size_t>(recvd));
@@ -757,6 +818,13 @@ NvHttpResult NvHttp::performHttpRequest(bool useTls, uint16_t port, const std::s
 				}
 				return result;
 			}
+			if (rawResp.size() + static_cast<size_t>(ret) > kMaxResponseBytes) {
+				mbedtls_ssl_close_notify(&ssl);
+				cleanupTls();
+				result.code = NvHttpErrorCode::HttpError;
+				result.errorMessage = "HTTPS response from host is too large";
+				return result;
+			}
 			rawResp.append(reinterpret_cast<const char *>(buf), static_cast<size_t>(ret));
 		}
 
@@ -808,7 +876,7 @@ NvHttpResult NvHttp::verifyXmlResponseStatus(const std::string &xml)
 		return res;
 	}
 
-	std::string msg = root.attribute("status_message").as_string("");
+	std::string msg = sanitizeHostString(root.attribute("status_message").as_string(""), kMaxHostMessageLen);
 	res.code = (statusCode == 401) ? NvHttpErrorCode::CertMismatch : NvHttpErrorCode::ProtocolError;
 	if (statusCode == -1 && msg == "Invalid") {
 		res.statusCode = 418;
@@ -886,18 +954,18 @@ bool NvHttp::parseServerInfoXml(const std::string &xml, uint16_t httpPort, Serve
 		}
 	};
 
-	outInfo.uuid = strOf("uniqueid");
-	outInfo.hostname = strOf("hostname");
-	outInfo.macAddress = strOf("mac");
-	outInfo.localIp = strOf("LocalIP");
+	outInfo.uuid = sanitizeHostString(strOf("uniqueid"), kMaxHostFieldLen);
+	outInfo.hostname = sanitizeHostString(strOf("hostname"), kMaxHostFieldLen);
+	outInfo.macAddress = sanitizeHostString(strOf("mac"), 64);
+	outInfo.localIp = sanitizeHostString(strOf("LocalIP"), 64);
 	outInfo.httpPort = httpPort ? httpPort : kDefaultHttpPort;
 
 	int hp = intOf("HttpsPort", 0);
 	outInfo.httpsPort = (hp > 0 && hp <= 65535) ? static_cast<uint16_t>(hp) : kDefaultHttpsPort;
 
-	outInfo.appVersion = strOf("appversion");
-	outInfo.gfeVersion = strOf("GfeVersion");
-	outInfo.state = strOf("state");
+	outInfo.appVersion = sanitizeHostString(strOf("appversion"), 64);
+	outInfo.gfeVersion = sanitizeHostString(strOf("GfeVersion"), 64);
+	outInfo.state = sanitizeHostString(strOf("state"), kMaxHostFieldLen);
 	outInfo.paired = (strOf("PairStatus") == "1");
 	outInfo.isNvidiaServerSoftware = (outInfo.state.find("MJOLNIR") != std::string::npos);
 
@@ -937,7 +1005,7 @@ bool NvHttp::parseAppListXml(const std::string &xml, std::vector<NvApp> &outApps
 		} catch (...) {
 			continue;
 		}
-		app.name = titleNode ? std::string(titleNode.child_value()) : std::string();
+		app.name = titleNode ? sanitizeHostString(titleNode.child_value(), kMaxHostFieldLen) : std::string();
 		if (app.name.empty()) {
 			app.name = "App #" + std::to_string(app.id);
 		}
@@ -962,6 +1030,8 @@ NvHttpResult NvHttp::getServerInfo(ServerInfo &outInfo, bool fastFail, const std
 					res.errorMessage = "Missing uniqueid in /serverinfo";
 					return res;
 				}
+				// Response arrived over mutual TLS with the byte-exact pinned server certificate.
+				outInfo.verifiedTls = true;
 				return res;
 			}
 			if (st.statusCode != 401) {
@@ -986,8 +1056,9 @@ NvHttpResult NvHttp::getServerInfo(ServerInfo &outInfo, bool fastFail, const std
 			httpRes.errorMessage = "Missing uniqueid in /serverinfo";
 			return httpRes;
 		}
-		// Force paired=false when HTTPS rejected our cert
+		// Force paired=false when HTTPS rejected our cert (unauthenticated HTTP data)
 		outInfo.paired = false;
+		outInfo.verifiedTls = false;
 		return httpRes;
 	}
 
@@ -1005,6 +1076,7 @@ NvHttpResult NvHttp::getServerInfo(ServerInfo &outInfo, bool fastFail, const std
 		res.errorMessage = "Missing uniqueid in /serverinfo";
 		return res;
 	}
+	outInfo.verifiedTls = false;
 
 	setHttpsPort(outInfo.httpsPort);
 
