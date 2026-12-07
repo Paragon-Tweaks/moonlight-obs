@@ -509,6 +509,8 @@ void SessionSupervisor::runLoop()
 		log("Streaming started from " + host.name + " (" + chosen.ip + ")");
 
 		bool sentStallIdr = false;
+		bool refreshedInitialStats = false;
+		uint64_t streamStartMs = steadyNowMs();
 		while (running_.load(std::memory_order_relaxed) && !sessionTerminated_.load(std::memory_order_acquire)) {
 			{
 				std::unique_lock<std::mutex> lock(mutex_);
@@ -520,6 +522,14 @@ void SessionSupervisor::runLoop()
 				if (!running_.load(std::memory_order_relaxed) || configChanged_ || reconnectRequested_ ||
 				    !shouldBeConnectedLocked()) {
 					break;
+				}
+			}
+
+			// Trigger one extra UI properties refresh ~1.5s after streaming starts so live FPS/ms stats populate
+			if (!refreshedInitialStats && (steadyNowMs() - streamStartMs) >= 1500) {
+				refreshedInitialStats = true;
+				if (callbacks_.onStatusChanged) {
+					callbacks_.onStatusChanged(status());
 				}
 			}
 

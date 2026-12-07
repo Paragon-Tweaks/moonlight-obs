@@ -63,6 +63,7 @@ constexpr const char *kPropHiddenBehavior = "hidden_behavior";
 constexpr const char *kPropDisconnectPolicy = "disconnect_policy";
 constexpr const char *kPropResumePolicy = "resume_policy";
 constexpr const char *kPropStatus = "connection_status";
+constexpr const char *kPropRefreshStats = "refresh_stats_btn";
 constexpr const char *kPropReconnect = "reconnect_btn";
 constexpr const char *kPropWakeHost = "wake_host_btn";
 
@@ -123,6 +124,11 @@ public:
 		}
 		cbs.onAudioFrame = [this](const DecodedAudioFrame &daf) { handleAudioFrame(daf); };
 		cbs.onClearVideoFrame = [this]() { clearVideoFrame(); };
+		cbs.onStatusChanged = [this](const StatusSnapshot &) {
+			if (source_) {
+				obs_source_update_properties(source_);
+			}
+		};
 		cbs.onLog = [](const std::string &msg) { obs_log(LOG_INFO, "%s", msg.c_str()); };
 
 		supervisor_ = std::make_unique<SessionSupervisor>(std::move(cbs));
@@ -453,8 +459,11 @@ private:
 
 	void handleGpuVideoFrame(const GpuSharedFrame &gf)
 	{
+		bool firstGpuFrame = false;
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
+			firstGpuFrame = !loggedActivePipeline_;
+			loggedActivePipeline_ = true;
 			uint32_t slot = gf.slotIndex & 1u;
 			gpuSlotHandles_[slot] = gf.sharedHandle;
 			gpuActiveSlot_ = slot;
@@ -466,6 +475,10 @@ private:
 		frameWidth_.store(gf.width, std::memory_order_relaxed);
 		frameHeight_.store(gf.height, std::memory_order_relaxed);
 		isHdrScrgb_.store(gf.hdrScrgb, std::memory_order_relaxed);
+		if (firstGpuFrame) {
+			obs_log(LOG_INFO, "Video pipeline active: %ux%u [D3D11VA Zero-Copy%s]", gf.width, gf.height,
+				gf.hdrScrgb ? " HDR scRGB" : "");
+		}
 	}
 
 	void handleCpuVideoFrame(const DecodedVideoFrame &dvf)
@@ -476,9 +489,12 @@ private:
 
 		const size_t rowBytes = static_cast<size_t>(dvf.width) * 4;
 		const size_t totalBytes = rowBytes * dvf.height;
+		bool firstCpuFrame = false;
 
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
+			firstCpuFrame = !loggedActivePipeline_;
+			loggedActivePipeline_ = true;
 			if (cpuBgraBuf_.size() != totalBytes) {
 				cpuBgraBuf_.resize(totalBytes);
 			}
@@ -500,6 +516,9 @@ private:
 		frameWidth_.store(dvf.width, std::memory_order_relaxed);
 		frameHeight_.store(dvf.height, std::memory_order_relaxed);
 		isHdrScrgb_.store(false, std::memory_order_relaxed);
+		if (firstCpuFrame) {
+			obs_log(LOG_INFO, "Video pipeline active: %ux%u [CPU BGRA Fallback]", dvf.width, dvf.height);
+		}
 	}
 
 	void handleAudioFrame(const DecodedAudioFrame &daf)
@@ -526,6 +545,7 @@ private:
 	// Shared state between decode thread and OBS graphics thread
 	mutable std::mutex frameMutex_;
 	bool hasFrame_ = false;
+	bool loggedActivePipeline_ = false;
 	RenderMode renderMode_ = RenderMode::None;
 	uint32_t gpuSlotHandles_[2] = {0, 0};
 	uint32_t gpuActiveSlot_ = 0;
@@ -637,6 +657,17 @@ bool onRefreshAppsClicked(obs_properties_t *props, obs_property_t * /*prop*/, vo
 		ctx->refreshAppsForHost(targetUuid);
 		if (obs_property_t *appProp = obs_properties_get(props, kPropAppId)) {
 			populateAppList(appProp, ctx, targetUuid);
+		}
+	}
+	return true;
+}
+
+bool onRefreshStatsClicked(obs_properties_t *props, obs_property_t * /*prop*/, void *data)
+{
+	auto *ctx = static_cast<MoonlightSourceContext *>(data);
+	if (ctx) {
+		if (obs_property_t *stProp = obs_properties_get(props, kPropStatus)) {
+			obs_property_set_description(stProp, ctx->status().message.c_str());
 		}
 	}
 	return true;
@@ -776,6 +807,8 @@ obs_properties_t *moonlight_source_properties(void *data)
 
 	std::string statusText = ctx ? ctx->status().message : "Not connected";
 	obs_properties_add_text(props, kPropStatus, statusText.c_str(), OBS_TEXT_INFO);
+	obs_properties_add_button2(props, kPropRefreshStats, obs_module_text("Prop.RefreshStats"),
+				   onRefreshStatsClicked, data);
 
 	obs_property_t *hostProp =
 		obs_properties_add_list(props, kPropHostUuid, obs_module_text("Prop.Host"), OBS_COMBO_TYPE_LIST,
