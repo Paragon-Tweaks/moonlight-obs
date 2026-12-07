@@ -48,11 +48,13 @@ private:
 	bool enabled_ = true;
 	int channelCount_ = 2;
 	int sampleRate_ = 48000;
+	int samplesPerFrame_ = 240;
 
 	AVCodecContext *codecCtx_ = nullptr;
 	AVPacket *pkt_ = nullptr;
 	AVFrame *frame_ = nullptr;
 	std::vector<uint8_t> packetBuf_;
+	std::vector<float> silenceBuf_;
 };
 
 } // namespace moonlight_obs

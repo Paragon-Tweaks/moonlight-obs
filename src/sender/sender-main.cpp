@@ -1410,6 +1410,9 @@ void startPollThread()
 			bool isWifi = false;
 			auto ip = SunshineApi::getPrimaryLanIp(&isWifi);
 
+			bool pairingPending = !poll.pendingPairings.empty();
+			bool authRequired = poll.authRequired;
+
 			auto *payload = new PollPayload{svc, std::move(poll), std::move(ip), isWifi};
 			if (g_app.hwnd && !g_app.stopPolling.load()) {
 				PostMessageW(g_app.hwnd, WM_APP_POLL_RESULT, 0, reinterpret_cast<LPARAM>(payload));
@@ -1417,8 +1420,12 @@ void startPollThread()
 				delete payload;
 			}
 
+			HWND hwnd = g_app.hwnd;
+			bool isForeground = (hwnd != nullptr && !IsIconic(hwnd) && GetForegroundWindow() == hwnd);
+			int pollIntervalMs = (isForeground || pairingPending || authRequired) ? 1500 : 15000;
+
 			std::unique_lock<std::mutex> lk(g_app.pollCvMutex);
-			g_app.pollCv.wait_for(lk, std::chrono::milliseconds(1500), []() {
+			g_app.pollCv.wait_for(lk, std::chrono::milliseconds(pollIntervalMs), []() {
 				return g_app.stopPolling.load() || g_app.pollNowRequested;
 			});
 			g_app.pollNowRequested = false;
@@ -1828,6 +1835,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		layoutControls();
 		updateControlsVisibility(true);
 		startPollThread();
+		return 0;
+	}
+
+	case WM_ACTIVATE: {
+		if (LOWORD(wp) != WA_INACTIVE) {
+			triggerImmediatePoll();
+		}
 		return 0;
 	}
 

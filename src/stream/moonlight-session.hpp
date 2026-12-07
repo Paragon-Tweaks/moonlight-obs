@@ -41,6 +41,9 @@ public:
 	void interrupt();
 	void stop();
 	void requestIdrFrame();
+	void setReservedSlotMask(uint32_t reservedMask);
+	void setZeroCopyEnabled(bool enabled);
+	void setObsFrameIntervalNs(uint64_t intervalNs);
 
 	bool isRunning() const { return running_.load(std::memory_order_relaxed); }
 	VideoDecoderStats videoStats() const;
@@ -82,6 +85,9 @@ private:
 	std::atomic<bool> stopping_{false};
 	std::atomic<int> failedStage_{0};
 	std::atomic<int> failedStageCode_{0};
+	std::atomic<uint64_t> logWindowSec_{0};
+	std::atomic<uint32_t> logWindowCount_{0};
+	std::atomic<uint32_t> logSuppressedCount_{0};
 
 	VideoDecoderProxy videoDecoder_;
 	AudioDecoderProxy audioDecoder_;

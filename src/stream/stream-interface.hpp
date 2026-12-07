@@ -56,6 +56,8 @@ struct StreamSettings {
 	int width = 1920;
 	int height = 1080;
 	int fps = 60;
+	int fpsX100 = 0; // Exact fractional refresh rate x100 (e.g. 5994 for 59.94 fps); 0 = fps * 100
+	uint64_t obsFrameIntervalNs = 0; // Target OBS video tick interval in nanoseconds (0 = unspecified)
 	int bitrateKbps = 100000; // 100 Mbps default for crisp dual-PC LAN streaming
 
 	CodecPreference codec = CodecPreference::Auto;
@@ -68,7 +70,7 @@ struct StreamSettings {
 	AudioMode audioMode = AudioMode::Stereo;
 	bool localAudioPlayMode = true; // Keep game audio playing on gaming PC by default!
 
-	bool lowestLatencyUnbuffered = true;
+	bool lowestLatencyUnbuffered = false;
 	HiddenBehavior hiddenBehavior = HiddenBehavior::KeepActive;
 	DisconnectPolicy disconnectPolicy = DisconnectPolicy::KeepHostAppRunning;
 	ResumePolicy resumePolicy = ResumePolicy::ResumeExisting;
@@ -76,10 +78,10 @@ struct StreamSettings {
 	bool streamConfigEquals(const StreamSettings &o) const
 	{
 		return hostUuid == o.hostUuid && appId == o.appId && width == o.width && height == o.height &&
-		       fps == o.fps && bitrateKbps == o.bitrateKbps && codec == o.codec && enableHdr == o.enableHdr &&
-		       enableYuv444 == o.enableYuv444 && fullColorRange == o.fullColorRange &&
-		       preferHardwareDecode == o.preferHardwareDecode && audioMode == o.audioMode &&
-		       localAudioPlayMode == o.localAudioPlayMode;
+		       fps == o.fps && fpsX100 == o.fpsX100 && bitrateKbps == o.bitrateKbps && codec == o.codec &&
+		       enableHdr == o.enableHdr && enableYuv444 == o.enableYuv444 &&
+		       fullColorRange == o.fullColorRange && preferHardwareDecode == o.preferHardwareDecode &&
+		       audioMode == o.audioMode && localAudioPlayMode == o.localAudioPlayMode;
 	}
 };
 

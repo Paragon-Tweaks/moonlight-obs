@@ -43,6 +43,7 @@ public:
 	void start();
 	void stop();
 	void triggerImmediateScan();
+	void setStreamingActive(bool active);
 
 	std::vector<DiscoveredHost> discoveredHosts() const;
 	std::optional<DiscoveredHost> findByUuid(const std::string &uuid) const;
@@ -67,6 +68,7 @@ private:
 	std::atomic<bool> running_{false};
 	std::atomic<bool> cancelFlag_{false};
 	std::atomic<bool> scanRequested_{false};
+	std::atomic<int> activeStreams_{0};
 	std::thread thread_;
 
 	std::unordered_map<std::string, DiscoveredHost> hostsByUuid_;

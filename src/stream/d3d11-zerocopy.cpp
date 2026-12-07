@@ -15,13 +15,14 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <windows.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
+#include <algorithm>
 #include <chrono>
 #include <mutex>
-#include <thread>
 
 #ifdef MOONLIGHT_WITH_FFMPEG
 extern "C" {
@@ -210,6 +211,8 @@ void D3D11ZeroCopy::releasePipeline()
 	outH_ = 0;
 	outputHdrScrgb_ = false;
 	nextSlot_ = 0;
+	pendingSlotMask_ = 0;
+	pendingOrderCount_ = 0;
 }
 
 bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *videoDev, uint32_t inW, uint32_t inH,
@@ -228,9 +231,13 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 	contentDesc.InputHeight = inH;
 	contentDesc.OutputWidth = outW;
 	contentDesc.OutputHeight = outH;
-	contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+	contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
 
 	HRESULT hr = videoDev->CreateVideoProcessorEnumerator(&contentDesc, &vpEnum_);
+	if (FAILED(hr) || !vpEnum_) {
+		contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+		hr = videoDev->CreateVideoProcessorEnumerator(&contentDesc, &vpEnum_);
+	}
 	if (FAILED(hr) || !vpEnum_) {
 		releasePipeline();
 		return false;
@@ -326,13 +333,19 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 	return true;
 }
 
-bool D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext *devCtx, ID3D11VideoDevice *videoDev,
-				      ID3D11VideoContext *videoCtx, ID3D11Texture2D *srcTex, uint32_t srcSlice,
-				      uint32_t contentWidth, uint32_t contentHeight, bool hdr, bool fullRange,
-				      int colorspace, uint64_t timestampNs, GpuSharedFrame &outFrame)
+ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext *devCtx,
+						ID3D11VideoDevice *videoDev, ID3D11VideoContext *videoCtx,
+						ID3D11Texture2D *srcTex, uint32_t srcSlice, uint32_t contentWidth,
+						uint32_t contentHeight, bool hdr, bool fullRange, int colorspace,
+						uint64_t timestampNs, GpuSharedFrame &outFrame,
+						uint64_t frameIntervalUs, GpuSharedFrame *outCompletedPending,
+						bool *outHasCompletedPending)
 {
+	if (outHasCompletedPending) {
+		*outHasCompletedPending = false;
+	}
 	if (!device || !devCtx || !videoDev || !videoCtx || !srcTex || contentWidth == 0 || contentHeight == 0) {
-		return false;
+		return ZeroCopyStatus::Failed;
 	}
 
 	D3D11_TEXTURE2D_DESC srcDesc = {};
@@ -340,12 +353,43 @@ bool D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext 
 
 	// Only NV12 / P010 hardware surfaces are supported by VideoProcessor; exotic formats fall back cleanly.
 	if (srcDesc.Format != DXGI_FORMAT_NV12 && srcDesc.Format != DXGI_FORMAT_P010) {
-		return false;
+		return ZeroCopyStatus::Failed;
 	}
 
 	bool wantHdr = hdr && (srcDesc.Format == DXGI_FORMAT_P010);
 	if (!ensurePipeline(device, videoDev, srcDesc.Width, srcDesc.Height, contentWidth, contentHeight, wantHdr)) {
-		return false;
+		return ZeroCopyStatus::Failed;
+	}
+
+	// Harvest any previously deferred GPU slots whose event query has now completed.
+	bool hasReadyPending = false;
+	GpuSharedFrame readyPending = {};
+	if (pendingOrderCount_ > 0) {
+		uint32_t remainingCount = 0;
+		uint32_t remainingOrder[kSharedSlotCount] = {};
+		for (uint32_t i = 0; i < pendingOrderCount_; ++i) {
+			uint32_t pSlot = pendingOrder_[i];
+			if (pSlot >= kSharedSlotCount) {
+				continue;
+			}
+			HRESULT phr = eventQuery_[pSlot]
+					      ? devCtx->GetData(eventQuery_[pSlot], nullptr, 0,
+								D3D11_ASYNC_GETDATA_DONOTFLUSH)
+					      : S_OK;
+			if (phr == S_OK) {
+				pendingSlotMask_ &= ~(1u << pSlot);
+				readyPending = pendingFrames_[pSlot];
+				hasReadyPending = true;
+			} else if (phr == S_FALSE) {
+				remainingOrder[remainingCount++] = pSlot;
+			} else {
+				pendingSlotMask_ &= ~(1u << pSlot);
+			}
+		}
+		pendingOrderCount_ = remainingCount;
+		for (uint32_t i = 0; i < remainingCount; ++i) {
+			pendingOrder_[i] = remainingOrder[i];
+		}
 	}
 
 	// Configure VideoProcessor color spaces & rects ONLY when parameters change (avoids per-frame COM churn!)
@@ -413,67 +457,141 @@ bool D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11DeviceContext 
 
 		HRESULT hr = videoDev->CreateVideoProcessorInputView(srcTex, vpEnum_, &ivDesc, &inView);
 		if (FAILED(hr) || !inView) {
-			return false;
+			return ZeroCopyStatus::Failed;
 		}
 		inputViewCache_[srcSlice] = inView;
+	}
+
+	// Pick a slot not reserved by OBS (latched or FIFO), not pending on GPU, and not the just-completed pending slot.
+	uint32_t busyMask = reservedSlotMask_.load(std::memory_order_acquire) | pendingSlotMask_;
+	if (hasReadyPending && readyPending.slotIndex < kSharedSlotCount) {
+		busyMask |= (1u << readyPending.slotIndex);
+	}
+	uint32_t slot = kSharedSlotCount;
+	for (uint32_t offset = 0; offset < kSharedSlotCount; ++offset) {
+		uint32_t cand = (nextSlot_ + offset) % kSharedSlotCount;
+		if ((busyMask & (1u << cand)) == 0) {
+			slot = cand;
+			break;
+		}
+	}
+	if (slot == kSharedSlotCount) {
+		// All slots are currently held by OBS or in-flight on GPU; avoid clobbering or triggering CPU fallback.
+		if (hasReadyPending) {
+			outFrame = readyPending;
+			return ZeroCopyStatus::Ready;
+		}
+		return ZeroCopyStatus::Deferred;
 	}
 
 	D3D11_VIDEO_PROCESSOR_STREAM stream = {};
 	stream.Enable = TRUE;
 	stream.pInputSurface = inView;
 
-	uint32_t slot = nextSlot_;
 	HRESULT hr = videoCtx->VideoProcessorBlt(vp_, outView_[slot], 0, 1, &stream);
 	if (FAILED(hr)) {
-		return false;
+		return ZeroCopyStatus::Failed;
 	}
 
-	// Signal GPU completion event and flush so OBS's D3D11 device NEVER samples a half-written frame (eliminates tearing!)
+	// Signal GPU completion event and flush so OBS's D3D11 device NEVER samples a half-written frame.
 	if (eventQuery_[slot]) {
 		devCtx->End(eventQuery_[slot]);
 	}
 	devCtx->Flush();
+
+	bool gpuReady = true;
 	if (eventQuery_[slot]) {
-		auto waitStart = std::chrono::steady_clock::now();
-		while (devCtx->GetData(eventQuery_[slot], nullptr, 0, 0) == S_FALSE) {
-			auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-						 std::chrono::steady_clock::now() - waitStart)
-						 .count();
-			if (elapsedUs > 15000) {
-				break; // Safety cap so we can never stall the decode thread
+		// Prime/arm the query fence once without DONOTFLUSH (required on NVIDIA D3D11 drivers after
+		// VideoProcessorBlt so the driver submits the query fence), then poll strictly with DONOTFLUSH.
+		HRESULT qhr = devCtx->GetData(eventQuery_[slot], nullptr, 0, 0);
+		if (qhr == S_FALSE) {
+			for (int spin = 0; spin < 64; ++spin) {
+				YieldProcessor();
+				qhr = devCtx->GetData(eventQuery_[slot], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				if (qhr != S_FALSE) {
+					break;
+				}
 			}
-			std::this_thread::yield();
+		}
+		if (qhr == S_FALSE) {
+			const uint64_t waitCapUs =
+				(frameIntervalUs > 0)
+					? std::min<uint64_t>(2000ULL, std::max<uint64_t>(250ULL, frameIntervalUs / 4ULL))
+					: 2000ULL;
+			auto waitStart = std::chrono::steady_clock::now();
+			while (qhr == S_FALSE) {
+				auto elapsedUs = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now() - waitStart)
+						.count());
+				if (elapsedUs >= waitCapUs) {
+					break;
+				}
+				Sleep(1);
+				qhr = devCtx->GetData(eventQuery_[slot], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			}
+		}
+		if (FAILED(qhr)) {
+			return ZeroCopyStatus::Failed;
+		}
+		if (qhr == S_FALSE) {
+			gpuReady = false;
 		}
 	}
 
-	outFrame.sharedHandle = sharedHandles_[slot];
-	outFrame.slotIndex = slot;
-	outFrame.generation = generation_;
-	outFrame.width = contentWidth;
-	outFrame.height = contentHeight;
-	outFrame.hdrScrgb = outputHdrScrgb_;
-	outFrame.timestampNs = timestampNs;
+	GpuSharedFrame curFrame;
+	curFrame.sharedHandle = sharedHandles_[slot];
+	curFrame.slotIndex = slot;
+	curFrame.generation = generation_;
+	curFrame.width = contentWidth;
+	curFrame.height = contentHeight;
+	curFrame.hdrScrgb = outputHdrScrgb_;
+	curFrame.timestampNs = timestampNs;
 
 	nextSlot_ = (slot + 1) % kSharedSlotCount;
-	return true;
+
+	if (!gpuReady) {
+		// Do not publish an incomplete slot; defer publication until its query completes on a subsequent call.
+		pendingFrames_[slot] = curFrame;
+		pendingSlotMask_ |= (1u << slot);
+		if (pendingOrderCount_ < kSharedSlotCount) {
+			pendingOrder_[pendingOrderCount_++] = slot;
+		}
+		if (hasReadyPending) {
+			outFrame = readyPending;
+			return ZeroCopyStatus::Ready;
+		}
+		return ZeroCopyStatus::Deferred;
+	}
+
+	if (hasReadyPending && outCompletedPending && outHasCompletedPending) {
+		*outCompletedPending = readyPending;
+		*outHasCompletedPending = true;
+	}
+	outFrame = curFrame;
+	return ZeroCopyStatus::Ready;
 }
 
 #ifdef MOONLIGHT_WITH_FFMPEG
-bool D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
-				 uint64_t timestampNs, GpuSharedFrame &outFrame)
+ZeroCopyStatus D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
+					   uint64_t timestampNs, uint64_t frameIntervalUs, GpuSharedFrame &outFrame,
+					   GpuSharedFrame *outCompletedPending, bool *outHasCompletedPending)
 {
+	if (outHasCompletedPending) {
+		*outHasCompletedPending = false;
+	}
 	if (!hwDeviceCtxRef || !hwFrame || hwFrame->format != AV_PIX_FMT_D3D11 || !hwFrame->data[0]) {
-		return false;
+		return ZeroCopyStatus::Failed;
 	}
 
 	auto *avHwDev = reinterpret_cast<AVHWDeviceContext *>(hwDeviceCtxRef->data);
 	if (!avHwDev || avHwDev->type != AV_HWDEVICE_TYPE_D3D11VA || !avHwDev->hwctx) {
-		return false;
+		return ZeroCopyStatus::Failed;
 	}
 
 	auto *d3d11Ctx = static_cast<AVD3D11VADeviceContext *>(avHwDev->hwctx);
 	if (!d3d11Ctx->device || !d3d11Ctx->device_context || !d3d11Ctx->video_device || !d3d11Ctx->video_context) {
-		return false;
+		return ZeroCopyStatus::Failed;
 	}
 
 	auto *srcTex = reinterpret_cast<ID3D11Texture2D *>(hwFrame->data[0]);
@@ -493,14 +611,14 @@ bool D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, 
 	if (d3d11Ctx->lock) {
 		d3d11Ctx->lock(d3d11Ctx->lock_ctx);
 	}
-	bool ok = processRawTexture(d3d11Ctx->device, d3d11Ctx->device_context, d3d11Ctx->video_device,
-				    d3d11Ctx->video_context, srcTex, srcSlice,
-				    static_cast<uint32_t>(hwFrame->width), static_cast<uint32_t>(hwFrame->height),
-				    isHdr, fullRange, cs, timestampNs, outFrame);
+	ZeroCopyStatus status = processRawTexture(
+		d3d11Ctx->device, d3d11Ctx->device_context, d3d11Ctx->video_device, d3d11Ctx->video_context, srcTex,
+		srcSlice, static_cast<uint32_t>(hwFrame->width), static_cast<uint32_t>(hwFrame->height), isHdr,
+		fullRange, cs, timestampNs, outFrame, frameIntervalUs, outCompletedPending, outHasCompletedPending);
 	if (d3d11Ctx->unlock) {
 		d3d11Ctx->unlock(d3d11Ctx->lock_ctx);
 	}
-	return ok;
+	return status;
 }
 #endif
 

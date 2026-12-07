@@ -500,6 +500,8 @@ bool testDecoders()
 	// 1. VideoDecoderProxy init with D3D11VA hardware acceleration for H.264, HEVC, and AV1
 	VideoDecoderProxy vdec;
 	vdec.setPreferHardware(true);
+	vdec.setReservedSlotMask(0x1Fu);
+	vdec.setObsFrameIntervalNs(16666667ULL);
 	CHECK(vdec.init(VIDEO_FORMAT_H264, 1920, 1080, 60) == 0, "VideoDecoder H.264 init failed");
 	auto h264Stats = vdec.stats();
 	std::cout << "  H.264 decoder backend: " << h264Stats.hwDeviceName << std::endl;
@@ -511,10 +513,36 @@ bool testDecoders()
 	CHECK(vdec.init(VIDEO_FORMAT_AV1_MAIN8, 1920, 1080, 60) == 0, "VideoDecoder AV1 init failed");
 	auto av1Stats = vdec.stats();
 	std::cout << "  AV1 decoder backend: " << av1Stats.hwDeviceName << std::endl;
+	vdec.setReservedSlotMask(0);
 	vdec.cleanup();
 
-	// 2. AudioDecoderProxy init for Stereo (family 0) and 5.1 Surround (family 255)
+	// 2. AudioDecoderProxy init + packet-loss silence concealment for Stereo (family 0) and 5.1 Surround (family 255)
 	AudioDecoderProxy adec;
+	int silenceCallbacks = 0;
+	uint32_t lastSilenceFrames = 0;
+	uint32_t lastSilenceRate = 0;
+	int lastSilenceCh = 0;
+	bool silenceAllZero = true;
+	adec.setAudioCallback([&](const DecodedAudioFrame &f) {
+		silenceCallbacks++;
+		lastSilenceFrames = f.frames;
+		lastSilenceRate = f.sampleRate;
+		lastSilenceCh = f.channelCount;
+		for (int ch = 0; ch < f.channelCount && ch < 8; ++ch) {
+			if (!f.planes[ch]) {
+				silenceAllZero = false;
+				return;
+			}
+			const auto *samples = reinterpret_cast<const float *>(f.planes[ch]);
+			for (uint32_t i = 0; i < f.frames; ++i) {
+				if (samples[i] != 0.0f) {
+					silenceAllZero = false;
+					return;
+				}
+			}
+		}
+	});
+
 	OPUS_MULTISTREAM_CONFIGURATION stereoCfg = {};
 	stereoCfg.sampleRate = 48000;
 	stereoCfg.channelCount = 2;
@@ -524,6 +552,10 @@ bool testDecoders()
 	stereoCfg.mapping[0] = 0;
 	stereoCfg.mapping[1] = 1;
 	CHECK(adec.init(AUDIO_CONFIGURATION_STEREO, &stereoCfg) == 0, "AudioDecoder Stereo Opus init failed");
+	adec.decodeAndPlaySample(nullptr, 0);
+	CHECK(silenceCallbacks == 1 && lastSilenceFrames == 240 && lastSilenceRate == 48000 && lastSilenceCh == 2 &&
+		      silenceAllZero,
+	      "AudioDecoder stereo silence concealment failed");
 
 	OPUS_MULTISTREAM_CONFIGURATION surr51 = {};
 	surr51.sampleRate = 48000;
@@ -538,10 +570,14 @@ bool testDecoders()
 	surr51.mapping[4] = 2;
 	surr51.mapping[5] = 3;
 	CHECK(adec.init(AUDIO_CONFIGURATION_51_SURROUND, &surr51) == 0, "AudioDecoder 5.1 Opus init failed");
+	adec.decodeAndPlaySample(nullptr, 0);
+	CHECK(silenceCallbacks == 2 && lastSilenceFrames == 240 && lastSilenceRate == 48000 && lastSilenceCh == 6 &&
+		      silenceAllZero,
+	      "AudioDecoder 5.1 silence concealment failed");
 	adec.cleanup();
 
 	std::cout << "[PASS] testDecoders (" << CodecBackendLoader::activeBackendName()
-		  << " H.264/HEVC/AV1 + Stereo/5.1 Opus)" << std::endl;
+		  << " H.264/HEVC/AV1 + Stereo/5.1 Opus + silence concealment)" << std::endl;
 	return true;
 }
 
@@ -581,6 +617,7 @@ bool testD3D11ZeroCopyInterop()
 	CHECK(SUCCEEDED(hr) && obsDev && obsCtx, "Failed to create simulated OBS D3D11 device");
 
 	D3D11ZeroCopy zc;
+	CHECK(D3D11ZeroCopy::kSharedSlotCount == 8, "Expected 8 shared slots for adaptive FIFO pacing");
 
 	// 1. Test SDR NV12 (macroblock-padded 1920x1088 -> cropped 1920x1080) -> BGRA8 shared texture
 	D3D11_TEXTURE2D_DESC nv12Desc = {};
@@ -597,10 +634,42 @@ bool testD3D11ZeroCopyInterop()
 
 	GpuSharedFrame sdrFrame;
 	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080, false, false,
-				   COLORSPACE_REC_709, 1000, sdrFrame),
+				   COLORSPACE_REC_709, 1000, sdrFrame, 16667) == ZeroCopyStatus::Ready,
 	      "D3D11ZeroCopy NV12->BGRA8 failed");
 	CHECK(sdrFrame.sharedHandle != 0 && sdrFrame.width == 1920 && sdrFrame.height == 1080 && !sdrFrame.hdrScrgb,
 	      "Unexpected SDR shared frame metadata");
+
+	// 1b. Reader-aware slot reservation: reserved slots (e.g. OBS latched + 4 FIFO slots) must NEVER be overwritten!
+	const uint32_t reservedMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+	zc.setReservedSlotMask(reservedMask);
+	int readyCount = 0;
+	int deferredCount = 0;
+	for (int iter = 0; iter < 12; ++iter) {
+		GpuSharedFrame f;
+		ZeroCopyStatus st = zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080,
+							 false, false, COLORSPACE_REC_709, 2000 + iter * 1000, f,
+							 16667);
+		CHECK(st != ZeroCopyStatus::Failed,
+		      "Reader-aware slot selection unexpectedly failed (iter=" + std::to_string(iter) + ")");
+		if (st == ZeroCopyStatus::Ready) {
+			readyCount++;
+			CHECK((reservedMask & (1u << f.slotIndex)) == 0,
+			      "D3D11ZeroCopy overwrote an OBS-reserved slot!");
+		} else {
+			deferredCount++;
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+	}
+	std::cout << "  Reader-aware 8-slot ring test: ready=" << readyCount << " deferred=" << deferredCount
+		  << std::endl;
+	CHECK(readyCount >= 6, "Expected at least 6 Ready frames across 12 reader-aware zero-copy iterations");
+	// If all 8 slots are reserved, must return Deferred (never Failed / CPU fallback and never clobber!)
+	zc.setReservedSlotMask(0xFFu);
+	GpuSharedFrame blockedFrame;
+	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080, false, false,
+				   COLORSPACE_REC_709, 99999, blockedFrame, 16667) == ZeroCopyStatus::Deferred,
+	      "Expected Deferred when all 8 ring slots are reserved");
+	zc.setReservedSlotMask(0u);
 
 	ID3D11Texture2D *openedSdr = nullptr;
 	hr = obsDev->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sdrFrame.sharedHandle)),
@@ -623,7 +692,7 @@ bool testD3D11ZeroCopyInterop()
 
 	GpuSharedFrame hdrFrame;
 	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, p010Tex, 0, 2560, 1440, true, false,
-				   COLORSPACE_REC_2020, 2000, hdrFrame),
+				   COLORSPACE_REC_2020, 2000, hdrFrame, 16667) == ZeroCopyStatus::Ready,
 	      "D3D11ZeroCopy P010->RGBA16F failed");
 	CHECK(hdrFrame.sharedHandle != 0 && hdrFrame.generation > sdrFrame.generation && hdrFrame.width == 2560 &&
 		      hdrFrame.height == 1440,
@@ -647,7 +716,8 @@ bool testD3D11ZeroCopyInterop()
 	videoDev->Release();
 	decCtx->Release();
 	decDev->Release();
-	std::cout << "[PASS] testD3D11ZeroCopyInterop (cross-device NV12->BGRA8 + P010->RGBA16F)" << std::endl;
+	std::cout << "[PASS] testD3D11ZeroCopyInterop (8-slot reader-aware ring + NV12->BGRA8 + P010->RGBA16F)"
+		  << std::endl;
 #endif
 	return true;
 }
@@ -734,6 +804,40 @@ bool testUpdateChecker()
 	return true;
 }
 
+bool testFractionalFpsConfig()
+{
+	ServerInfo info;
+	info.serverCodecModeSupport = SCM_H264 | SCM_HEVC | SCM_HEVC_MAIN10;
+
+	StreamSettings st5994;
+	st5994.fps = 60;
+	st5994.fpsX100 = 5994;
+	auto cfg5994 = MoonlightSession::buildStreamConfig(st5994, info);
+	CHECK(cfg5994.fps == 60 && cfg5994.clientRefreshRateX100 == 5994,
+	      "Expected clientRefreshRateX100 == 5994 for 59.94 fps");
+
+	StreamSettings st11988;
+	st11988.fps = 120;
+	st11988.fpsX100 = 11988;
+	auto cfg11988 = MoonlightSession::buildStreamConfig(st11988, info);
+	CHECK(cfg11988.fps == 120 && cfg11988.clientRefreshRateX100 == 11988,
+	      "Expected clientRefreshRateX100 == 11988 for 119.88 fps");
+
+	StreamSettings stInteger;
+	stInteger.fps = 60;
+	stInteger.fpsX100 = 0;
+	auto cfgInteger = MoonlightSession::buildStreamConfig(stInteger, info);
+	CHECK(cfgInteger.clientRefreshRateX100 == 6000,
+	      "Expected fallback clientRefreshRateX100 == 6000 when fpsX100 == 0");
+
+	StreamSettings st6000 = st5994;
+	st6000.fpsX100 = 6000;
+	CHECK(!st5994.streamConfigEquals(st6000), "streamConfigEquals must detect fpsX100 changes");
+
+	std::cout << "[PASS] testFractionalFpsConfig (5994 / 11988 / 6000 clientRefreshRateX100)" << std::endl;
+	return true;
+}
+
 bool testGpuDecodeCaps()
 {
 #ifdef _WIN32
@@ -762,6 +866,7 @@ int main()
 	ok = ok && testDecoders();
 	ok = ok && testD3D11ZeroCopyInterop();
 	ok = ok && testUpdateChecker();
+	ok = ok && testFractionalFpsConfig();
 	ok = ok && testGpuDecodeCaps();
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;

@@ -15,9 +15,11 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -137,7 +139,7 @@ void VideoDecoder::setPreferHardware(bool preferHw)
 
 void VideoDecoder::setZeroCopyEnabled(bool enabled)
 {
-	zeroCopyEnabled_ = enabled;
+	zeroCopyEnabled_.store(enabled, std::memory_order_relaxed);
 }
 
 void VideoDecoder::setConvertCpuFallbackToBgra(bool bgra)
@@ -155,6 +157,20 @@ void VideoDecoder::setPreferredAdapterIndex(int adapterIndex)
 	preferredAdapterIndex_ = adapterIndex;
 }
 
+void VideoDecoder::setReservedSlotMask(uint32_t reservedMask)
+{
+#ifdef _WIN32
+	d3d11ZeroCopy_.setReservedSlotMask(reservedMask);
+#else
+	(void)reservedMask;
+#endif
+}
+
+void VideoDecoder::setObsFrameIntervalNs(uint64_t intervalNs)
+{
+	obsFrameIntervalNs_.store(intervalNs, std::memory_order_relaxed);
+}
+
 enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts)
 {
 	if (!pixFmts) {
@@ -168,6 +184,7 @@ enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const 
 			}
 		}
 		self->usingHardware_ = false;
+		self->hwFormatDroppedToSoftware_ = true;
 	}
 	// Pick first software pixel format if available; avoid returning a dead hardware format
 	for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
@@ -178,18 +195,27 @@ enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const 
 	return AV_PIX_FMT_NONE;
 }
 
-int VideoDecoder::init(int videoFormat, int width, int height, int /*redrawRate*/)
+int VideoDecoder::init(int videoFormat, int width, int height, int redrawRate)
 {
 	cleanup();
 
 	videoFormat_ = videoFormat;
 	configuredWidth_ = width;
 	configuredHeight_ = height;
+	streamFps_ = redrawRate > 0 ? redrawRate : 60;
+	frameIntervalUs_ = 1000000ULL / static_cast<uint64_t>(streamFps_);
 	consecutiveErrors_ = 0;
+	consecutiveEmptyPackets_ = 0;
 	hasDecodedAnyFrame_ = false;
 	fellBackToSoftware_ = false;
+	hwFormatDroppedToSoftware_ = false;
 	usingZeroCopy_ = false;
 	threadPriorityBoosted_ = false;
+	lastGpuBltNs_ = 0;
+	lastBltW_ = 0;
+	lastBltH_ = 0;
+	lastBltHdrHint_ = false;
+	statsDeviceNameInitialized_ = false;
 
 	pkt_ = av_packet_alloc();
 	frame_ = av_frame_alloc();
@@ -199,8 +225,6 @@ int VideoDecoder::init(int videoFormat, int width, int height, int /*redrawRate*
 		cleanup();
 		return -1;
 	}
-
-	packetBuf_.reserve(512 * 1024);
 
 	bool ok = false;
 	if (preferHardware_) {
@@ -223,6 +247,10 @@ int VideoDecoder::init(int videoFormat, int width, int height, int /*redrawRate*
 		stats_.zeroCopyActive = false;
 		stats_.codecName = videoFormatName(videoFormat);
 		stats_.hwDeviceName = usingHardware_ ? hwDeviceName_ : "Software";
+		lastStatsHardware_ = usingHardware_;
+		lastStatsZeroCopy_ = false;
+		lastStatsFellBack_ = fellBackToSoftware_;
+		statsDeviceNameInitialized_ = true;
 		windowStartMs_ = steadyNowMs();
 		windowFrames_ = 0;
 		windowDecodeMsSum_ = 0.0;
@@ -291,8 +319,10 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 
 	usingHardware_ = false;
 	usingZeroCopy_ = false;
+	hwFormatDroppedToSoftware_ = false;
 	hwPixFmt_ = AV_PIX_FMT_NONE;
 	hwDeviceName_.clear();
+	hwDeviceNameZeroCopy_.clear();
 
 	if (tryHardware) {
 		AVHWDeviceType hwType = AV_HWDEVICE_TYPE_NONE;
@@ -313,11 +343,15 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 			}
 
 			int hwRc = -1;
+			bool fellBackAdapter = false;
 			if (supported) {
 				if (preferredAdapterIndex_ >= 0) {
 					std::string adapterStr = std::to_string(preferredAdapterIndex_);
 					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, adapterStr.c_str(), nullptr,
 								      0);
+					if (hwRc < 0) {
+						fellBackAdapter = true;
+					}
 				}
 				if (hwRc < 0) {
 					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, nullptr, nullptr, 0);
@@ -325,6 +359,10 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 			}
 
 			if (hwRc == 0) {
+				if (fellBackAdapter) {
+					// Never attempt D3D11 shared-texture zero-copy across mismatched GPU adapters!
+					zeroCopyEnabled_.store(false, std::memory_order_relaxed);
+				}
 				codecCtx_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
 				codecCtx_->get_format = &VideoDecoder::getHwFormatCallback;
 				codecCtx_->extra_hw_frames = 8; // Ample DPB headroom for Reference Frame Invalidation
@@ -332,6 +370,7 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 				usingHardware_ = true;
 				hwPixFmt_ = pixFmt;
 				hwDeviceName_ = hwName;
+				hwDeviceNameZeroCopy_ = hwName + " Zero-Copy";
 			}
 		}
 	}
@@ -343,8 +382,10 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 	}
 
 	if (!usingHardware_) {
-		codecCtx_->thread_type = FF_THREAD_SLICE;
-		codecCtx_->thread_count = 4;
+		unsigned int hwThreads = std::thread::hardware_concurrency();
+		int swThreads = static_cast<int>(std::min<unsigned int>(4u, std::max<unsigned int>(2u, hwThreads)));
+		codecCtx_->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+		codecCtx_->thread_count = swThreads;
 	}
 
 	if (avcodec_open2(codecCtx_, codec, nullptr) < 0) {
@@ -376,6 +417,12 @@ void VideoDecoder::closeDecoder()
 	swsCs_ = -1;
 	usingHardware_ = false;
 	usingZeroCopy_ = false;
+	hwFormatDroppedToSoftware_ = false;
+	consecutiveEmptyPackets_ = 0;
+	lastGpuBltNs_ = 0;
+	lastBltW_ = 0;
+	lastBltH_ = 0;
+	lastBltHdrHint_ = false;
 }
 
 void VideoDecoder::cleanup()
@@ -397,7 +444,7 @@ void VideoDecoder::cleanup()
 
 int VideoDecoder::submitDecodeUnit(PDECODE_UNIT decodeUnit)
 {
-	if (!decodeUnit || !decodeUnit->bufferList || decodeUnit->fullLength <= 0) {
+	if (!codecCtx_ || !pkt_ || !decodeUnit || !decodeUnit->bufferList || decodeUnit->fullLength <= 0) {
 		return DR_OK;
 	}
 
@@ -409,18 +456,26 @@ int VideoDecoder::submitDecodeUnit(PDECODE_UNIT decodeUnit)
 #endif
 
 	size_t fullLen = static_cast<size_t>(decodeUnit->fullLength);
-	if (packetBuf_.size() < fullLen + AV_INPUT_BUFFER_PADDING_SIZE) {
-		packetBuf_.resize(fullLen + AV_INPUT_BUFFER_PADDING_SIZE);
+	av_packet_unref(pkt_);
+	if (av_new_packet(pkt_, static_cast<int>(fullLen)) < 0) {
+		return DR_NEED_IDR;
 	}
 
 	size_t offset = 0;
 	for (PLENTRY entry = decodeUnit->bufferList; entry != nullptr; entry = entry->next) {
 		if (entry->data && entry->length > 0 && offset + static_cast<size_t>(entry->length) <= fullLen) {
-			std::memcpy(packetBuf_.data() + offset, entry->data, static_cast<size_t>(entry->length));
+			std::memcpy(pkt_->data + offset, entry->data, static_cast<size_t>(entry->length));
 			offset += static_cast<size_t>(entry->length);
 		}
 	}
-	std::memset(packetBuf_.data() + offset, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+	if (offset == 0) {
+		av_packet_unref(pkt_);
+		return DR_OK;
+	}
+	pkt_->size = static_cast<int>(offset);
+	if (offset < fullLen) {
+		std::memset(pkt_->data + offset, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+	}
 
 	double hostEncodeMs =
 		(decodeUnit->frameHostProcessingLatency > 0) ? (decodeUnit->frameHostProcessingLatency / 10.0) : 0.0;
@@ -429,39 +484,53 @@ int VideoDecoder::submitDecodeUnit(PDECODE_UNIT decodeUnit)
 		netReassemblyMs = static_cast<double>(decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs) / 1000.0;
 	}
 
-	return decodeRawPacket(packetBuf_.data(), offset, decodeUnit->frameType == FRAME_TYPE_IDR,
-			       decodeUnit->hdrActive || hdrActive_.load(std::memory_order_relaxed),
-			       decodeUnit->colorspace, steadyNowNs(), hostEncodeMs, netReassemblyMs);
+	return decodePreparedPacket(decodeUnit->frameType == FRAME_TYPE_IDR,
+				    decodeUnit->hdrActive || hdrActive_.load(std::memory_order_relaxed),
+				    decodeUnit->colorspace, steadyNowNs(), hostEncodeMs, netReassemblyMs);
 }
 
 int VideoDecoder::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, bool hdrHint, uint8_t csHint,
 				  uint64_t timestampNs, double hostEncodeMs, double netReassemblyMs)
 {
-	if (!codecCtx_ || !data || size == 0) {
+	if (!codecCtx_ || !pkt_ || !data || size == 0) {
 		return DR_OK;
 	}
 
-	{
-		std::lock_guard<std::mutex> lock(statsMutex_);
-		stats_.framesReceived++;
+	av_packet_unref(pkt_);
+	if (av_new_packet(pkt_, static_cast<int>(size)) < 0) {
+		return DR_NEED_IDR;
+	}
+	std::memcpy(pkt_->data, data, size);
+
+	return decodePreparedPacket(isIdr, hdrHint, csHint, timestampNs, hostEncodeMs, netReassemblyMs);
+}
+
+int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint, uint64_t timestampNs,
+				       double hostEncodeMs, double netReassemblyMs)
+{
+	if (!codecCtx_ || !pkt_ || !pkt_->data || pkt_->size <= 0) {
+		return DR_OK;
 	}
 
 	auto decodeStart = std::chrono::steady_clock::now();
 
-	av_packet_unref(pkt_);
-	pkt_->data = const_cast<uint8_t *>(data);
-	pkt_->size = static_cast<int>(size);
 	pkt_->flags = isIdr ? AV_PKT_FLAG_KEY : 0;
 
 	int ret = avcodec_send_packet(codecCtx_, pkt_);
+	av_packet_unref(pkt_);
 	if (ret < 0) {
-		if (usingHardware_ && !hasDecodedAnyFrame_ && !fellBackToSoftware_) {
+		if ((usingHardware_ || hwFormatDroppedToSoftware_) && !hasDecodedAnyFrame_ && !fellBackToSoftware_) {
 			fellBackToSoftware_ = true;
 			if (openDecoder(videoFormat_, configuredWidth_, configuredHeight_, false)) {
 				std::lock_guard<std::mutex> lock(statsMutex_);
+				stats_.framesReceived++;
 				stats_.hardwareAccelerated = false;
 				stats_.zeroCopyActive = false;
 				stats_.hwDeviceName = "Software (Fallback)";
+				lastStatsHardware_ = false;
+				lastStatsZeroCopy_ = false;
+				lastStatsFellBack_ = true;
+				statsDeviceNameInitialized_ = true;
 				stats_.idrRequests++;
 				return DR_NEED_IDR;
 			}
@@ -470,35 +539,86 @@ int VideoDecoder::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, 
 		consecutiveErrors_++;
 		{
 			std::lock_guard<std::mutex> lock(statsMutex_);
+			stats_.framesReceived++;
 			stats_.idrRequests++;
 		}
 		return DR_NEED_IDR;
 	}
 
 	bool decodedAny = false;
+	bool corruptFrame = false;
+	uint32_t decodedW = 0;
+	uint32_t decodedH = 0;
+
 	while ((ret = avcodec_receive_frame(codecCtx_, frame_)) == 0) {
 		decodedAny = true;
 		hasDecodedAnyFrame_ = true;
 		consecutiveErrors_ = 0;
+		consecutiveEmptyPackets_ = 0;
+
+		if ((frame_->flags & AV_FRAME_FLAG_CORRUPT) != 0 || frame_->decode_error_flags != 0) {
+			corruptFrame = true;
+			av_frame_unref(frame_);
+			continue;
+		}
 
 		bool deliveredZeroCopy = false;
+		bool deferredZeroCopy = false;
+		bool skippedRedundantBlt = false;
 #ifdef _WIN32
-		if (zeroCopyEnabled_ && gpuFrameCallback_ && frame_->format == AV_PIX_FMT_D3D11 && hwDeviceCtx_) {
-			GpuSharedFrame gpuFrame;
-			if (d3d11ZeroCopy_.processFrame(hwDeviceCtx_, frame_, hdrHint, csHint, timestampNs, gpuFrame)) {
-				usingZeroCopy_ = true;
-				deliveredZeroCopy = true;
-				{
-					std::lock_guard<std::mutex> lock(statsMutex_);
-					stats_.width = gpuFrame.width;
-					stats_.height = gpuFrame.height;
+		if (zeroCopyEnabled_.load(std::memory_order_relaxed) && gpuFrameCallback_ &&
+		    frame_->format == AV_PIX_FMT_D3D11 && hwDeviceCtx_) {
+			uint64_t obsInterval = obsFrameIntervalNs_.load(std::memory_order_relaxed);
+			if (usingZeroCopy_ && obsInterval > 0 && lastGpuBltNs_ > 0 && frame_->width == lastBltW_ &&
+			    frame_->height == lastBltH_ && hdrHint == lastBltHdrHint_ &&
+			    d3d11ZeroCopy_.reservedSlotMask() != 0) {
+				double obsFps = 1e9 / static_cast<double>(obsInterval);
+				if (static_cast<double>(streamFps_) > obsFps * 1.25) {
+					uint64_t nowNs = timestampNs > 0 ? timestampNs : steadyNowNs();
+					if (nowNs >= lastGpuBltNs_ &&
+					    (nowNs - lastGpuBltNs_) < ((obsInterval * 2ULL) / 5ULL)) {
+						skippedRedundantBlt = true;
+						decodedW = static_cast<uint32_t>(frame_->width);
+						decodedH = static_cast<uint32_t>(frame_->height);
+					}
 				}
-				gpuFrameCallback_(gpuFrame);
+			}
+
+			if (!skippedRedundantBlt) {
+				GpuSharedFrame gpuFrame;
+				GpuSharedFrame completedPending;
+				bool hasCompletedPending = false;
+				ZeroCopyStatus zcStatus = d3d11ZeroCopy_.processFrame(
+					hwDeviceCtx_, frame_, hdrHint, csHint, timestampNs, frameIntervalUs_, gpuFrame,
+					&completedPending, &hasCompletedPending);
+				if (zcStatus == ZeroCopyStatus::Ready) {
+					usingZeroCopy_ = true;
+					deliveredZeroCopy = true;
+					lastGpuBltNs_ = timestampNs > 0 ? timestampNs : steadyNowNs();
+					lastBltW_ = frame_->width;
+					lastBltH_ = frame_->height;
+					lastBltHdrHint_ = hdrHint;
+					decodedW = gpuFrame.width;
+					decodedH = gpuFrame.height;
+					if (hasCompletedPending) {
+						gpuFrameCallback_(completedPending);
+					}
+					gpuFrameCallback_(gpuFrame);
+				} else if (zcStatus == ZeroCopyStatus::Deferred) {
+					usingZeroCopy_ = true;
+					deferredZeroCopy = true;
+					lastGpuBltNs_ = timestampNs > 0 ? timestampNs : steadyNowNs();
+					lastBltW_ = frame_->width;
+					lastBltH_ = frame_->height;
+					lastBltHdrHint_ = hdrHint;
+					decodedW = static_cast<uint32_t>(frame_->width);
+					decodedH = static_cast<uint32_t>(frame_->height);
+				}
 			}
 		}
 #endif
 
-		if (!deliveredZeroCopy) {
+		if (!deliveredZeroCopy && !deferredZeroCopy && !skippedRedundantBlt) {
 			usingZeroCopy_ = false;
 			AVFrame *readyFrame = frame_;
 			if (frame_->hw_frames_ctx != nullptr) {
@@ -511,9 +631,34 @@ int VideoDecoder::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, 
 				av_frame_copy_props(swFrame_, frame_);
 				readyFrame = swFrame_;
 			}
-			deliverCpuFrame(readyFrame, hdrHint, csHint, timestampNs);
+			deliverCpuFrame(readyFrame, hdrHint, csHint, timestampNs, decodedW, decodedH);
 		}
 		av_frame_unref(frame_);
+	}
+
+	// If getHwFormatCallback dropped from hardware to software decode, reopen cleanly with multi-threaded SW decode!
+	if (hwFormatDroppedToSoftware_ && !fellBackToSoftware_) {
+		fellBackToSoftware_ = true;
+		if (openDecoder(videoFormat_, configuredWidth_, configuredHeight_, false)) {
+			std::lock_guard<std::mutex> lock(statsMutex_);
+			stats_.framesReceived++;
+			if (decodedAny) {
+				stats_.framesDecoded++;
+			}
+			if (decodedW > 0 && decodedH > 0) {
+				stats_.width = decodedW;
+				stats_.height = decodedH;
+			}
+			stats_.hardwareAccelerated = false;
+			stats_.zeroCopyActive = false;
+			stats_.hwDeviceName = "Software (Fallback)";
+			lastStatsHardware_ = false;
+			lastStatsZeroCopy_ = false;
+			lastStatsFellBack_ = true;
+			statsDeviceNameInitialized_ = true;
+			stats_.idrRequests++;
+			return DR_NEED_IDR;
+		}
 	}
 
 	if (decodedAny) {
@@ -524,15 +669,27 @@ int VideoDecoder::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, 
 		lastFrameTimeMs_.store(nowMs, std::memory_order_relaxed);
 
 		std::lock_guard<std::mutex> lock(statsMutex_);
+		stats_.framesReceived++;
 		stats_.framesDecoded++;
+		if (decodedW > 0 && decodedH > 0) {
+			stats_.width = decodedW;
+			stats_.height = decodedH;
+		}
 		stats_.hardwareAccelerated = usingHardware_;
 		stats_.zeroCopyActive = usingZeroCopy_;
-		if (usingZeroCopy_) {
-			stats_.hwDeviceName = hwDeviceName_ + " Zero-Copy";
-		} else if (usingHardware_) {
-			stats_.hwDeviceName = hwDeviceName_;
-		} else {
-			stats_.hwDeviceName = fellBackToSoftware_ ? "Software (Fallback)" : "Software";
+		if (!statsDeviceNameInitialized_ || lastStatsHardware_ != usingHardware_ ||
+		    lastStatsZeroCopy_ != usingZeroCopy_ || lastStatsFellBack_ != fellBackToSoftware_) {
+			if (usingZeroCopy_) {
+				stats_.hwDeviceName = hwDeviceNameZeroCopy_;
+			} else if (usingHardware_) {
+				stats_.hwDeviceName = hwDeviceName_;
+			} else {
+				stats_.hwDeviceName = fellBackToSoftware_ ? "Software (Fallback)" : "Software";
+			}
+			lastStatsHardware_ = usingHardware_;
+			lastStatsZeroCopy_ = usingZeroCopy_;
+			lastStatsFellBack_ = fellBackToSoftware_;
+			statsDeviceNameInitialized_ = true;
 		}
 
 		windowFrames_++;
@@ -559,31 +716,61 @@ int VideoDecoder::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, 
 			windowHostEncodeCount_ = 0;
 			windowNetReassemblyMsSum_ = 0.0;
 		}
-	} else if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
-		if (usingHardware_ && !hasDecodedAnyFrame_ && !fellBackToSoftware_) {
+
+		if (corruptFrame) {
+			stats_.idrRequests++;
+			return DR_NEED_IDR;
+		}
+	} else if (ret == AVERROR(EAGAIN)) {
+		bool needEmptyIdr = false;
+		if (hasDecodedAnyFrame_) {
+			consecutiveEmptyPackets_++;
+			if (consecutiveEmptyPackets_ >= 3) {
+				consecutiveEmptyPackets_ = 0;
+				needEmptyIdr = true;
+			}
+		}
+		std::lock_guard<std::mutex> lock(statsMutex_);
+		stats_.framesReceived++;
+		if (needEmptyIdr) {
+			stats_.idrRequests++;
+			return DR_NEED_IDR;
+		}
+	} else if (ret != AVERROR_EOF) {
+		if ((usingHardware_ || hwFormatDroppedToSoftware_) && !hasDecodedAnyFrame_ && !fellBackToSoftware_) {
 			fellBackToSoftware_ = true;
 			if (openDecoder(videoFormat_, configuredWidth_, configuredHeight_, false)) {
 				std::lock_guard<std::mutex> lock(statsMutex_);
+				stats_.framesReceived++;
 				stats_.hardwareAccelerated = false;
 				stats_.zeroCopyActive = false;
 				stats_.hwDeviceName = "Software (Fallback)";
+				lastStatsHardware_ = false;
+				lastStatsZeroCopy_ = false;
+				lastStatsFellBack_ = true;
+				statsDeviceNameInitialized_ = true;
 				stats_.idrRequests++;
 				return DR_NEED_IDR;
 			}
 		}
 
 		consecutiveErrors_++;
+		std::lock_guard<std::mutex> lock(statsMutex_);
+		stats_.framesReceived++;
 		if (consecutiveErrors_ >= 3) {
-			std::lock_guard<std::mutex> lock(statsMutex_);
 			stats_.idrRequests++;
 			return DR_NEED_IDR;
 		}
+	} else {
+		std::lock_guard<std::mutex> lock(statsMutex_);
+		stats_.framesReceived++;
 	}
 
 	return DR_OK;
 }
 
-bool VideoDecoder::deliverCpuFrame(AVFrame *srcFrame, bool hdrHint, uint8_t csHint, uint64_t timestampNs)
+bool VideoDecoder::deliverCpuFrame(AVFrame *srcFrame, bool hdrHint, uint8_t csHint, uint64_t timestampNs,
+				   uint32_t &outW, uint32_t &outH)
 {
 	if (!frameCallback_ || !srcFrame || srcFrame->width <= 0 || srcFrame->height <= 0) {
 		return false;
@@ -694,11 +881,8 @@ bool VideoDecoder::deliverCpuFrame(AVFrame *srcFrame, bool hdrHint, uint8_t csHi
 	dvf.colorspace = colorspace;
 	dvf.timestampNs = timestampNs;
 
-	{
-		std::lock_guard<std::mutex> lock(statsMutex_);
-		stats_.width = dvf.width;
-		stats_.height = dvf.height;
-	}
+	outW = dvf.width;
+	outH = dvf.height;
 
 	frameCallback_(dvf);
 	return true;

@@ -21,6 +21,7 @@ extern "C" {
 }
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -44,12 +45,18 @@ namespace moonlight_obs {
 #ifdef _WIN32
 
 // Converts FFmpeg D3D11VA decoded NV12/P010 surfaces directly in GPU VRAM using
-// ID3D11VideoProcessor into a 6-slot ring buffer of shared BGRA8 (SDR) or RGBA16F (HDR scRGB)
+// ID3D11VideoProcessor into an 8-slot reader-aware ring buffer of shared BGRA8 (SDR) or RGBA16F (HDR scRGB)
 // textures readable by OBS via gs_texture_open_shared() with zero CPU/PCIe readback and
 // per-frame D3D11 event synchronization to eliminate cross-device tearing.
+enum class ZeroCopyStatus {
+	Failed = 0,   // Zero-copy unsupported or errored; caller may fall back to CPU readback
+	Ready = 1,    // outFrame is complete and safe for OBS to read
+	Deferred = 2, // GPU blt still in flight; kept pending without triggering CPU fallback
+};
+
 class D3D11ZeroCopy {
 public:
-	static constexpr uint32_t kSharedSlotCount = 6;
+	static constexpr uint32_t kSharedSlotCount = 8;
 
 	D3D11ZeroCopy();
 	~D3D11ZeroCopy();
@@ -59,18 +66,27 @@ public:
 
 	void reset();
 
+	// Bitmask of ring slots currently held by the reader (OBS latched slot + FIFO slots).
+	void setReservedSlotMask(uint32_t mask) { reservedSlotMask_.store(mask, std::memory_order_release); }
+	uint32_t reservedSlotMask() const { return reservedSlotMask_.load(std::memory_order_acquire); }
+
 #ifdef MOONLIGHT_WITH_FFMPEG
 	// Processes a D3D11VA hardware AVFrame (frame->format == AV_PIX_FMT_D3D11).
-	// Returns true and populates outFrame on success; false triggers automatic CPU fallback.
-	bool processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
-			  uint64_t timestampNs, GpuSharedFrame &outFrame);
+	// Returns Ready when outFrame is published, Deferred when GPU blt is still pending, or Failed to trigger CPU fallback.
+	ZeroCopyStatus processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
+				    uint64_t timestampNs, uint64_t frameIntervalUs, GpuSharedFrame &outFrame,
+				    GpuSharedFrame *outCompletedPending = nullptr,
+				    bool *outHasCompletedPending = nullptr);
 #endif
 
 	// Direct texture helper exposed for unit testing cross-device shared handle interop.
-	bool processRawTexture(ID3D11Device *device, ID3D11DeviceContext *devCtx, ID3D11VideoDevice *videoDev,
-			       ID3D11VideoContext *videoCtx, ID3D11Texture2D *srcTex, uint32_t srcSlice,
-			       uint32_t contentWidth, uint32_t contentHeight, bool hdr, bool fullRange, int colorspace,
-			       uint64_t timestampNs, GpuSharedFrame &outFrame);
+	ZeroCopyStatus processRawTexture(ID3D11Device *device, ID3D11DeviceContext *devCtx,
+					 ID3D11VideoDevice *videoDev, ID3D11VideoContext *videoCtx,
+					 ID3D11Texture2D *srcTex, uint32_t srcSlice, uint32_t contentWidth,
+					 uint32_t contentHeight, bool hdr, bool fullRange, int colorspace,
+					 uint64_t timestampNs, GpuSharedFrame &outFrame, uint64_t frameIntervalUs = 0,
+					 GpuSharedFrame *outCompletedPending = nullptr,
+					 bool *outHasCompletedPending = nullptr);
 
 private:
 	bool ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *videoDev, uint32_t inW, uint32_t inH,
@@ -105,6 +121,12 @@ private:
 	bool outputHdrScrgb_ = false;
 	uint64_t generation_ = 0;
 	uint32_t nextSlot_ = 0;
+
+	std::atomic<uint32_t> reservedSlotMask_{0};
+	uint32_t pendingSlotMask_ = 0;
+	uint32_t pendingOrder_[kSharedSlotCount] = {};
+	uint32_t pendingOrderCount_ = 0;
+	GpuSharedFrame pendingFrames_[kSharedSlotCount] = {};
 };
 
 #endif // _WIN32

@@ -31,7 +31,7 @@ struct GpuDecodeCaps {
 struct GpuSharedFrame {
 	// Legacy DXGI shared texture handle (for OBS gs_texture_open_shared)
 	uint32_t sharedHandle = 0;
-	uint32_t slotIndex = 0;  // 0 or 1 (double-buffered ping-pong)
+	uint32_t slotIndex = 0;  // 0..(kSharedSlotCount - 1) ring buffer slot
 	uint64_t generation = 0; // Increments whenever shared textures are recreated (resize / SDR<->HDR)
 	uint32_t width = 0;
 	uint32_t height = 0;

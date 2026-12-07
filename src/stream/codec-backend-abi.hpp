@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define MOONLIGHT_CODEC_BACKEND_ABI_VERSION 2u
+#define MOONLIGHT_CODEC_BACKEND_ABI_VERSION 3u
 
 struct MlVideoDecoder;
 struct MlAudioDecoder;
@@ -89,6 +89,8 @@ struct MoonlightCodecBackendApi {
 	void (*videoSetConvertCpuFallbackToBgra)(struct MlVideoDecoder *dec, uint8_t bgra);
 	void (*videoSetHdrActive)(struct MlVideoDecoder *dec, uint8_t hdrActive);
 	void (*videoSetPreferredAdapterIndex)(struct MlVideoDecoder *dec, int adapterIndex);
+	void (*videoSetReservedSlotMask)(struct MlVideoDecoder *dec, uint32_t reservedMask);
+	void (*videoSetObsFrameIntervalNs)(struct MlVideoDecoder *dec, uint64_t intervalNs);
 	int (*videoInit)(struct MlVideoDecoder *dec, int videoFormat, int width, int height, int redrawRate);
 	void (*videoCleanup)(struct MlVideoDecoder *dec);
 	int (*videoSubmitDecodeUnit)(struct MlVideoDecoder *dec, PDECODE_UNIT decodeUnit);

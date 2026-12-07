@@ -46,6 +46,8 @@ public:
 	void setConvertCpuFallbackToBgra(bool bgra);
 	void setHdrActive(bool hdrActive);
 	void setPreferredAdapterIndex(int adapterIndex);
+	void setReservedSlotMask(uint32_t reservedMask);
+	void setObsFrameIntervalNs(uint64_t intervalNs);
 
 	// Called from moonlight-common-c DECODER_RENDERER_CALLBACKS
 	int init(int videoFormat, int width, int height, int redrawRate);
@@ -64,26 +66,38 @@ public:
 private:
 	bool openDecoder(int videoFormat, int width, int height, bool tryHardware);
 	void closeDecoder();
-	bool deliverCpuFrame(AVFrame *srcFrame, bool hdrHint, uint8_t csHint, uint64_t timestampNs);
+	int decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint, uint64_t timestampNs, double hostEncodeMs,
+				 double netReassemblyMs);
+	bool deliverCpuFrame(AVFrame *srcFrame, bool hdrHint, uint8_t csHint, uint64_t timestampNs, uint32_t &outW,
+			     uint32_t &outH);
 
 	static enum AVPixelFormat getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts);
 
 	FrameCallback frameCallback_;
 	GpuFrameCallback gpuFrameCallback_;
 	bool preferHardware_ = true;
-	bool zeroCopyEnabled_ = true;
+	std::atomic<bool> zeroCopyEnabled_{true};
 	bool convertCpuFallbackToBgra_ = true;
 	int preferredAdapterIndex_ = -1;
 	bool threadPriorityBoosted_ = false;
 	std::atomic<bool> hdrActive_{false};
+	std::atomic<uint64_t> obsFrameIntervalNs_{0};
 
 	int videoFormat_ = 0;
 	int configuredWidth_ = 0;
 	int configuredHeight_ = 0;
+	int streamFps_ = 60;
+	uint64_t frameIntervalUs_ = 16667;
 	bool usingHardware_ = false;
 	bool usingZeroCopy_ = false;
+	bool hwFormatDroppedToSoftware_ = false;
 	AVPixelFormat hwPixFmt_ = AV_PIX_FMT_NONE;
 	std::string hwDeviceName_;
+	std::string hwDeviceNameZeroCopy_;
+	uint64_t lastGpuBltNs_ = 0;
+	int lastBltW_ = 0;
+	int lastBltH_ = 0;
+	bool lastBltHdrHint_ = false;
 
 	AVBufferRef *hwDeviceCtx_ = nullptr;
 	AVCodecContext *codecCtx_ = nullptr;
@@ -103,10 +117,14 @@ private:
 	D3D11ZeroCopy d3d11ZeroCopy_;
 #endif
 
-	std::vector<uint8_t> packetBuf_;
 	int consecutiveErrors_ = 0;
+	int consecutiveEmptyPackets_ = 0;
 	bool hasDecodedAnyFrame_ = false;
 	bool fellBackToSoftware_ = false;
+	bool statsDeviceNameInitialized_ = false;
+	bool lastStatsHardware_ = false;
+	bool lastStatsZeroCopy_ = false;
+	bool lastStatsFellBack_ = false;
 
 	mutable std::mutex statsMutex_;
 	VideoDecoderStats stats_;

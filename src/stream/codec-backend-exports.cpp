@@ -122,6 +122,20 @@ void apiVideoSetPreferredAdapterIndex(MlVideoDecoder *dec, int adapterIndex)
 	}
 }
 
+void apiVideoSetReservedSlotMask(MlVideoDecoder *dec, uint32_t reservedMask)
+{
+	if (dec) {
+		dec->impl.setReservedSlotMask(reservedMask);
+	}
+}
+
+void apiVideoSetObsFrameIntervalNs(MlVideoDecoder *dec, uint64_t intervalNs)
+{
+	if (dec) {
+		dec->impl.setObsFrameIntervalNs(intervalNs);
+	}
+}
+
 int apiVideoInit(MlVideoDecoder *dec, int videoFormat, int width, int height, int redrawRate)
 {
 	return dec ? dec->impl.init(videoFormat, width, height, redrawRate) : -1;
@@ -245,6 +259,8 @@ const MoonlightCodecBackendApi kApi = {
 	&apiVideoSetConvertCpuFallbackToBgra,
 	&apiVideoSetHdrActive,
 	&apiVideoSetPreferredAdapterIndex,
+	&apiVideoSetReservedSlotMask,
+	&apiVideoSetObsFrameIntervalNs,
 	&apiVideoInit,
 	&apiVideoCleanup,
 	&apiVideoSubmitDecodeUnit,

@@ -44,6 +44,8 @@ public:
 	void updateSettings(const StreamSettings &settings);
 	void setSourceVisible(bool visible);
 	void requestReconnect();
+	void setReservedSlotMask(uint32_t reservedMask);
+	void setZeroCopyEnabled(bool enabled);
 
 	StatusSnapshot status() const;
 
@@ -66,6 +68,8 @@ private:
 	std::atomic<bool> cancelOp_{false};
 	std::atomic<bool> sessionTerminated_{false};
 	std::atomic<bool> connectionPoor_{false};
+	std::atomic<int> activeFps_{60};
+	bool streamingDiscoveryNotified_ = false;
 
 	StreamSettings settings_;
 	bool sourceVisible_ = true;

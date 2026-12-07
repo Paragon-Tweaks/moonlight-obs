@@ -112,6 +112,7 @@ void SessionSupervisor::stop()
 
 void SessionSupervisor::updateSettings(const StreamSettings &settings)
 {
+	session_.setObsFrameIntervalNs(settings.obsFrameIntervalNs);
 	std::lock_guard<std::mutex> lock(mutex_);
 	bool streamChanged = !settings_.streamConfigEquals(settings);
 	settings_ = settings;
@@ -146,6 +147,16 @@ void SessionSupervisor::requestReconnect()
 	cv_.notify_all();
 }
 
+void SessionSupervisor::setReservedSlotMask(uint32_t reservedMask)
+{
+	session_.setReservedSlotMask(reservedMask);
+}
+
+void SessionSupervisor::setZeroCopyEnabled(bool enabled)
+{
+	session_.setZeroCopyEnabled(enabled);
+}
+
 StatusSnapshot SessionSupervisor::status() const
 {
 	std::lock_guard<std::mutex> lock(statusMutex_);
@@ -154,21 +165,25 @@ StatusSnapshot SessionSupervisor::status() const
 		snap.videoStats = session_.videoStats();
 		snap.connectionPoor = connectionPoor_.load(std::memory_order_relaxed);
 		const auto &vs = snap.videoStats;
-		char detail[320] = {};
+		char detail[384] = {};
 		const char *decodeLabel = "CPU";
 		if (vs.hwDeviceName.find("Zero-Copy") != std::string::npos) {
 			decodeLabel = "GPU Direct";
 		} else if (!vs.hwDeviceName.empty() && vs.hwDeviceName != "Software") {
 			decodeLabel = "GPU";
 		}
+		int targetFps = activeFps_.load(std::memory_order_relaxed);
+		double frameBudgetMs = 1000.0 / std::max(1.0, static_cast<double>(targetFps));
+		bool hostEncodeSlow = (vs.avgHostEncodeMs > frameBudgetMs);
 		double oneWayNetMs = (vs.rttMs / 2.0) + vs.avgNetReassemblyMs;
 		if (vs.avgHostEncodeMs > 0.0) {
 			double totalMs = vs.avgHostEncodeMs + oneWayNetMs + vs.avgDecodeMs;
 			std::snprintf(detail, sizeof(detail),
-				      "Connected: %ux%u @ %.0f FPS (%s, %s) | %.1f ms delay (Encode: %.1f ms, Network: %.1f ms, Decode: %.1f ms, Ping: %u ms)%s",
+				      "Connected: %ux%u @ %.0f FPS (%s, %s) | %.1f ms delay (Encode: %.1f ms, Network: %.1f ms, Decode: %.1f ms, Ping: %u ms)%s%s",
 				      vs.width, vs.height, vs.fps, vs.codecName.c_str(), decodeLabel, totalMs,
 				      vs.avgHostEncodeMs, oneWayNetMs, vs.avgDecodeMs, vs.rttMs,
-				      snap.connectionPoor ? " [Slow Network]" : "");
+				      snap.connectionPoor ? " [Slow Network]" : "",
+				      hostEncodeSlow ? " [Host Encode Slow]" : "");
 		} else {
 			std::snprintf(detail, sizeof(detail),
 				      "Connected: %ux%u @ %.0f FPS (%s, %s) | Network: %.1f ms, Decode: %.1f ms, Ping: %u ms%s",
@@ -215,6 +230,10 @@ bool SessionSupervisor::shouldBeConnectedLocked() const
 
 void SessionSupervisor::disconnectActiveSession(bool sendCancelIfConfigured)
 {
+	if (streamingDiscoveryNotified_) {
+		HostDiscovery::instance().setStreamingActive(false);
+		streamingDiscoveryNotified_ = false;
+	}
 	bool wasStreaming = session_.isRunning();
 	// Invalidate shared GPU texture handles before destroying the decoder's D3D11 textures
 	if (wasStreaming && callbacks_.onClearVideoFrame) {
@@ -524,6 +543,11 @@ void SessionSupervisor::runLoop()
 
 		// Streaming established! Reset backoff and run live stall watchdog until terminated or settings changed.
 		backoffMs = kInitialBackoffMs;
+		activeFps_.store(streamCfg.fps > 0 ? streamCfg.fps : 60, std::memory_order_relaxed);
+		if (!streamingDiscoveryNotified_) {
+			HostDiscovery::instance().setStreamingActive(true);
+			streamingDiscoveryNotified_ = true;
+		}
 		setStatus(ConnectionState::Streaming, "Connected to " + host.name);
 		log("Streaming started from " + host.name + " (" + chosen.ip + ")");
 

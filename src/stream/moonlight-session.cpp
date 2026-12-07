@@ -12,11 +12,23 @@
 #include "config/identity-manager.hpp"
 #include "d3d11-zerocopy.hpp"
 
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
 namespace moonlight_obs {
+
+namespace {
+
+uint64_t steadyNowSec()
+{
+	return static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch())
+			.count());
+}
+
+} // namespace
 
 std::mutex MoonlightSession::s_globalMutex;
 MoonlightSession *MoonlightSession::s_activeInstance = nullptr;
@@ -37,7 +49,7 @@ STREAM_CONFIGURATION MoonlightSession::buildStreamConfig(const StreamSettings &s
 	cfg.height = settings.height > 0 ? settings.height : 1080;
 	cfg.fps = settings.fps > 0 ? settings.fps : 60;
 	cfg.bitrate = settings.bitrateKbps > 0 ? settings.bitrateKbps : 100000;
-	cfg.clientRefreshRateX100 = cfg.fps * 100;
+	cfg.clientRefreshRateX100 = settings.fpsX100 > 0 ? settings.fpsX100 : (cfg.fps * 100);
 
 	// Local gigabit/2.5GbE dual-PC LAN optimization
 	cfg.packetSize = 1392;
@@ -79,24 +91,48 @@ STREAM_CONFIGURATION MoonlightSession::buildStreamConfig(const StreamSettings &s
 	bool want10Bit = settings.enableHdr;
 	bool want444 = settings.enableYuv444;
 
+	bool allowHevc = true;
+	bool allowHevc10 = true;
+	bool allowAv1 = true;
+	bool allowAv110 = true;
+#ifdef _WIN32
+	if (settings.preferHardwareDecode) {
+		auto gpuCaps = D3D11ZeroCopy::probeGpuDecodeCaps(settings.preferredAdapterIndex);
+		if (gpuCaps.probed) {
+			allowHevc = gpuCaps.hasHevcHw;
+			allowHevc10 = gpuCaps.hasHevc10Hw;
+			allowAv1 = gpuCaps.hasAv1Hw;
+			allowAv110 = gpuCaps.hasAv110Hw;
+		}
+	}
+#endif
+
 	auto addHevc = [&]() {
-		if (want444 && want10Bit)
+		if (!allowHevc && !allowHevc10) {
+			return;
+		}
+		if (want444 && want10Bit && allowHevc10)
 			addIfSupported(VIDEO_FORMAT_H265_REXT10_444, SCM_HEVC_REXT10_444);
-		if (want444)
+		if (want444 && allowHevc)
 			addIfSupported(VIDEO_FORMAT_H265_REXT8_444, SCM_HEVC_REXT8_444);
-		if (want10Bit)
+		if (want10Bit && allowHevc10)
 			addIfSupported(VIDEO_FORMAT_H265_MAIN10, SCM_HEVC_MAIN10);
-		addIfSupported(VIDEO_FORMAT_H265, SCM_HEVC);
+		if (allowHevc)
+			addIfSupported(VIDEO_FORMAT_H265, SCM_HEVC);
 	};
 
 	auto addAv1 = [&]() {
-		if (want444 && want10Bit)
+		if (!allowAv1 && !allowAv110) {
+			return;
+		}
+		if (want444 && want10Bit && allowAv110)
 			addIfSupported(VIDEO_FORMAT_AV1_HIGH10_444, SCM_AV1_HIGH10_444);
-		if (want444)
+		if (want444 && allowAv1)
 			addIfSupported(VIDEO_FORMAT_AV1_HIGH8_444, SCM_AV1_HIGH8_444);
-		if (want10Bit)
+		if (want10Bit && allowAv110)
 			addIfSupported(VIDEO_FORMAT_AV1_MAIN10, SCM_AV1_MAIN10);
-		addIfSupported(VIDEO_FORMAT_AV1_MAIN8, SCM_AV1_MAIN8);
+		if (allowAv1)
+			addIfSupported(VIDEO_FORMAT_AV1_MAIN8, SCM_AV1_MAIN8);
 	};
 
 	auto addH264 = [&]() {
@@ -107,14 +143,7 @@ STREAM_CONFIGURATION MoonlightSession::buildStreamConfig(const StreamSettings &s
 
 	switch (settings.codec) {
 	case CodecPreference::Av1: {
-		bool allowAv1 = true;
-#ifdef _WIN32
-		auto gpuCaps = D3D11ZeroCopy::probeGpuDecodeCaps(settings.preferredAdapterIndex);
-		if (gpuCaps.probed && !gpuCaps.hasAv1Hw) {
-			allowAv1 = false;
-		}
-#endif
-		if (allowAv1)
+		if (allowAv1 || allowAv110)
 			addAv1();
 		if (formats == 0)
 			addHevc();
@@ -132,7 +161,7 @@ STREAM_CONFIGURATION MoonlightSession::buildStreamConfig(const StreamSettings &s
 		break;
 	case CodecPreference::Auto:
 	default:
-		// Prefer HEVC on dual-PC NVENC (lowest latency & widest 10-bit/D3D11VA hardware support), fallback H.264
+		// Prefer HEVC on dual-PC NVENC when GPU hardware HEVC decode is supported, fallback H.264
 		addHevc();
 		addH264();
 		break;
@@ -187,13 +216,21 @@ bool MoonlightSession::start(const ServerInfo &serverInfo, const std::string &ho
 	stopping_.store(false, std::memory_order_relaxed);
 	failedStage_.store(0, std::memory_order_relaxed);
 	failedStageCode_.store(0, std::memory_order_relaxed);
+	logWindowSec_.store(0, std::memory_order_relaxed);
+	logWindowCount_.store(0, std::memory_order_relaxed);
+	logSuppressedCount_.store(0, std::memory_order_relaxed);
 
 	callbacks_ = std::move(callbacks);
+	if (settings.enableYuv444 && callbacks_.onLog) {
+		callbacks_.onLog(
+			"Sharp Text Mode (4:4:4) enabled: if GPU D3D11VA lacks 4:4:4 hardware decode, multi-threaded software decode will be used.");
+	}
 	videoDecoder_.setPreferHardware(settings.preferHardwareDecode);
 	videoDecoder_.setZeroCopyEnabled(settings.preferHardwareDecode && static_cast<bool>(callbacks_.onGpuVideoFrame));
 	videoDecoder_.setConvertCpuFallbackToBgra(true);
 	videoDecoder_.setHdrActive(settings.enableHdr);
 	videoDecoder_.setPreferredAdapterIndex(settings.preferredAdapterIndex);
+	videoDecoder_.setObsFrameIntervalNs(settings.obsFrameIntervalNs);
 	videoDecoder_.setFrameCallback(callbacks_.onVideoFrame);
 	videoDecoder_.setGpuFrameCallback(callbacks_.onGpuVideoFrame);
 
@@ -297,6 +334,21 @@ void MoonlightSession::requestIdrFrame()
 	if (running_.load(std::memory_order_acquire)) {
 		LiRequestIdrFrame();
 	}
+}
+
+void MoonlightSession::setReservedSlotMask(uint32_t reservedMask)
+{
+	videoDecoder_.setReservedSlotMask(reservedMask);
+}
+
+void MoonlightSession::setZeroCopyEnabled(bool enabled)
+{
+	videoDecoder_.setZeroCopyEnabled(enabled);
+}
+
+void MoonlightSession::setObsFrameIntervalNs(uint64_t intervalNs)
+{
+	videoDecoder_.setObsFrameIntervalNs(intervalNs);
 }
 
 VideoDecoderStats MoonlightSession::videoStats() const
@@ -410,6 +462,27 @@ void MoonlightSession::cbClLogMessage(const char *format, ...)
 	if (!self || !self->callbacks_.onLog || !format) {
 		return;
 	}
+
+	// Rate-limit Limelog output (~20 lines/sec) so noisy network logs never stall receive threads.
+	constexpr uint32_t kMaxLogsPerSecond = 20;
+	uint64_t nowSec = steadyNowSec();
+	uint64_t prevSec = self->logWindowSec_.load(std::memory_order_relaxed);
+	if (nowSec != prevSec) {
+		if (self->logWindowSec_.compare_exchange_strong(prevSec, nowSec, std::memory_order_relaxed)) {
+			uint32_t suppressed = self->logSuppressedCount_.exchange(0, std::memory_order_relaxed);
+			self->logWindowCount_.store(0, std::memory_order_relaxed);
+			if (suppressed > 0) {
+				self->callbacks_.onLog("Limelog rate-limited: suppressed " +
+						       std::to_string(suppressed) + " messages in previous second");
+			}
+		}
+	}
+	uint32_t count = self->logWindowCount_.fetch_add(1, std::memory_order_relaxed);
+	if (count >= kMaxLogsPerSecond) {
+		self->logSuppressedCount_.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
 	char buf[1024] = {};
 	va_list args;
 	va_start(args, format);

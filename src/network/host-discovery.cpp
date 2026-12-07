@@ -40,7 +40,9 @@ namespace {
 
 constexpr const char *kServiceName = "_nvstream._tcp.local.";
 constexpr int kScanIntervalMs = 3000;
+constexpr int kStreamingScanIntervalMs = 30000;
 constexpr int kHostStaleMs = 15000;
+constexpr int kStreamingHostStaleMs = 45000;
 
 struct MdnsCandidate {
 	std::string ip;
@@ -191,6 +193,17 @@ void HostDiscovery::triggerImmediateScan()
 	scanRequested_.store(true);
 }
 
+void HostDiscovery::setStreamingActive(bool active)
+{
+	if (active) {
+		activeStreams_.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		int prev = activeStreams_.load(std::memory_order_relaxed);
+		while (prev > 0 && !activeStreams_.compare_exchange_weak(prev, prev - 1, std::memory_order_relaxed)) {
+		}
+	}
+}
+
 std::vector<DiscoveredHost> HostDiscovery::discoveredHosts() const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -233,8 +246,9 @@ void HostDiscovery::runLoop()
 	auto lastScan = std::chrono::steady_clock::now() - std::chrono::milliseconds(kScanIntervalMs);
 	while (running_.load(std::memory_order_relaxed)) {
 		auto now = std::chrono::steady_clock::now();
-		bool due = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastScan).count() >=
-			   kScanIntervalMs;
+		int intervalMs = (activeStreams_.load(std::memory_order_relaxed) > 0) ? kStreamingScanIntervalMs
+										      : kScanIntervalMs;
+		bool due = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastScan).count() >= intervalMs;
 		if (due || scanRequested_.exchange(false)) {
 			queryOnce();
 			lastScan = std::chrono::steady_clock::now();
@@ -358,10 +372,11 @@ void HostDiscovery::queryOnce()
 
 	// Evict hosts that stopped responding so offline status updates automatically
 	auto now = std::chrono::steady_clock::now();
+	int staleMs = (activeStreams_.load(std::memory_order_relaxed) > 0) ? kStreamingHostStaleMs : kHostStaleMs;
 	std::lock_guard<std::mutex> lock(mutex_);
 	for (auto it = hostsByUuid_.begin(); it != hostsByUuid_.end();) {
 		auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.lastSeen).count();
-		if (ageMs > kHostStaleMs) {
+		if (ageMs > staleMs) {
 			it = hostsByUuid_.erase(it);
 		} else {
 			++it;

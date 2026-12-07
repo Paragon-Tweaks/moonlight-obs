@@ -13,8 +13,10 @@
 #include "codec-backend-abi.hpp"
 #include "codec-types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace moonlight_obs {
@@ -43,6 +45,8 @@ public:
 	void setConvertCpuFallbackToBgra(bool bgra);
 	void setHdrActive(bool hdrActive);
 	void setPreferredAdapterIndex(int adapterIndex);
+	void setReservedSlotMask(uint32_t reservedMask);
+	void setObsFrameIntervalNs(uint64_t intervalNs);
 
 	int init(int videoFormat, int width, int height, int redrawRate);
 	void cleanup();
@@ -60,16 +64,19 @@ private:
 	static void onCpuFrameTrampoline(void *userData, const MlDecodedVideoFrame *frame);
 	static void onGpuFrameTrampoline(void *userData, const MlGpuSharedFrame *frame);
 
-	const MoonlightCodecBackendApi *api_ = nullptr;
-	MlVideoDecoder *handle_ = nullptr;
+	std::mutex initMutex_;
+	std::atomic<const MoonlightCodecBackendApi *> api_{nullptr};
+	std::atomic<MlVideoDecoder *> handle_{nullptr};
 
 	VideoFrameCallback cpuCb_;
 	GpuVideoFrameCallback gpuCb_;
 	bool preferHw_ = true;
-	bool zeroCopy_ = true;
+	std::atomic<bool> zeroCopy_{true};
 	bool convertBgra_ = true;
 	bool hdrActive_ = false;
 	int preferredAdapterIndex_ = -1;
+	std::atomic<uint32_t> reservedSlotMask_{0};
+	std::atomic<uint64_t> obsFrameIntervalNs_{0};
 };
 
 class AudioDecoderProxy {

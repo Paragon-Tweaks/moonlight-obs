@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -211,6 +212,36 @@ bool writeDpapiCredsFile(const std::filesystem::path &path, const SunshineCreden
 	return true;
 }
 
+struct PersistentWinHttpSession {
+	std::mutex mutex;
+	HINTERNET handle = nullptr;
+
+	HINTERNET get()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (!handle) {
+			handle = WinHttpOpen(L"MoonlightOBS-Sender/0.2.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+					     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		}
+		return handle;
+	}
+
+	~PersistentWinHttpSession()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (handle) {
+			WinHttpCloseHandle(handle);
+			handle = nullptr;
+		}
+	}
+};
+
+HINTERNET getSharedWinHttpSession()
+{
+	static PersistentWinHttpSession s_session;
+	return s_session.get();
+}
+
 struct LoopbackHttpResp {
 	bool connected = false;
 	int statusCode = 0;
@@ -222,17 +253,14 @@ LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, con
 				 const std::string &jsonBody, uint16_t port, int timeoutMs = 4000)
 {
 	LoopbackHttpResp resp;
-	HINTERNET hSession = WinHttpOpen(L"MoonlightOBS-Sender/0.2.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-					 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+	HINTERNET hSession = getSharedWinHttpSession();
 	if (!hSession) {
 		resp.error = "WinHttpOpen failed";
 		return resp;
 	}
-	WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
 	HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", port, 0);
 	if (!hConnect) {
-		WinHttpCloseHandle(hSession);
 		resp.error = "Failed to connect to local Sunshine";
 		return resp;
 	}
@@ -241,10 +269,11 @@ LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, con
 						WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
 	if (!hRequest) {
 		WinHttpCloseHandle(hConnect);
-		WinHttpCloseHandle(hSession);
 		resp.error = "WinHttpOpenRequest failed";
 		return resp;
 	}
+
+	WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
 	DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
 			 SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
@@ -295,7 +324,6 @@ LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, con
 
 	WinHttpCloseHandle(hRequest);
 	WinHttpCloseHandle(hConnect);
-	WinHttpCloseHandle(hSession);
 	return resp;
 }
 
@@ -384,12 +412,12 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 		cfg["encoder"] = "nvenc";
 		if (preset == TuningPreset::LowestDelay) {
 			cfg["nvenc_preset"] = "1";
-			cfg["nvenc_twopass"] = "quarter_res";
+			cfg["nvenc_twopass"] = "disabled";
 		} else if (gpu.tier == GpuTier::ModernHighEnd) {
-			cfg["nvenc_preset"] = "6";
+			cfg["nvenc_preset"] = "4";
 			cfg["nvenc_twopass"] = "quarter_res";
 		} else {
-			cfg["nvenc_preset"] = "5";
+			cfg["nvenc_preset"] = "3";
 			cfg["nvenc_twopass"] = "quarter_res";
 		}
 		// Keep CUDA/3D shaders 0% touched so gaming FPS stays completely unaffected
@@ -406,8 +434,6 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 		cfg["amd_enforce_hrd"] = "disabled";
 		if (preset == TuningPreset::LowestDelay) {
 			cfg["amd_quality"] = "speed";
-		} else if (gpu.tier == GpuTier::ModernHighEnd) {
-			cfg["amd_quality"] = "quality";
 		} else {
 			cfg["amd_quality"] = "balanced";
 		}
@@ -537,19 +563,17 @@ std::string SunshineApi::describeOptimalPreset(const GpuInfo &gpu, TuningPreset 
 {
 	if (gpu.vendor == GpuVendor::Nvidia) {
 		if (preset == TuningPreset::LowestDelay) {
-			return "NVENC P1 (fastest transfer delay, Spatial AQ off)";
+			return "NVENC P1 (fastest transfer delay, two-pass off, Spatial AQ off)";
 		}
 		return (gpu.tier == GpuTier::ModernHighEnd)
-			       ? "NVENC P6 (sharpest stream quality, Spatial AQ off)"
-			       : "NVENC P5 (sharp stream quality for single-encoder GPUs, Spatial AQ off)";
+			       ? "NVENC P4 (sharp stream quality, quarter-res two-pass, Spatial AQ off)"
+			       : "NVENC P3 (balanced quality for single-encoder GPUs, quarter-res two-pass, Spatial AQ off)";
 	}
 	if (gpu.vendor == GpuVendor::Amd) {
 		if (preset == TuningPreset::LowestDelay) {
 			return "AMD AMF Speed (fastest transfer delay, Pre-Analysis off)";
 		}
-		return (gpu.tier == GpuTier::ModernHighEnd)
-			       ? "AMD AMF Quality (sharpest stream quality, VBAQ on)"
-			       : "AMD AMF Balanced (sharp stream quality for single-encoder GPUs, Pre-Analysis off)";
+		return "AMD AMF Balanced (sharp stream quality, Pre-Analysis off, VBAQ on)";
 	}
 	if (gpu.vendor == GpuVendor::Intel) {
 		return (preset == TuningPreset::LowestDelay) ? "Intel QuickSync VeryFast (fastest transfer delay)"

@@ -120,6 +120,8 @@ int AudioDecoder::init(int /*audioConfiguration*/, const OPUS_MULTISTREAM_CONFIG
 
 	channelCount_ = opusConfig->channelCount;
 	sampleRate_ = opusConfig->sampleRate > 0 ? opusConfig->sampleRate : 48000;
+	samplesPerFrame_ = opusConfig->samplesPerFrame > 0 ? opusConfig->samplesPerFrame : 240;
+	silenceBuf_.assign(static_cast<size_t>(samplesPerFrame_), 0.0f);
 
 	codecCtx_->sample_rate = sampleRate_;
 	av_channel_layout_default(&codecCtx_->ch_layout, channelCount_);
@@ -154,11 +156,30 @@ void AudioDecoder::cleanup()
 	if (frame_) {
 		av_frame_free(&frame_);
 	}
+	silenceBuf_.clear();
 }
 
 void AudioDecoder::decodeAndPlaySample(const char *sampleData, int sampleLength)
 {
-	if (!enabled_ || !codecCtx_ || !audioCallback_ || !sampleData || sampleLength <= 0) {
+	if (!enabled_ || !codecCtx_ || !audioCallback_) {
+		return;
+	}
+
+	if (!sampleData || sampleLength <= 0) {
+		// Packet loss silence concealment: output one frame of zeros so A/V sync never drifts.
+		if (samplesPerFrame_ > 0 && !silenceBuf_.empty()) {
+			DecodedAudioFrame daf;
+			daf.frames = static_cast<uint32_t>(samplesPerFrame_);
+			daf.sampleRate = static_cast<uint32_t>(sampleRate_);
+			daf.channelCount = channelCount_;
+			daf.timestampNs = steadyNowNs();
+			int maxCh = daf.channelCount < 8 ? daf.channelCount : 8;
+			const auto *zeroBytes = reinterpret_cast<const uint8_t *>(silenceBuf_.data());
+			for (int ch = 0; ch < maxCh; ++ch) {
+				daf.planes[ch] = zeroBytes;
+			}
+			audioCallback_(daf);
+		}
 		return;
 	}
 
@@ -179,6 +200,10 @@ void AudioDecoder::decodeAndPlaySample(const char *sampleData, int sampleLength)
 
 	while (avcodec_receive_frame(codecCtx_, frame_) == 0) {
 		if (frame_->nb_samples > 0 && frame_->format == AV_SAMPLE_FMT_FLTP) {
+			if (frame_->nb_samples != samplesPerFrame_) {
+				samplesPerFrame_ = frame_->nb_samples;
+				silenceBuf_.assign(static_cast<size_t>(samplesPerFrame_), 0.0f);
+			}
 			DecodedAudioFrame daf;
 			daf.frames = static_cast<uint32_t>(frame_->nb_samples);
 			daf.sampleRate = static_cast<uint32_t>(frame_->sample_rate > 0 ? frame_->sample_rate

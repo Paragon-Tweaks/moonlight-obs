@@ -99,7 +99,7 @@ speaker_layout toObsSpeakerLayout(int channelCount)
 	}
 }
 
-void resolveObsCanvasDefaults(int &outW, int &outH, int &outFps)
+void resolveObsCanvasDefaults(int &outW, int &outH, int &outFps, int &outFpsX100, uint64_t &outIntervalNs)
 {
 	obs_video_info ovi = {};
 	if (obs_get_video_info(&ovi)) {
@@ -107,13 +107,21 @@ void resolveObsCanvasDefaults(int &outW, int &outH, int &outFps)
 		outH = ovi.base_height > 0 ? static_cast<int>(ovi.base_height) : 1080;
 		if (ovi.fps_den > 0 && ovi.fps_num > 0) {
 			outFps = static_cast<int>((ovi.fps_num + ovi.fps_den / 2) / ovi.fps_den);
+			outFpsX100 = static_cast<int>((static_cast<uint64_t>(ovi.fps_num) * 100ULL + ovi.fps_den / 2) /
+						      ovi.fps_den);
+			outIntervalNs = (1000000000ULL * static_cast<uint64_t>(ovi.fps_den)) /
+					static_cast<uint64_t>(ovi.fps_num);
 		} else {
 			outFps = 60;
+			outFpsX100 = 6000;
+			outIntervalNs = 16666667ULL;
 		}
 	} else {
 		outW = 1920;
 		outH = 1080;
 		outFps = 60;
+		outFpsX100 = 6000;
+		outIntervalNs = 16666667ULL;
 	}
 }
 
@@ -168,6 +176,8 @@ int detectObsD3D11AdapterIndex()
 class MoonlightSourceContext {
 public:
 	static constexpr uint32_t kGpuSlots = D3D11ZeroCopy::kSharedSlotCount;
+	static constexpr size_t kGpuFifoCapacity = 4;
+	static constexpr size_t kJitterWindowSize = 60;
 
 	MoonlightSourceContext(obs_data_t *settings, obs_source_t *source) : source_(source)
 	{
@@ -220,6 +230,7 @@ public:
 	{
 		StreamSettings cfg = parseSettings(settings);
 		cfg.preferredAdapterIndex = obsAdapterIndex_;
+		lowestLatencyUnbuffered_.store(cfg.lowestLatencyUnbuffered, std::memory_order_relaxed);
 		{
 			std::lock_guard<std::mutex> lock(appsMutex_);
 			selectedHostUuid_ = cfg.hostUuid;
@@ -262,8 +273,104 @@ public:
 		return space;
 	}
 
+	void videoTick(float /*seconds*/)
+	{
+		const uint64_t tickNs = os_gettime_ns();
+		const bool unbuffered = lowestLatencyUnbuffered_.load(std::memory_order_relaxed);
+		uint32_t maskToPublish = 0;
+		bool shouldPublishMask = false;
+
+		{
+			std::lock_guard<std::mutex> lock(frameMutex_);
+
+			// Estimate p95 inter-arrival jitter from rolling 60-sample circular window
+			uint64_t p95JitterNs = 0;
+			if (jitterCount_ > 0) {
+				uint64_t tmp[kJitterWindowSize];
+				std::memcpy(tmp, jitterSamplesNs_, jitterCount_ * sizeof(uint64_t));
+				size_t p95Idx = (jitterCount_ * 95) / 100;
+				if (p95Idx >= jitterCount_) {
+					p95Idx = jitterCount_ - 1;
+				}
+				std::nth_element(tmp, tmp + p95Idx, tmp + jitterCount_);
+				p95JitterNs = tmp[p95Idx];
+			}
+
+			constexpr uint64_t kMinSmoothDelayNs = 2000000ULL;  // 2 ms
+			constexpr uint64_t kMaxSmoothDelayNs = 20000000ULL; // 20 ms
+			constexpr uint64_t kMaxUnbufferedDelayNs = 2000000ULL;
+			uint64_t targetDelayNs = unbuffered
+							 ? std::min<uint64_t>(p95JitterNs, kMaxUnbufferedDelayNs)
+							 : std::clamp<uint64_t>(p95JitterNs, kMinSmoothDelayNs,
+										kMaxSmoothDelayNs);
+
+			// Slew smoothly so audio presentation timestamps remain monotonic and glitch-free
+			constexpr uint64_t kMaxStepUpNs = 500000ULL;   // +0.5 ms/tick
+			constexpr uint64_t kMaxStepDownNs = 200000ULL; // -0.2 ms/tick
+			if (targetDelayNs > currentAdaptiveDelayNs_) {
+				currentAdaptiveDelayNs_ +=
+					std::min<uint64_t>(targetDelayNs - currentAdaptiveDelayNs_, kMaxStepUpNs);
+			} else if (targetDelayNs < currentAdaptiveDelayNs_) {
+				currentAdaptiveDelayNs_ -=
+					std::min<uint64_t>(currentAdaptiveDelayNs_ - targetDelayNs, kMaxStepDownNs);
+			}
+			adaptiveDelayNs_.store(currentAdaptiveDelayNs_, std::memory_order_relaxed);
+
+			if (renderMode_ == RenderMode::GpuZeroCopy && gpuFifoCount_ > 0) {
+				uint64_t cutoffNs =
+					(tickNs > currentAdaptiveDelayNs_) ? (tickNs - currentAdaptiveDelayNs_) : 0;
+				size_t bestOffset = kGpuFifoCapacity;
+				for (size_t i = 0; i < gpuFifoCount_; ++i) {
+					const auto &entry = gpuFifo_[(gpuFifoHead_ + i) % kGpuFifoCapacity];
+					if (entry.arrivalNs <= cutoffNs) {
+						bestOffset = i;
+					}
+				}
+
+				if (bestOffset < gpuFifoCount_) {
+					// Latch newest eligible frame and drop older superseded FIFO frames
+					latchedGpuFrame_ = gpuFifo_[(gpuFifoHead_ + bestOffset) % kGpuFifoCapacity];
+					hasLatchedGpuFrame_ = true;
+					gpuFifoHead_ = (gpuFifoHead_ + bestOffset + 1) % kGpuFifoCapacity;
+					gpuFifoCount_ -= (bestOffset + 1);
+				} else if (!hasLatchedGpuFrame_) {
+					// Initial frame startup: latch newest immediately so video never blanks
+					size_t newestIdx = (gpuFifoHead_ + gpuFifoCount_ - 1) % kGpuFifoCapacity;
+					latchedGpuFrame_ = gpuFifo_[newestIdx];
+					hasLatchedGpuFrame_ = true;
+					gpuFifoHead_ = 0;
+					gpuFifoCount_ = 0;
+				} else if (gpuFifoCount_ >= kGpuFifoCapacity) {
+					// FIFO full: advance oldest frame so the queue never stalls or backs up
+					latchedGpuFrame_ = gpuFifo_[gpuFifoHead_];
+					hasLatchedGpuFrame_ = true;
+					gpuFifoHead_ = (gpuFifoHead_ + 1) % kGpuFifoCapacity;
+					gpuFifoCount_--;
+				}
+				maskToPublish = computeReservedSlotMaskLocked();
+				shouldPublishMask = true;
+			} else if (renderMode_ == RenderMode::CpuBgra && cpuFrameSeq_ != latchedCpuSeq_ &&
+				   !cpuBgraBuf_.empty()) {
+				latchedCpuBuf_.swap(cpuBgraBuf_);
+				latchedCpuW_ = cpuWidth_;
+				latchedCpuH_ = cpuHeight_;
+				latchedCpuSeq_ = cpuFrameSeq_;
+				hasLatchedCpuFrame_ = true;
+			}
+		}
+
+		if (shouldPublishMask) {
+			publishReservedSlotMask(maskToPublish);
+		}
+	}
+
 	void render()
 	{
+		if (resetZeroCopyFallback_.exchange(false, std::memory_order_relaxed)) {
+			sharedOpenFailures_ = 0;
+			zeroCopyFallbackTriggered_ = false;
+		}
+
 		RenderMode mode = RenderMode::None;
 		uint32_t gpuSlot = 0;
 		uint32_t gpuHandle = 0;
@@ -282,16 +389,22 @@ public:
 			}
 			mode = renderMode_;
 			if (mode == RenderMode::GpuZeroCopy) {
-				gpuSlot = gpuActiveSlot_;
-				gpuHandle = gpuSlotHandles_[gpuSlot];
-				gpuGen = gpuGeneration_;
-				gpuHdr = gpuHdrScrgb_;
+				if (!hasLatchedGpuFrame_) {
+					return;
+				}
+				gpuSlot = latchedGpuFrame_.slot;
+				gpuHandle = latchedGpuFrame_.handle;
+				gpuGen = latchedGpuFrame_.gen;
+				gpuHdr = latchedGpuFrame_.hdr;
 			} else if (mode == RenderMode::CpuBgra) {
-				cpuW = cpuWidth_;
-				cpuH = cpuHeight_;
-				cpuSeq = cpuFrameSeq_;
-				if (cpuSeq != uploadedCpuSeq_ && !cpuBgraBuf_.empty()) {
-					renderStagingBuf_.swap(cpuBgraBuf_);
+				if (!hasLatchedCpuFrame_) {
+					return;
+				}
+				cpuW = latchedCpuW_;
+				cpuH = latchedCpuH_;
+				cpuSeq = latchedCpuSeq_;
+				if (cpuSeq != uploadedCpuSeq_ && !latchedCpuBuf_.empty()) {
+					renderStagingBuf_.swap(latchedCpuBuf_);
 					needCpuUpload = true;
 				}
 			}
@@ -319,7 +432,23 @@ public:
 					obsSharedTex_[gpuSlot] = nullptr;
 				}
 				obsSharedTex_[gpuSlot] = gs_texture_open_shared(gpuHandle);
-				openedGpuHandles_[gpuSlot] = obsSharedTex_[gpuSlot] ? gpuHandle : 0;
+				if (obsSharedTex_[gpuSlot]) {
+					openedGpuHandles_[gpuSlot] = gpuHandle;
+					sharedOpenFailures_ = 0;
+				} else {
+					openedGpuHandles_[gpuSlot] = 0;
+					sharedOpenFailures_++;
+					if (sharedOpenFailures_ >= 3 && !zeroCopyFallbackTriggered_) {
+						zeroCopyFallbackTriggered_ = true;
+						obs_log(LOG_WARNING,
+							"D3D11 zero-copy gs_texture_open_shared failed %d consecutive times "
+							"(handle=0x%08X); disabling zero-copy and falling back to CPU frames.",
+							sharedOpenFailures_, gpuHandle);
+						if (supervisor_) {
+							supervisor_->setZeroCopyEnabled(false);
+						}
+					}
+				}
 			}
 
 			texToDraw = obsSharedTex_[gpuSlot];
@@ -479,8 +608,9 @@ public:
 		cfg.hostUuid = hostUuid ? hostUuid : "";
 		cfg.appId = static_cast<int>(obs_data_get_int(settings, kPropAppId));
 
-		int obsW = 1920, obsH = 1080, obsFps = 60;
-		resolveObsCanvasDefaults(obsW, obsH, obsFps);
+		int obsW = 1920, obsH = 1080, obsFps = 60, obsFpsX100 = 6000;
+		uint64_t obsIntervalNs = 16666667ULL;
+		resolveObsCanvasDefaults(obsW, obsH, obsFps, obsFpsX100, obsIntervalNs);
 
 		const char *resStr = obs_data_get_string(settings, kPropResolution);
 		std::string res = resStr ? resStr : kResMatchObs;
@@ -504,7 +634,14 @@ public:
 		cfg.height &= ~1;
 
 		int fpsVal = static_cast<int>(obs_data_get_int(settings, kPropFps));
-		cfg.fps = (fpsVal > 0) ? fpsVal : obsFps;
+		if (fpsVal > 0) {
+			cfg.fps = fpsVal;
+			cfg.fpsX100 = fpsVal * 100;
+		} else {
+			cfg.fps = obsFps;
+			cfg.fpsX100 = obsFpsX100;
+		}
+		cfg.obsFrameIntervalNs = obsIntervalNs;
 
 		int mbps = static_cast<int>(obs_data_get_int(settings, kPropBitrateMbps));
 		cfg.bitrateKbps = std::clamp(mbps, 5, 500) * 1000;
@@ -549,30 +686,110 @@ private:
 		cpuTexH_ = 0;
 	}
 
+	struct QueuedGpuFrame {
+		uint32_t slot = 0;
+		uint32_t handle = 0;
+		uint64_t gen = 0;
+		bool hdr = false;
+		uint64_t arrivalNs = 0;
+	};
+
+	uint32_t computeReservedSlotMaskLocked() const
+	{
+		uint32_t mask = 0;
+		if (hasLatchedGpuFrame_ && renderMode_ == RenderMode::GpuZeroCopy) {
+			mask |= (1u << (latchedGpuFrame_.slot % kGpuSlots));
+		}
+		for (size_t i = 0; i < gpuFifoCount_; ++i) {
+			const auto &entry = gpuFifo_[(gpuFifoHead_ + i) % kGpuFifoCapacity];
+			mask |= (1u << (entry.slot % kGpuSlots));
+		}
+		return mask;
+	}
+
+	void publishReservedSlotMask(uint32_t mask)
+	{
+		uint32_t prev = lastPublishedSlotMask_.exchange(mask, std::memory_order_acq_rel);
+		if (prev != mask && supervisor_) {
+			supervisor_->setReservedSlotMask(mask);
+		}
+	}
+
 	void clearVideoFrame()
 	{
-		std::lock_guard<std::mutex> lock(frameMutex_);
-		hasFrame_ = false;
-		for (uint32_t i = 0; i < kGpuSlots; ++i) {
-			gpuSlotHandles_[i] = 0;
+		{
+			std::lock_guard<std::mutex> lock(frameMutex_);
+			hasFrame_ = false;
+			gpuFifoHead_ = 0;
+			gpuFifoCount_ = 0;
+			hasLatchedGpuFrame_ = false;
+			lastGpuGen_ = 0;
+			hasLatchedCpuFrame_ = false;
+			lastGpuArrivalNs_ = 0;
+			emaIntervalNs_ = 0;
+			jitterWriteIdx_ = 0;
+			jitterCount_ = 0;
 		}
+		resetZeroCopyFallback_.store(true, std::memory_order_relaxed);
+		publishReservedSlotMask(0);
 	}
 
 	void handleGpuVideoFrame(const GpuSharedFrame &gf)
 	{
+		const uint64_t arrivalNs = os_gettime_ns();
 		bool firstGpuFrame = false;
+		uint32_t maskToPublish = 0;
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
 			firstGpuFrame = !loggedActivePipeline_;
 			loggedActivePipeline_ = true;
-			uint32_t slot = gf.slotIndex % kGpuSlots;
-			gpuSlotHandles_[slot] = gf.sharedHandle;
-			gpuActiveSlot_ = slot;
-			gpuGeneration_ = gf.generation;
-			gpuHdrScrgb_ = gf.hdrScrgb;
+
+			if (lastGpuGen_ != 0 && gf.generation != lastGpuGen_) {
+				gpuFifoHead_ = 0;
+				gpuFifoCount_ = 0;
+				hasLatchedGpuFrame_ = false;
+			}
+			lastGpuGen_ = gf.generation;
+
+			if (lastGpuArrivalNs_ > 0 && arrivalNs > lastGpuArrivalNs_) {
+				uint64_t deltaNs = arrivalNs - lastGpuArrivalNs_;
+				// Ignore idle desktop pauses (>100ms) and burst duplicates (<0.5ms)
+				if (deltaNs >= 500000ULL && deltaNs <= 100000000ULL) {
+					if (emaIntervalNs_ == 0) {
+						emaIntervalNs_ = deltaNs;
+					} else {
+						emaIntervalNs_ = (emaIntervalNs_ * 15ULL + deltaNs) / 16ULL;
+					}
+					uint64_t jitterNs = (deltaNs > emaIntervalNs_) ? (deltaNs - emaIntervalNs_)
+										       : (emaIntervalNs_ - deltaNs);
+					jitterSamplesNs_[jitterWriteIdx_] = jitterNs;
+					jitterWriteIdx_ = (jitterWriteIdx_ + 1) % kJitterWindowSize;
+					if (jitterCount_ < kJitterWindowSize) {
+						jitterCount_++;
+					}
+				}
+			}
+			lastGpuArrivalNs_ = arrivalNs;
+
+			QueuedGpuFrame qf;
+			qf.slot = gf.slotIndex % kGpuSlots;
+			qf.handle = gf.sharedHandle;
+			qf.gen = gf.generation;
+			qf.hdr = gf.hdrScrgb;
+			qf.arrivalNs = arrivalNs;
+
+			if (gpuFifoCount_ == kGpuFifoCapacity) {
+				gpuFifoHead_ = (gpuFifoHead_ + 1) % kGpuFifoCapacity;
+				gpuFifoCount_--;
+			}
+			gpuFifo_[(gpuFifoHead_ + gpuFifoCount_) % kGpuFifoCapacity] = qf;
+			gpuFifoCount_++;
+
 			renderMode_ = RenderMode::GpuZeroCopy;
 			hasFrame_ = true;
+			maskToPublish = computeReservedSlotMaskLocked();
 		}
+		publishReservedSlotMask(maskToPublish);
 		frameWidth_.store(gf.width, std::memory_order_relaxed);
 		frameHeight_.store(gf.height, std::memory_order_relaxed);
 		isHdrScrgb_.store(gf.hdrScrgb, std::memory_order_relaxed);
@@ -588,31 +805,43 @@ private:
 			return;
 		}
 
+		// Copy into dedicated decode-side back buffer OUTSIDE frameMutex_ so OBS graphics thread never blocks!
 		const size_t rowBytes = static_cast<size_t>(dvf.width) * 4;
 		const size_t totalBytes = rowBytes * dvf.height;
-		bool firstCpuFrame = false;
+		if (cpuBackBuf_.size() != totalBytes) {
+			cpuBackBuf_.resize(totalBytes);
+		}
+		const uint32_t srcStride = dvf.linesize[0];
+		if (srcStride == rowBytes) {
+			std::memcpy(cpuBackBuf_.data(), dvf.data[0], totalBytes);
+		} else {
+			for (uint32_t y = 0; y < dvf.height; ++y) {
+				std::memcpy(cpuBackBuf_.data() + y * rowBytes,
+					    dvf.data[0] + static_cast<size_t>(y) * srcStride, rowBytes);
+			}
+		}
 
+		bool firstCpuFrame = false;
+		bool clearGpuMask = false;
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
 			firstCpuFrame = !loggedActivePipeline_;
 			loggedActivePipeline_ = true;
-			if (cpuBgraBuf_.size() != totalBytes) {
-				cpuBgraBuf_.resize(totalBytes);
-			}
-			const uint32_t srcStride = dvf.linesize[0];
-			if (srcStride == rowBytes) {
-				std::memcpy(cpuBgraBuf_.data(), dvf.data[0], totalBytes);
-			} else {
-				for (uint32_t y = 0; y < dvf.height; ++y) {
-					std::memcpy(cpuBgraBuf_.data() + y * rowBytes,
-						    dvf.data[0] + static_cast<size_t>(y) * srcStride, rowBytes);
-				}
-			}
+			cpuBgraBuf_.swap(cpuBackBuf_);
 			cpuWidth_ = dvf.width;
 			cpuHeight_ = dvf.height;
 			cpuFrameSeq_++;
+			if (renderMode_ != RenderMode::CpuBgra) {
+				gpuFifoHead_ = 0;
+				gpuFifoCount_ = 0;
+				hasLatchedGpuFrame_ = false;
+				clearGpuMask = true;
+			}
 			renderMode_ = RenderMode::CpuBgra;
 			hasFrame_ = true;
+		}
+		if (clearGpuMask) {
+			publishReservedSlotMask(0);
 		}
 		frameWidth_.store(dvf.width, std::memory_order_relaxed);
 		frameHeight_.store(dvf.height, std::memory_order_relaxed);
@@ -629,7 +858,13 @@ private:
 		audio.samples_per_sec = daf.sampleRate;
 		audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
 		audio.speakers = toObsSpeakerLayout(daf.channelCount);
-		audio.timestamp = os_gettime_ns();
+		// Delay audio presentation timestamp by the same adaptive pacing delay applied to video frames
+		uint64_t ts = os_gettime_ns() + adaptiveDelayNs_.load(std::memory_order_relaxed);
+		if (ts <= lastAudioTimestampNs_) {
+			ts = lastAudioTimestampNs_ + 1;
+		}
+		lastAudioTimestampNs_ = ts;
+		audio.timestamp = ts;
 
 		int planes = std::min(daf.channelCount, MAX_AV_PLANES);
 		for (int i = 0; i < planes; ++i) {
@@ -644,29 +879,54 @@ private:
 	int obsAdapterIndex_ = -1;
 	std::unique_ptr<SessionSupervisor> supervisor_;
 
-	// Shared state between decode thread and OBS graphics thread
+	// Shared state between decode thread and OBS video/graphics thread
 	mutable std::mutex frameMutex_;
 	bool hasFrame_ = false;
 	bool loggedActivePipeline_ = false;
 	RenderMode renderMode_ = RenderMode::None;
-	uint32_t gpuSlotHandles_[kGpuSlots] = {};
-	uint32_t gpuActiveSlot_ = 0;
-	uint64_t gpuGeneration_ = 0;
-	bool gpuHdrScrgb_ = false;
 
+	QueuedGpuFrame gpuFifo_[kGpuFifoCapacity] = {};
+	size_t gpuFifoHead_ = 0;
+	size_t gpuFifoCount_ = 0;
+	QueuedGpuFrame latchedGpuFrame_ = {};
+	bool hasLatchedGpuFrame_ = false;
+	uint64_t lastGpuGen_ = 0;
+
+	uint64_t jitterSamplesNs_[kJitterWindowSize] = {};
+	size_t jitterWriteIdx_ = 0;
+	size_t jitterCount_ = 0;
+	uint64_t lastGpuArrivalNs_ = 0;
+	uint64_t emaIntervalNs_ = 0;
+	uint64_t currentAdaptiveDelayNs_ = 2000000ULL;
+	std::atomic<uint64_t> adaptiveDelayNs_{2000000ULL};
+	std::atomic<bool> lowestLatencyUnbuffered_{false};
+	std::atomic<uint32_t> lastPublishedSlotMask_{0};
+	uint64_t lastAudioTimestampNs_ = 0;
+
+	// Decode-thread-only staging buffer swapped O(1) into cpuBgraBuf_ under frameMutex_
+	std::vector<uint8_t> cpuBackBuf_;
 	std::vector<uint8_t> cpuBgraBuf_;
 	uint32_t cpuWidth_ = 0;
 	uint32_t cpuHeight_ = 0;
 	uint64_t cpuFrameSeq_ = 0;
 
+	std::vector<uint8_t> latchedCpuBuf_;
+	uint32_t latchedCpuW_ = 0;
+	uint32_t latchedCpuH_ = 0;
+	uint64_t latchedCpuSeq_ = 0;
+	bool hasLatchedCpuFrame_ = false;
+
 	std::atomic<uint32_t> frameWidth_{0};
 	std::atomic<uint32_t> frameHeight_{0};
 	std::atomic<bool> isHdrScrgb_{false};
+	std::atomic<bool> resetZeroCopyFallback_{false};
 
 	// Owned exclusively by OBS graphics thread
 	gs_texture_t *obsSharedTex_[kGpuSlots] = {};
 	uint32_t openedGpuHandles_[kGpuSlots] = {};
 	uint64_t openedGpuGen_ = 0;
+	int sharedOpenFailures_ = 0;
+	bool zeroCopyFallbackTriggered_ = false;
 
 	gs_texture_t *cpuTex_ = nullptr;
 	uint32_t cpuTexW_ = 0;
@@ -881,6 +1141,14 @@ uint32_t moonlight_source_height(void *data)
 	return ctx ? ctx->height() : 0;
 }
 
+void moonlight_source_video_tick(void *data, float seconds)
+{
+	auto *ctx = static_cast<MoonlightSourceContext *>(data);
+	if (ctx) {
+		ctx->videoTick(seconds);
+	}
+}
+
 void moonlight_source_render(void *data, gs_effect_t * /*effect*/)
 {
 	auto *ctx = static_cast<MoonlightSourceContext *>(data);
@@ -916,7 +1184,7 @@ void moonlight_source_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, kPropAudioChannels, static_cast<int>(AudioMode::Stereo));
 	obs_data_set_default_bool(settings, kPropLocalAudio, true);
 
-	obs_data_set_default_int(settings, kPropLatencyMode, 0);
+	obs_data_set_default_int(settings, kPropLatencyMode, 1);
 	obs_data_set_default_int(settings, kPropHiddenBehavior, static_cast<int>(HiddenBehavior::KeepActive));
 	obs_data_set_default_int(settings, kPropDisconnectPolicy,
 				 static_cast<int>(DisconnectPolicy::KeepHostAppRunning));
@@ -1036,6 +1304,12 @@ obs_properties_t *moonlight_source_properties(void *data)
 
 	// Connection & Reliability Group
 	obs_properties_t *connGroup = obs_properties_create();
+	obs_property_t *latProp =
+		obs_properties_add_list(connGroup, kPropLatencyMode, obs_module_text("Prop.LatencyMode"),
+					OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(latProp, obs_module_text("Prop.LatencySmooth"), 1);
+	obs_property_list_add_int(latProp, obs_module_text("Prop.LatencyLowest"), 0);
+
 	obs_property_t *hidProp =
 		obs_properties_add_list(connGroup, kPropHiddenBehavior, obs_module_text("Prop.HiddenBehavior"),
 					OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1093,6 +1367,7 @@ void registerMoonlightSource()
 	info.update = moonlight_source_update;
 	info.get_width = moonlight_source_width;
 	info.get_height = moonlight_source_height;
+	info.video_tick = moonlight_source_video_tick;
 	info.video_render = moonlight_source_render;
 	info.video_get_color_space = moonlight_source_get_color_space;
 	info.get_defaults = moonlight_source_defaults;

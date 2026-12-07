@@ -160,41 +160,65 @@ VideoDecoderProxy::VideoDecoderProxy() = default;
 
 VideoDecoderProxy::~VideoDecoderProxy()
 {
-	if (api_ && handle_) {
-		api_->videoDestroy(handle_);
-		handle_ = nullptr;
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.exchange(nullptr, std::memory_order_acq_rel);
+	if (api && h) {
+		api->videoDestroy(h);
 	}
 }
 
 bool VideoDecoderProxy::ensureHandle()
 {
-	if (handle_) {
+	if (handle_.load(std::memory_order_acquire) != nullptr) {
 		return true;
 	}
-	api_ = CodecBackendLoader::getApi();
-	if (!api_ || !api_->videoCreate) {
+	std::lock_guard<std::mutex> lock(initMutex_);
+	if (handle_.load(std::memory_order_relaxed) != nullptr) {
+		return true;
+	}
+	const MoonlightCodecBackendApi *api = CodecBackendLoader::getApi();
+	if (!api || !api->videoCreate) {
 		return false;
 	}
-	handle_ = api_->videoCreate();
-	if (!handle_) {
+	MlVideoDecoder *h = api->videoCreate();
+	if (!h) {
 		return false;
 	}
-	api_->videoSetPreferHardware(handle_, preferHw_ ? 1 : 0);
-	api_->videoSetZeroCopyEnabled(handle_, zeroCopy_ ? 1 : 0);
-	api_->videoSetConvertCpuFallbackToBgra(handle_, convertBgra_ ? 1 : 0);
-	api_->videoSetHdrActive(handle_, hdrActive_ ? 1 : 0);
-	api_->videoSetPreferredAdapterIndex(handle_, preferredAdapterIndex_);
-	pushCallbacks();
+	api->videoSetPreferHardware(h, preferHw_ ? 1 : 0);
+	api->videoSetZeroCopyEnabled(h, zeroCopy_.load(std::memory_order_acquire) ? 1 : 0);
+	api->videoSetConvertCpuFallbackToBgra(h, convertBgra_ ? 1 : 0);
+	api->videoSetHdrActive(h, hdrActive_ ? 1 : 0);
+	api->videoSetPreferredAdapterIndex(h, preferredAdapterIndex_);
+	if (api->videoSetReservedSlotMask) {
+		api->videoSetReservedSlotMask(h, reservedSlotMask_.load(std::memory_order_acquire));
+	}
+	if (api->videoSetObsFrameIntervalNs) {
+		api->videoSetObsFrameIntervalNs(h, obsFrameIntervalNs_.load(std::memory_order_acquire));
+	}
+	api->videoSetCallbacks(h, cpuCb_ ? &VideoDecoderProxy::onCpuFrameTrampoline : nullptr,
+			       gpuCb_ ? &VideoDecoderProxy::onGpuFrameTrampoline : nullptr, this);
+	api_.store(api, std::memory_order_release);
+	handle_.store(h, std::memory_order_release);
+	// Re-push atomic runtime fields once handle is visible in case a writer raced with init.
+	api->videoSetZeroCopyEnabled(h, zeroCopy_.load(std::memory_order_acquire) ? 1 : 0);
+	if (api->videoSetReservedSlotMask) {
+		api->videoSetReservedSlotMask(h, reservedSlotMask_.load(std::memory_order_acquire));
+	}
+	if (api->videoSetObsFrameIntervalNs) {
+		api->videoSetObsFrameIntervalNs(h, obsFrameIntervalNs_.load(std::memory_order_acquire));
+	}
 	return true;
 }
 
 void VideoDecoderProxy::pushCallbacks()
 {
-	if (!api_ || !handle_) {
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (!api || !h) {
 		return;
 	}
-	api_->videoSetCallbacks(handle_, cpuCb_ ? &VideoDecoderProxy::onCpuFrameTrampoline : nullptr,
-				gpuCb_ ? &VideoDecoderProxy::onGpuFrameTrampoline : nullptr, this);
+	api->videoSetCallbacks(h, cpuCb_ ? &VideoDecoderProxy::onCpuFrameTrampoline : nullptr,
+			       gpuCb_ ? &VideoDecoderProxy::onGpuFrameTrampoline : nullptr, this);
 }
 
 void VideoDecoderProxy::onCpuFrameTrampoline(void *userData, const MlDecodedVideoFrame *frame)
@@ -250,40 +274,70 @@ void VideoDecoderProxy::setGpuFrameCallback(GpuVideoFrameCallback cb)
 void VideoDecoderProxy::setPreferHardware(bool preferHw)
 {
 	preferHw_ = preferHw;
-	if (api_ && handle_) {
-		api_->videoSetPreferHardware(handle_, preferHw ? 1 : 0);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h) {
+		api->videoSetPreferHardware(h, preferHw ? 1 : 0);
 	}
 }
 
 void VideoDecoderProxy::setZeroCopyEnabled(bool enabled)
 {
-	zeroCopy_ = enabled;
-	if (api_ && handle_) {
-		api_->videoSetZeroCopyEnabled(handle_, enabled ? 1 : 0);
+	zeroCopy_.store(enabled, std::memory_order_release);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h) {
+		api->videoSetZeroCopyEnabled(h, enabled ? 1 : 0);
 	}
 }
 
 void VideoDecoderProxy::setConvertCpuFallbackToBgra(bool bgra)
 {
 	convertBgra_ = bgra;
-	if (api_ && handle_) {
-		api_->videoSetConvertCpuFallbackToBgra(handle_, bgra ? 1 : 0);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h) {
+		api->videoSetConvertCpuFallbackToBgra(h, bgra ? 1 : 0);
 	}
 }
 
 void VideoDecoderProxy::setHdrActive(bool hdrActive)
 {
 	hdrActive_ = hdrActive;
-	if (api_ && handle_) {
-		api_->videoSetHdrActive(handle_, hdrActive ? 1 : 0);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h) {
+		api->videoSetHdrActive(h, hdrActive ? 1 : 0);
 	}
 }
 
 void VideoDecoderProxy::setPreferredAdapterIndex(int adapterIndex)
 {
 	preferredAdapterIndex_ = adapterIndex;
-	if (api_ && handle_) {
-		api_->videoSetPreferredAdapterIndex(handle_, adapterIndex);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h) {
+		api->videoSetPreferredAdapterIndex(h, adapterIndex);
+	}
+}
+
+void VideoDecoderProxy::setReservedSlotMask(uint32_t reservedMask)
+{
+	reservedSlotMask_.store(reservedMask, std::memory_order_release);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h && api->videoSetReservedSlotMask) {
+		api->videoSetReservedSlotMask(h, reservedMask);
+	}
+}
+
+void VideoDecoderProxy::setObsFrameIntervalNs(uint64_t intervalNs)
+{
+	obsFrameIntervalNs_.store(intervalNs, std::memory_order_release);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h && api->videoSetObsFrameIntervalNs) {
+		api->videoSetObsFrameIntervalNs(h, intervalNs);
 	}
 }
 
@@ -292,42 +346,52 @@ int VideoDecoderProxy::init(int videoFormat, int width, int height, int redrawRa
 	if (!ensureHandle()) {
 		return -1;
 	}
-	return api_->videoInit(handle_, videoFormat, width, height, redrawRate);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	return api->videoInit(h, videoFormat, width, height, redrawRate);
 }
 
 void VideoDecoderProxy::cleanup()
 {
-	if (api_ && handle_) {
-		api_->videoCleanup(handle_);
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (api && h) {
+		api->videoCleanup(h);
 	}
 }
 
 int VideoDecoderProxy::submitDecodeUnit(PDECODE_UNIT decodeUnit)
 {
-	if (!api_ || !handle_) {
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (!api || !h) {
 		return DR_NEED_IDR;
 	}
-	return api_->videoSubmitDecodeUnit(handle_, decodeUnit);
+	return api->videoSubmitDecodeUnit(h, decodeUnit);
 }
 
 int VideoDecoderProxy::decodeRawPacket(const uint8_t *data, size_t size, bool isIdr, bool hdrActive, uint8_t colorspace,
 				       uint64_t timestampNs, double hostEncodeMs, double netReassemblyMs)
 {
-	if (!api_ || !handle_) {
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (!api || !h) {
 		return DR_NEED_IDR;
 	}
-	return api_->videoDecodeRawPacket(handle_, data, size, isIdr ? 1 : 0, hdrActive ? 1 : 0, colorspace,
-					  timestampNs, hostEncodeMs, netReassemblyMs);
+	return api->videoDecodeRawPacket(h, data, size, isIdr ? 1 : 0, hdrActive ? 1 : 0, colorspace, timestampNs,
+					 hostEncodeMs, netReassemblyMs);
 }
 
 VideoDecoderStats VideoDecoderProxy::stats() const
 {
 	VideoDecoderStats out;
-	if (!api_ || !handle_) {
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (!api || !h) {
 		return out;
 	}
 	MlVideoDecoderStats c = {};
-	api_->videoGetStats(handle_, &c);
+	api->videoGetStats(h, &c);
 	out.framesReceived = c.framesReceived;
 	out.framesDecoded = c.framesDecoded;
 	out.idrRequests = c.idrRequests;
@@ -348,10 +412,12 @@ VideoDecoderStats VideoDecoderProxy::stats() const
 
 uint64_t VideoDecoderProxy::lastFrameTimeMs() const
 {
-	if (!api_ || !handle_) {
+	const auto *api = api_.load(std::memory_order_acquire);
+	auto *h = handle_.load(std::memory_order_acquire);
+	if (!api || !h) {
 		return 0;
 	}
-	return api_->videoLastFrameTimeMs(handle_);
+	return api->videoLastFrameTimeMs(h);
 }
 
 // --- AudioDecoderProxy ---
