@@ -19,7 +19,7 @@ permissions:
 jobs:
   build-windows:
     name: Windows x64 (Build, Test, Package)
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     steps:
       - name: Checkout repository (with submodules)

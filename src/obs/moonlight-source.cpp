@@ -285,7 +285,7 @@ public:
 		gs_eparam_t *const imageParam = gs_effect_get_param_by_name(opaqueEffect, "image");
 
 		if (drawAsHdrScrgb) {
-			// Linear scRGB RGBA16F HDR10 texture — matches OBS win-capture HDR rendering & auto tone-mapping
+			// Linear scRGB RGBA16F HDR10 texture: matches OBS win-capture HDR rendering and auto tone-mapping
 			gs_enable_framebuffer_srgb(true);
 			const char *techName = "Draw";
 			float multiplier = 1.0f;

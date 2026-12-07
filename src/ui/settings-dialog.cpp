@@ -91,7 +91,7 @@ bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &
 
 SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 {
-	setWindowTitle("Moonlight OBS Settings — Host Management");
+	setWindowTitle("Moonlight OBS Settings");
 	setMinimumSize(720, 560);
 
 	auto *root = new QVBoxLayout(this);
@@ -160,7 +160,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	discLayout->addLayout(manualRow);
 
 	discoveredTable_ = new QTableWidget(0, 3, discGroup);
-	discoveredTable_->setHorizontalHeaderLabels({"Discovered PC (mDNS)", "Address", "State"});
+	discoveredTable_->setHorizontalHeaderLabels({"Discovered PC (Local Network)", "Address", "State"});
 	configureTable(discoveredTable_);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
@@ -268,7 +268,7 @@ void SettingsDialog::refreshTables()
 		auto *addrItem = new QTableWidgetItem(
 			QString("%1:%2").arg(QString::fromStdString(displayIp)).arg(h.httpPort));
 
-		QString statusStr = live ? (live->paired ? "Online (Paired)" : "Online (Needs Re-pair)") : "Not seen on mDNS";
+		QString statusStr = live ? (live->paired ? "Online (Paired)" : "Online (Needs Re-pair)") : "Not found on network";
 		auto *statusItem = new QTableWidgetItem(statusStr);
 		auto *macItem = new QTableWidgetItem(QString::fromStdString(h.macAddress));
 
@@ -418,15 +418,13 @@ void SettingsDialog::onTestSelectedClicked()
 			msg = QString("Connection failed to %1: %2")
 				      .arg(QString::fromStdString(targetIp), QString::fromStdString(res.errorMessage));
 		} else if (!info.paired) {
-			msg = QString("%1 is reachable, but rejected our certificate (unpaired). Click Pair by IP to re-pair.")
+			msg = QString("%1 is online, but needs to be re-paired. Click Pair by IP to pair again.")
 				      .arg(QString::fromStdString(info.hostname));
 		} else {
-			msg = QString("OK! Connected to %1 (%2) — %3 app(s) available, HTTPS port %4, codecs mask 0x%5.")
+			msg = QString("Connected to %1 (%2). Found %3 app(s) ready to stream.")
 				      .arg(QString::fromStdString(info.hostname))
 				      .arg(QString::fromStdString(targetIp))
-				      .arg(gotApps ? static_cast<int>(apps.size()) : 0)
-				      .arg(info.httpsPort)
-				      .arg(QString::number(info.serverCodecModeSupport, 16));
+				      .arg(gotApps ? static_cast<int>(apps.size()) : 0);
 		}
 		if (!guard) {
 			return;
@@ -475,7 +473,7 @@ void SettingsDialog::onRemoveSelectedClicked()
 void SettingsDialog::onScanNowClicked()
 {
 	HostDiscovery::instance().triggerImmediateScan();
-	statusBanner_->setText("Scanning LAN via mDNS (_nvstream._tcp.local.)...");
+	statusBanner_->setText("Scanning your local network for Gaming PCs...");
 }
 
 void SettingsDialog::onClientNameEdited()

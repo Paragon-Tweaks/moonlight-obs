@@ -46,7 +46,7 @@ using namespace moonlight_obs;
 #define CHECK(cond, msg)                                                                        \
 	do {                                                                                    \
 		if (!(cond)) {                                                                  \
-			std::cerr << "[FAIL] " << __FUNCTION__ << ":" << __LINE__ << " — " << (msg) \
+			std::cerr << "[FAIL] " << __FUNCTION__ << ":" << __LINE__ << " - " << (msg) \
 				  << std::endl;                                                 \
 			return false;                                                           \
 		}                                                                               \

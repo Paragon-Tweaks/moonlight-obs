@@ -39,7 +39,7 @@ MODULE_EXPORT const char *obs_module_name(void)
 
 MODULE_EXPORT const char *obs_module_description(void)
 {
-	return "Native zero-window, zero-copy D3D11 Moonlight / Sunshine / Apollo video & audio source plugin for OBS Studio, by Paragon Tweaks.";
+	return "Native low-latency Moonlight / Sunshine / Apollo video and audio source plugin for OBS Studio, by Paragon Tweaks.";
 }
 
 namespace {

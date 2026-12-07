@@ -43,7 +43,7 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	  release_(release),
 	  fromStartupPopup_(fromStartupPopup)
 {
-	setWindowTitle("Moonlight OBS — Update Available");
+	setWindowTitle("Moonlight OBS Update Available");
 	setModal(true);
 	setMinimumSize(520, 380);
 
@@ -224,7 +224,7 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 	}
 
 	progressBar_->setValue(100);
-	statusLabel_->setText("Installer downloaded! Launching setup — please close OBS Studio when prompted.");
+	statusLabel_->setText("Installer downloaded! Launching setup. Please close OBS Studio when prompted.");
 
 #ifdef _WIN32
 	std::wstring wPath = QString::fromStdString(savedPath).toStdWString();

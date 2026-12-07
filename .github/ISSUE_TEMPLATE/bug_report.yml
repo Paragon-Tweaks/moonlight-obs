@@ -56,9 +56,9 @@ body:
       label: Moonlight Source Settings & Telemetry
       description: Resolution, FPS, Codec (H.264 / HEVC / AV1), HDR/4:4:4, and the status line from the source properties.
       placeholder: |
-        - Resolution/FPS: 2560x1440 @ 60 fps
-        - Codec: AV1, Hardware Decoding ON
-        - Status line: Connected — AV1 2560x1440 @ 60 fps [D3D11VA Zero-Copy] | ...
+        - Resolution/FPS: 2560x1440 @ 60 FPS
+        - Codec: AV1, GPU Hardware Decoding ON
+        - Status line: Connected: 2560x1440 @ 60 FPS (AV1, GPU Direct) | ...
     validations:
       required: true
   - type: textarea

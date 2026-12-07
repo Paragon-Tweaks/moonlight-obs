@@ -155,20 +155,25 @@ StatusSnapshot SessionSupervisor::status() const
 		snap.connectionPoor = connectionPoor_.load(std::memory_order_relaxed);
 		const auto &vs = snap.videoStats;
 		char detail[320] = {};
+		const char *decodeLabel = "CPU";
+		if (vs.hwDeviceName.find("Zero-Copy") != std::string::npos) {
+			decodeLabel = "GPU Direct";
+		} else if (!vs.hwDeviceName.empty() && vs.hwDeviceName != "Software") {
+			decodeLabel = "GPU";
+		}
 		double oneWayNetMs = (vs.rttMs / 2.0) + vs.avgNetReassemblyMs;
 		if (vs.avgHostEncodeMs > 0.0) {
 			double totalMs = vs.avgHostEncodeMs + oneWayNetMs + vs.avgDecodeMs;
 			std::snprintf(detail, sizeof(detail),
-				      "Connected — %s %ux%u @ %.0f fps [%s] | ~%.1f ms total (host %.1f ms, net %.1f ms, dec %.1f ms, RTT %u ms)%s",
-				      vs.codecName.c_str(), vs.width, vs.height, vs.fps, vs.hwDeviceName.c_str(),
-				      totalMs, vs.avgHostEncodeMs, oneWayNetMs, vs.avgDecodeMs, vs.rttMs,
-				      snap.connectionPoor ? " [Poor Network]" : "");
+				      "Connected: %ux%u @ %.0f FPS (%s, %s) | %.1f ms delay (Encode: %.1f ms, Network: %.1f ms, Decode: %.1f ms, Ping: %u ms)%s",
+				      vs.width, vs.height, vs.fps, vs.codecName.c_str(), decodeLabel, totalMs,
+				      vs.avgHostEncodeMs, oneWayNetMs, vs.avgDecodeMs, vs.rttMs,
+				      snap.connectionPoor ? " [Slow Network]" : "");
 		} else {
 			std::snprintf(detail, sizeof(detail),
-				      "Connected — %s %ux%u @ %.0f fps [%s] | net %.1f ms, dec %.1f ms, RTT %u ms%s",
-				      vs.codecName.c_str(), vs.width, vs.height, vs.fps, vs.hwDeviceName.c_str(),
-				      oneWayNetMs, vs.avgDecodeMs, vs.rttMs,
-				      snap.connectionPoor ? " [Poor Network]" : "");
+				      "Connected: %ux%u @ %.0f FPS (%s, %s) | Network: %.1f ms, Decode: %.1f ms, Ping: %u ms%s",
+				      vs.width, vs.height, vs.fps, vs.codecName.c_str(), decodeLabel, oneWayNetMs,
+				      vs.avgDecodeMs, vs.rttMs, snap.connectionPoor ? " [Slow Network]" : "");
 		}
 		snap.message = detail;
 	}
@@ -264,7 +269,7 @@ void SessionSupervisor::runLoop()
 					callbacks_.onClearVideoFrame();
 				}
 				setStatus(ConnectionState::Disconnected,
-					  cfg.hostUuid.empty() ? "No host PC selected — pair a host in Settings"
+					  cfg.hostUuid.empty() ? "No host PC selected. Pair a PC in Tools -> Moonlight Settings."
 							       : "Paused (source hidden)");
 				lock.lock();
 				cv_.wait(lock, [this]() {
@@ -288,7 +293,7 @@ void SessionSupervisor::runLoop()
 		auto hostOpt = PluginConfig::instance().findHostByUuid(cfg.hostUuid);
 		if (!hostOpt || !hostOpt->isPaired()) {
 			setStatus(ConnectionState::AuthError,
-				  "Host PC is not paired — open Tools -> Moonlight Settings to pair");
+				  "Host PC is not paired. Open Tools -> Moonlight Settings to pair.");
 			waitInterruptibleMs(3000);
 			continue;
 		}
@@ -358,8 +363,8 @@ void SessionSupervisor::runLoop()
 		if (!reached) {
 			HostDiscovery::instance().triggerImmediateScan();
 			setStatus(ConnectionState::ReconnectWait,
-				  host.name + " offline (" +
-					  (probeError.empty() ? "unreachable" : probeError) + ") — retrying in " +
+				  host.name + " is offline (" +
+					  (probeError.empty() ? "unreachable" : probeError) + "). Retrying in " +
 					  std::to_string(backoffMs / 1000) + "s...");
 			waitInterruptibleMs(backoffMs);
 			backoffMs = std::min(backoffMs * 2, kMaxBackoffMs);
@@ -369,8 +374,8 @@ void SessionSupervisor::runLoop()
 		if (!liveInfo.paired) {
 			authFailed = true;
 			setStatus(ConnectionState::AuthError,
-				  "Host rejected certificate (unpaired on " + host.name +
-					  ") — re-pair in Tools -> Moonlight Settings");
+				  "Pairing was reset on " + host.name +
+					  ". Re-pair in Tools -> Moonlight Settings.");
 			waitInterruptibleMs(5000);
 			if (authFailed) {
 				continue;
@@ -442,13 +447,13 @@ void SessionSupervisor::runLoop()
 			    lowerErr.find("denied") != std::string::npos) {
 				setStatus(ConnectionState::AuthError,
 					  "Host denied launch permission (" + launchRes.errorMessage +
-						  ") — check Apollo client permissions");
+						  "). Check Apollo client permissions.");
 				waitInterruptibleMs(5000);
 				continue;
 			}
 
 			setStatus(ConnectionState::ReconnectWait,
-				  "Failed to " + verb + " stream: " + launchRes.errorMessage + " — retrying in " +
+				  "Failed to " + verb + " stream: " + launchRes.errorMessage + ". Retrying in " +
 					  std::to_string(backoffMs / 1000) + "s...");
 			waitInterruptibleMs(backoffMs);
 			backoffMs = std::min(backoffMs * 2, kMaxBackoffMs);
@@ -456,7 +461,7 @@ void SessionSupervisor::runLoop()
 		}
 
 		// Start RTSP/RTP streaming session via moonlight-common-c
-		setStatus(ConnectionState::Connecting, "Negotiating RTSP/video stream with " + host.name + "...");
+		setStatus(ConnectionState::Connecting, "Connecting to " + host.name + "...");
 		sessionTerminated_.store(false);
 		connectionPoor_.store(false);
 		terminatedReason_.clear();
@@ -496,7 +501,7 @@ void SessionSupervisor::runLoop()
 				waitInterruptibleMs(3000);
 			} else {
 				setStatus(ConnectionState::ReconnectWait,
-					  startErr + " — retrying in " + std::to_string(backoffMs / 1000) + "s...");
+					  startErr + ". Retrying in " + std::to_string(backoffMs / 1000) + "s...");
 				waitInterruptibleMs(backoffMs);
 				backoffMs = std::min(backoffMs * 2, kMaxBackoffMs);
 			}
@@ -577,7 +582,7 @@ void SessionSupervisor::runLoop()
 				reason = terminatedReason_;
 			}
 			setStatus(ConnectionState::ReconnectWait,
-				  (reason.empty() ? "Disconnected" : reason) + " — reconnecting in " +
+				  (reason.empty() ? "Disconnected" : reason) + ". Reconnecting in " +
 					  std::to_string(backoffMs / 1000) + "s...");
 			waitInterruptibleMs(backoffMs);
 			backoffMs = std::min(backoffMs * 2, kMaxBackoffMs);
