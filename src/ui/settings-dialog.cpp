@@ -137,6 +137,14 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	testBtn_->setAutoDefault(false);
 	wolBtn_->setAutoDefault(false);
 	removeBtn_->setAutoDefault(false);
+	auto *unpairHint = new QLabel("How to unpair?", pairedGroup);
+	unpairHint->setCursor(Qt::WhatsThisCursor);
+	unpairHint->setStyleSheet("QLabel { color: #9aa0a6; text-decoration: underline; padding: 0 6px; } "
+				  "QLabel:hover { color: #e2e6ee; }");
+	unpairHint->setToolTip(
+		"Removing a PC here only clears it from OBS.\n\n"
+		"To fully unpair so OBS cannot reconnect without a new PIN, open Moonlight OBS Sender "
+		"on your Gaming PC and click Unpair.");
 	connect(testBtn_, &QPushButton::clicked, this, &SettingsDialog::onTestSelectedClicked);
 	connect(wolBtn_, &QPushButton::clicked, this, &SettingsDialog::onWolSelectedClicked);
 	connect(removeBtn_, &QPushButton::clicked, this, &SettingsDialog::onRemoveSelectedClicked);
@@ -144,6 +152,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	pairedBtns->addWidget(testBtn_);
 	pairedBtns->addWidget(wolBtn_);
 	pairedBtns->addStretch();
+	pairedBtns->addWidget(unpairHint);
 	pairedBtns->addWidget(removeBtn_);
 	pairedLayout->addLayout(pairedBtns);
 	root->addWidget(pairedGroup);
@@ -573,8 +582,7 @@ void SettingsDialog::onRemoveSelectedClicked()
 	confirmBox.setWindowTitle("Remove Gaming PC");
 	confirmBox.setTextFormat(Qt::PlainText);
 	confirmBox.setText(
-		QString("Remove \"%1\" from your paired list in OBS?\n\nYou can pair it again anytime. (To also remove OBS from Sunshine on your Gaming PC, click Unpair in Moonlight OBS Sender.)")
-			.arg(name));
+		QString("Remove \"%1\" from your paired list in OBS? You can pair it again anytime.").arg(name));
 	confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
 	confirmBox.setDefaultButton(QMessageBox::No);
 	if (confirmBox.exec() != QMessageBox::Yes) {
@@ -593,10 +601,7 @@ void SettingsDialog::onRemoveSelectedClicked()
 			}).detach();
 		}
 	}
-	setStatusMessage(
-		QString("Removed %1 from OBS. (To also remove it on your Gaming PC, click Unpair in Moonlight OBS Sender.)")
-			.arg(name),
-		0);
+	setStatusMessage(QString("Removed %1 from paired list.").arg(name), 0);
 	refreshTables(true);
 }
 

@@ -133,6 +133,8 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   RolePage: TInputOptionWizardPage;
+  BothDivider: TBevel;
+  BothCheckBox: TNewCheckBox;
   DownloadPage: TDownloadWizardPage;
   SunshineMsiDownloaded: Boolean;
 
@@ -150,20 +152,40 @@ begin
     FileExists(ExpandConstant('{pf32}\Sunshine\sunshine.exe'));
 end;
 
+function IsBothSelected(): Boolean;
+begin
+  Result := (BothCheckBox <> nil) and BothCheckBox.Checked;
+end;
+
 function IsStreamingRole(): Boolean;
 begin
-  if RolePage = nil then
+  if IsBothSelected() then
+    Result := True
+  else if RolePage = nil then
     Result := True
   else
-    Result := (RolePage.SelectedValueIndex = 0) or (RolePage.SelectedValueIndex = 2);
+    Result := (RolePage.SelectedValueIndex = 0);
 end;
 
 function IsGamingRole(): Boolean;
 begin
-  if RolePage = nil then
+  if IsBothSelected() then
+    Result := True
+  else if RolePage = nil then
     Result := False
   else
-    Result := (RolePage.SelectedValueIndex = 1) or (RolePage.SelectedValueIndex = 2);
+    Result := (RolePage.SelectedValueIndex = 1);
+end;
+
+procedure UpdateRoleControlsState();
+begin
+  if (RolePage <> nil) and (BothCheckBox <> nil) then
+    RolePage.CheckListBox.Enabled := not BothCheckBox.Checked;
+end;
+
+procedure BothCheckBoxClick(Sender: TObject);
+begin
+  UpdateRoleControlsState();
 end;
 
 function ShouldInstallSunshineMsi(): Boolean;
@@ -211,13 +233,16 @@ end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
-  if RolePage <> nil then
+  if IsBothSelected() then
+    SetPreviousData(PreviousDataKey, 'PCRole', '2')
+  else if RolePage <> nil then
     SetPreviousData(PreviousDataKey, 'PCRole', IntToStr(RolePage.SelectedValueIndex));
 end;
 
 procedure InitializeWizard();
 var
   PrevRole: String;
+  RoleParam: String;
   PrevIdx: Integer;
 begin
   SunshineMsiDownloaded := False;
@@ -232,18 +257,56 @@ begin
 
   RolePage.Add('Streaming PC (the PC that runs OBS Studio)');
   RolePage.Add('Gaming PC (the PC you play on; installs Sunshine and Moonlight OBS Sender)');
-  RolePage.Add('Both (one PC that games and streams, for testing)');
 
+  BothDivider := TBevel.Create(RolePage);
+  BothDivider.Parent := RolePage.Surface;
+  BothDivider.Shape := bsTopLine;
+  BothDivider.Left := 0;
+  BothDivider.Top := RolePage.SurfaceHeight - ScaleY(42);
+  BothDivider.Width := RolePage.SurfaceWidth;
+  BothDivider.Height := ScaleY(2);
+
+  BothCheckBox := TNewCheckBox.Create(RolePage);
+  BothCheckBox.Parent := RolePage.Surface;
+  BothCheckBox.Caption := 'Install both roles on this PC (Gaming PC + Streaming PC, for testing)';
+  BothCheckBox.Left := 0;
+  BothCheckBox.Top := RolePage.SurfaceHeight - ScaleY(30);
+  BothCheckBox.Width := RolePage.SurfaceWidth;
+  BothCheckBox.Height := ScaleY(22);
+  BothCheckBox.Checked := False;
+  BothCheckBox.OnClick := @BothCheckBoxClick;
+
+  // Default to Streaming PC unless a prior install saved another role or /ROLE= was passed
+  RoleParam := Lowercase(Trim(ExpandConstant('{param:ROLE|}')));
   PrevRole := GetPreviousData('PCRole', '');
   PrevIdx := StrToIntDef(PrevRole, -1);
-  if (PrevIdx >= 0) and (PrevIdx <= 2) then
-    RolePage.SelectedValueIndex := PrevIdx
-  else if IsObsInstalled() and IsSunshineInstalled() then
-    RolePage.SelectedValueIndex := 2
-  else if IsObsInstalled() then
-    RolePage.SelectedValueIndex := 0
-  else
+
+  if RoleParam = 'both' then
+  begin
+    RolePage.SelectedValueIndex := 0;
+    BothCheckBox.Checked := True;
+  end else if RoleParam = 'gaming' then
+  begin
     RolePage.SelectedValueIndex := 1;
+    BothCheckBox.Checked := False;
+  end else if RoleParam = 'streaming' then
+  begin
+    RolePage.SelectedValueIndex := 0;
+    BothCheckBox.Checked := False;
+  end else if PrevIdx = 2 then
+  begin
+    RolePage.SelectedValueIndex := 0;
+    BothCheckBox.Checked := True;
+  end else if PrevIdx = 1 then
+  begin
+    RolePage.SelectedValueIndex := 1;
+    BothCheckBox.Checked := False;
+  end else
+  begin
+    RolePage.SelectedValueIndex := 0;
+    BothCheckBox.Checked := False;
+  end;
+  UpdateRoleControlsState();
 
   DownloadPage := CreateDownloadPage(
     'Downloading Sunshine Host Service',
@@ -336,12 +399,12 @@ var
   S: String;
 begin
   S := 'Selected PC Role:' + NewLine;
-  if RolePage.SelectedValueIndex = 0 then
+  if IsBothSelected() then
+    S := S + Space + 'Both (Streaming PC OBS Plugin + Gaming PC Sender)' + NewLine
+  else if RolePage.SelectedValueIndex = 0 then
     S := S + Space + 'Streaming PC (OBS Studio 31.1 / 32 / 33 Plugin)' + NewLine
-  else if RolePage.SelectedValueIndex = 1 then
-    S := S + Space + 'Gaming PC (Sunshine Host + Moonlight OBS Sender)' + NewLine
   else
-    S := S + Space + 'Both (Streaming PC OBS Plugin + Gaming PC Sender)' + NewLine;
+    S := S + Space + 'Gaming PC (Sunshine Host + Moonlight OBS Sender)' + NewLine;
 
   if IsGamingRole() then
   begin

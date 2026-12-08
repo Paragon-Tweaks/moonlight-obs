@@ -268,6 +268,7 @@ struct AppState {
 	HWND btnRefresh = nullptr;
 	HWND btnWebUi = nullptr;
 	HWND btnUpdates = nullptr;
+	HWND tooltipWnd = nullptr;
 
 	// Frame rectangles for custom-bordered edits & listbox (updated in layoutControls)
 	RECT rcFramePin = {};
@@ -275,10 +276,12 @@ struct AppState {
 	RECT rcFrameUser = {};
 	RECT rcFramePass = {};
 	RECT rcFrameList = {};
+	RECT rcUnpairHelp = {};
 	RECT rcFeedback = {};
 
 	HWND hoveredBtn = nullptr;
 	HWND focusedEdit = nullptr;
+	bool hoverUnpairHelp = false;
 
 	// Live data
 	std::string pcName;
@@ -1378,6 +1381,15 @@ void layoutControls()
 
 	mv(g_app.btnUnpair, col2X, lTop + g_app.sc(38), col2W, g_app.sc(30));
 	mv(g_app.btnRefresh, col2X, lTop + g_app.sc(76), col2W, g_app.sc(30));
+	g_app.rcUnpairHelp = {col2X, lTop + g_app.sc(12), pad + w - g_app.sc(16), lTop + g_app.sc(34)};
+	if (g_app.tooltipWnd) {
+		TOOLINFOW ti = {};
+		ti.cbSize = sizeof(ti);
+		ti.hwnd = g_app.hwnd;
+		ti.uId = 1;
+		ti.rect = g_app.rcUnpairHelp;
+		SendMessageW(g_app.tooltipWnd, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+	}
 
 	// Footer: y = 574 .. 604 (Feedback on left, uniform 30px buttons on right)
 	g_app.rcFeedback = {pad, g_app.sc(574), pad + w - g_app.sc(234), g_app.sc(604)};
@@ -1615,10 +1627,28 @@ void paintWindow(HWND hwnd, HDC hdc)
 
 	SelectObject(memDc, g_app.fontSection);
 	SetTextColor(memDc, kColText);
-	RECT lHeadRc = {listCard.left + g_app.sc(16), listCard.top + g_app.sc(12), listCard.right - g_app.sc(16),
+	RECT lHeadRc = {listCard.left + g_app.sc(16), listCard.top + g_app.sc(12), g_app.rcUnpairHelp.left - g_app.sc(8),
 			listCard.top + g_app.sc(34)};
 	std::wstring pairedHdr = L"Paired Streaming PCs (" + std::to_wstring(g_app.lastPoll.pairedClients.size()) + L")";
 	DrawTextW(memDc, pairedHdr.c_str(), -1, &lHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+	// Subtle "How to unpair?" hover hint in top-right of Card 3
+	{
+		SelectObject(memDc, g_app.fontSmall);
+		COLORREF hintCol = g_app.hoverUnpairHelp ? kColText : kColMuted;
+		SetTextColor(memDc, hintCol);
+		const wchar_t *hintTxt = L"How to unpair?";
+		DrawTextW(memDc, hintTxt, -1, &g_app.rcUnpairHelp, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+		SIZE txtSz = {};
+		GetTextExtentPoint32W(memDc, hintTxt, static_cast<int>(wcslen(hintTxt)), &txtSz);
+		int uy = (g_app.rcUnpairHelp.top + g_app.rcUnpairHelp.bottom + txtSz.cy) / 2;
+		HPEN uPen = CreatePen(PS_DOT, 1, hintCol);
+		HGDIOBJ oldPen = SelectObject(memDc, uPen);
+		MoveToEx(memDc, g_app.rcUnpairHelp.right - txtSz.cx, uy, nullptr);
+		LineTo(memDc, g_app.rcUnpairHelp.right, uy);
+		SelectObject(memDc, oldPen);
+		DeleteObject(uPen);
+	}
 
 	// Custom dark frame for paired list (and empty-state placeholder when 0 clients)
 	drawRoundedRect(memDc, g_app.rcFrameList, g_app.sc(6), kColInputBg, kColInputBorder, 1);
@@ -2090,10 +2120,67 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_app.btnWebUi = createDarkButton(hwnd, L"Open Web UI", IDC_BTN_WEBUI);
 		g_app.btnUpdates = createDarkButton(hwnd, L"Check Updates", IDC_BTN_UPDATES);
 
+		// Native hover tooltip for "How to unpair?"
+		g_app.tooltipWnd = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+						   WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+						   CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, g_app.hInst, nullptr);
+		if (g_app.tooltipWnd) {
+			SetWindowTheme(g_app.tooltipWnd, L"DarkMode_Explorer", nullptr);
+			SendMessageW(g_app.tooltipWnd, TTM_SETMAXTIPWIDTH, 0, g_app.sc(300));
+			SendMessageW(g_app.tooltipWnd, TTM_SETDELAYTIME, TTDT_INITIAL, 150);
+			SendMessageW(g_app.tooltipWnd, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+			static wchar_t kUnpairTip[] =
+				L"Unpairing here immediately disconnects and blocks OBS on your Gaming PC.\n\n"
+				L"To also remove this PC from OBS's list, open Tools -> Moonlight Settings "
+				L"on your Streaming PC and click Remove.";
+			TOOLINFOW ti = {};
+			ti.cbSize = sizeof(ti);
+			ti.uFlags = TTF_SUBCLASS;
+			ti.hwnd = hwnd;
+			ti.uId = 1;
+			ti.lpszText = kUnpairTip;
+			SendMessageW(g_app.tooltipWnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+		}
+
 		layoutControls();
 		updateControlsVisibility(true);
 		startPollThread();
 		return 0;
+	}
+
+	case WM_MOUSEMOVE: {
+		POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+		bool over = PtInRect(&g_app.rcUnpairHelp, pt) != FALSE;
+		if (over != g_app.hoverUnpairHelp) {
+			g_app.hoverUnpairHelp = over;
+			InvalidateRect(hwnd, &g_app.rcUnpairHelp, FALSE);
+		}
+		if (over) {
+			TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+			TrackMouseEvent(&tme);
+		}
+		break;
+	}
+
+	case WM_MOUSELEAVE: {
+		if (g_app.hoverUnpairHelp) {
+			g_app.hoverUnpairHelp = false;
+			InvalidateRect(hwnd, &g_app.rcUnpairHelp, FALSE);
+		}
+		break;
+	}
+
+	case WM_SETCURSOR: {
+		if (LOWORD(lp) == HTCLIENT) {
+			POINT pt = {};
+			GetCursorPos(&pt);
+			ScreenToClient(hwnd, &pt);
+			if (PtInRect(&g_app.rcUnpairHelp, pt)) {
+				SetCursor(LoadCursorW(nullptr, IDC_HELP));
+				return TRUE;
+			}
+		}
+		break;
 	}
 
 	case WM_ACTIVATE: {
@@ -2470,7 +2557,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 	ULONG_PTR gpToken = 0;
 	Gdiplus::GdiplusStartup(&gpToken, &gpIn, nullptr);
 
-	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
+	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
 	InitCommonControlsEx(&icc);
 
 	g_app.hInst = hInst;
