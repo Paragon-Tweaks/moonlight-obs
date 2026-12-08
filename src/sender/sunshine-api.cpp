@@ -940,8 +940,45 @@ GpuTier classifyGpuTier(GpuVendor vendor, const std::string &name, uint64_t vram
 	return GpuTier::OlderOrSingleEnc;
 }
 
+std::string resolveNvidiaPresetNumber(const std::string &presetId)
+{
+	std::string p = toLowerCopy(presetId);
+	if (p == "p1" || p == "1")
+		return "1";
+	if (p == "p2" || p == "2")
+		return "2";
+	if (p == "p3" || p == "3")
+		return "3";
+	if (p == "p4" || p == "4")
+		return "4";
+	if (p == "p5" || p == "5")
+		return "5";
+	if (p == "p6" || p == "6")
+		return "6";
+	// Default ("auto" or "p7"): slowest NVENC hardware preset (0% CUDA/3D gaming impact with Spatial AQ off)
+	return "7";
+}
+
+std::string resolveAmdQuality(const std::string &presetId)
+{
+	std::string p = toLowerCopy(presetId);
+	if (p == "speed")
+		return "speed";
+	if (p == "balanced")
+		return "balanced";
+	return "quality";
+}
+
+std::string resolveIntelQsvPreset(const std::string &presetId)
+{
+	std::string p = toLowerCopy(presetId);
+	if (p == "veryfast" || p == "faster" || p == "fast" || p == "medium" || p == "slow")
+		return p;
+	return "slow";
+}
+
 // Builds the exact Sunshine config key-value map for the detected GPU and selected preset.
-std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &gpu, TuningPreset preset)
+std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &gpu, const std::string &presetId)
 {
 	std::map<std::string, std::string> cfg;
 
@@ -960,17 +997,10 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 
 	if (gpu.vendor == GpuVendor::Nvidia) {
 		cfg["encoder"] = "nvenc";
-		if (preset == TuningPreset::LowestDelay) {
-			cfg["nvenc_preset"] = "1";
-			cfg["nvenc_twopass"] = "disabled";
-		} else if (gpu.tier == GpuTier::ModernHighEnd) {
-			cfg["nvenc_preset"] = "4";
-			cfg["nvenc_twopass"] = "quarter_res";
-		} else {
-			cfg["nvenc_preset"] = "3";
-			cfg["nvenc_twopass"] = "quarter_res";
-		}
-		// Keep CUDA/3D shaders 0% touched so gaming FPS stays completely unaffected
+		std::string num = resolveNvidiaPresetNumber(presetId);
+		cfg["nvenc_preset"] = num;
+		cfg["nvenc_twopass"] = (num == "1" || num == "2") ? "disabled" : "quarter_res";
+		// Keep CUDA/3D shaders 0% touched so gaming FPS stays completely unaffected across P1-P7
 		cfg["nvenc_spatial_aq"] = "disabled";
 		cfg["nvenc_realtime_hags"] = "enabled";
 		cfg["nvenc_latency_over_power"] = "enabled";
@@ -982,14 +1012,10 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 		cfg["amd_preanalysis"] = "disabled";
 		cfg["amd_vbaq"] = "enabled";
 		cfg["amd_enforce_hrd"] = "disabled";
-		if (preset == TuningPreset::LowestDelay) {
-			cfg["amd_quality"] = "speed";
-		} else {
-			cfg["amd_quality"] = "balanced";
-		}
+		cfg["amd_quality"] = resolveAmdQuality(presetId);
 	} else if (gpu.vendor == GpuVendor::Intel) {
 		cfg["encoder"] = "quicksync";
-		cfg["qsv_preset"] = (preset == TuningPreset::LowestDelay) ? "veryfast" : "medium";
+		cfg["qsv_preset"] = resolveIntelQsvPreset(presetId);
 		cfg["qsv_slow_hevc"] = "disabled";
 	} else {
 		// Unknown GPU: let Sunshine auto-select hardware encoder
@@ -1165,27 +1191,68 @@ GpuInfo SunshineApi::detectHardware()
 	return info;
 }
 
-std::string SunshineApi::describeOptimalPreset(const GpuInfo &gpu, TuningPreset preset)
+std::vector<EncoderPresetOption> SunshineApi::availablePresetsForGpu(const GpuInfo &gpu)
 {
 	if (gpu.vendor == GpuVendor::Nvidia) {
-		if (preset == TuningPreset::LowestDelay) {
-			return "NVENC P1 (fastest transfer delay, two-pass off, Spatial AQ off)";
-		}
-		return (gpu.tier == GpuTier::ModernHighEnd)
-			       ? "NVENC P4 (sharp stream quality, quarter-res two-pass, Spatial AQ off)"
-			       : "NVENC P3 (balanced quality for single-encoder GPUs, quarter-res two-pass, Spatial AQ off)";
+		return {
+			{"auto", "Auto (Recommended - P7 Slowest)",
+			 "NVENC P7 (highest quality, quarter-res two-pass, Spatial AQ off)"},
+			{"p7", "P7 - Slowest (Highest Quality)",
+			 "NVENC P7 (quarter-res two-pass, Spatial AQ off, VBV +10%)"},
+			{"p6", "P6 - Slower (Better Quality)",
+			 "NVENC P6 (quarter-res two-pass, Spatial AQ off, VBV +10%)"},
+			{"p5", "P5 - Slow (High Quality)",
+			 "NVENC P5 (quarter-res two-pass, Spatial AQ off, VBV +10%)"},
+			{"p4", "P4 - Medium (Balanced)",
+			 "NVENC P4 (quarter-res two-pass, Spatial AQ off, VBV +10%)"},
+			{"p3", "P3 - Fast (Low Latency)",
+			 "NVENC P3 (quarter-res two-pass, Spatial AQ off, VBV +10%)"},
+			{"p2", "P2 - Faster (Lower Latency)",
+			 "NVENC P2 (two-pass off, Spatial AQ off, VBV +10%)"},
+			{"p1", "P1 - Fastest (Lowest Transfer Delay)",
+			 "NVENC P1 (two-pass off, Spatial AQ off, VBV +10%)"},
+		};
 	}
 	if (gpu.vendor == GpuVendor::Amd) {
-		if (preset == TuningPreset::LowestDelay) {
-			return "AMD AMF Speed (fastest transfer delay, Pre-Analysis off)";
-		}
-		return "AMD AMF Balanced (sharp stream quality, Pre-Analysis off, VBAQ on)";
+		return {
+			{"auto", "Auto (Recommended - Quality)",
+			 "AMD AMF Quality (highest quality, Pre-Analysis off, VBAQ on)"},
+			{"quality", "Quality (Highest Quality)",
+			 "AMD AMF Quality (Ultra-Low Latency, Pre-Analysis off, VBAQ on)"},
+			{"balanced", "Balanced",
+			 "AMD AMF Balanced (Ultra-Low Latency, Pre-Analysis off, VBAQ on)"},
+			{"speed", "Speed (Lowest Transfer Delay)",
+			 "AMD AMF Speed (Ultra-Low Latency, Pre-Analysis off, VBAQ on)"},
+		};
 	}
 	if (gpu.vendor == GpuVendor::Intel) {
-		return (preset == TuningPreset::LowestDelay) ? "Intel QuickSync VeryFast (fastest transfer delay)"
-							     : "Intel QuickSync Medium (sharpest stream quality)";
+		return {
+			{"auto", "Auto (Recommended - Slow)",
+			 "Intel QuickSync Slow (highest quality, dedicated media engine)"},
+			{"slow", "Slow (Highest Quality)", "Intel QuickSync Slow (dedicated media engine)"},
+			{"medium", "Medium (Balanced)", "Intel QuickSync Medium (dedicated media engine)"},
+			{"fast", "Fast", "Intel QuickSync Fast (dedicated media engine)"},
+			{"faster", "Faster", "Intel QuickSync Faster (dedicated media engine)"},
+			{"veryfast", "VeryFast (Lowest Transfer Delay)",
+			 "Intel QuickSync VeryFast (lowest transfer delay)"},
+		};
 	}
-	return "Auto Hardware Encoder";
+	return {
+		{"auto", "Auto (Let Sunshine Choose)", "Lets Sunshine choose the best available encoder"},
+	};
+}
+
+std::string SunshineApi::describeOptimalPreset(const GpuInfo &gpu, const std::string &presetId)
+{
+	std::string low = toLowerCopy(presetId);
+	if (low.empty())
+		low = "auto";
+	auto opts = availablePresetsForGpu(gpu);
+	for (const auto &o : opts) {
+		if (o.id == low)
+			return o.detail;
+	}
+	return opts.empty() ? "Auto Hardware Encoder" : opts.front().detail;
 }
 
 std::wstring SunshineApi::findSunshineInstallDir()
@@ -1418,7 +1485,13 @@ SenderSettings SunshineApi::loadSettings()
 			if (!j.is_object())
 				return false;
 			st.autoOptimize = j.value("autoOptimize", true);
-			st.preset = (j.value("preset", 0) == 1) ? TuningPreset::LowestDelay : TuningPreset::BestQuality;
+			if (j.contains("encoderPreset") && j["encoderPreset"].is_string()) {
+				std::string p = toLowerCopy(j["encoderPreset"].get<std::string>());
+				st.encoderPreset = p.empty() ? "auto" : p;
+			} else {
+				// Backwards compatibility with older numeric preset (0 = auto, 1 = fastest)
+				st.encoderPreset = (j.value("preset", 0) == 1) ? "p1" : "auto";
+			}
 			st.lastOptimizedGpuFingerprint = j.value("lastOptimizedGpuFingerprint", "");
 			return true;
 		} catch (...) {
@@ -1448,7 +1521,7 @@ bool SunshineApi::saveSettings(const SenderSettings &settings)
 {
 	json j;
 	j["autoOptimize"] = settings.autoOptimize;
-	j["preset"] = (settings.preset == TuningPreset::LowestDelay) ? 1 : 0;
+	j["encoderPreset"] = settings.encoderPreset.empty() ? "auto" : settings.encoderPreset;
 	j["lastOptimizedGpuFingerprint"] = settings.lastOptimizedGpuFingerprint;
 	std::string text = j.dump(2);
 
@@ -1613,11 +1686,12 @@ void SunshineApi::clearLocalSenderData()
 	}
 }
 
-bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu, TuningPreset preset,
-				       bool preferLiveApi, std::string &outSummary, std::string &outError,
-				       uint16_t webPort)
+bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu,
+				       const std::string &presetId, bool preferLiveApi, std::string &outSummary,
+				       std::string &outError, uint16_t webPort)
 {
-	auto optimal = buildOptimalSunshineConfigMap(gpu, preset);
+	const std::string effectivePreset = presetId.empty() ? "auto" : toLowerCopy(presetId);
+	auto optimal = buildOptimalSunshineConfigMap(gpu, effectivePreset);
 	bool applied = false;
 
 	// 1. Live REST API path (works non-elevated and seamlessly for existing Sunshine installs!)
@@ -1665,11 +1739,11 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 	}
 
 	SenderSettings st = loadSettings();
-	st.preset = preset;
+	st.encoderPreset = effectivePreset;
 	st.lastOptimizedGpuFingerprint = gpu.fingerprint;
 	saveSettings(st);
 
-	outSummary = "Optimized for " + gpu.name + ": " + describeOptimalPreset(gpu, preset);
+	outSummary = "Optimized for " + gpu.name + ": " + describeOptimalPreset(gpu, effectivePreset);
 	return applied;
 }
 
@@ -1692,7 +1766,8 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 
 	// 1. Detect Gaming PC GPU & apply optimal dual-PC settings into sunshine.conf
 	GpuInfo gpu = detectHardware();
-	auto optimal = buildOptimalSunshineConfigMap(gpu, TuningPreset::BestQuality);
+	SenderSettings existingSt = loadSettings();
+	auto optimal = buildOptimalSunshineConfigMap(gpu, existingSt.encoderPreset);
 	std::filesystem::path confPath = configDir / L"sunshine.conf";
 	writeConfigMapToSunshineConf(confPath, optimal, true);
 
@@ -1737,7 +1812,8 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 
 	SenderSettings st = loadSettings();
 	st.autoOptimize = true;
-	st.preset = TuningPreset::BestQuality;
+	if (st.encoderPreset.empty())
+		st.encoderPreset = "auto";
 	st.lastOptimizedGpuFingerprint = gpu.fingerprint;
 	saveSettings(st);
 	setAutoTuneStartupEntry(true);
@@ -1864,7 +1940,7 @@ bool SunshineApi::runSilentAutoTuneIfNeeded(std::string &outLog)
 	}
 
 	std::string summary, err;
-	bool ok = applyOptimalSettings(creds, gpu, st.preset, true, summary, err);
+	bool ok = applyOptimalSettings(creds, gpu, st.encoderPreset, true, summary, err);
 	outLog = ok ? summary : err;
 	return ok;
 }

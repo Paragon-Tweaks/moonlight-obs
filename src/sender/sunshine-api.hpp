@@ -47,9 +47,10 @@ enum class GpuTier {
 	ModernHighEnd,
 };
 
-enum class TuningPreset {
-	BestQuality = 0,
-	LowestDelay = 1,
+struct EncoderPresetOption {
+	std::string id;     // "auto", "p7".."p1", "quality"/"balanced"/"speed", "slow".."veryfast"
+	std::string label;  // Dropdown display text
+	std::string detail; // Short technical summary shown underneath
 };
 
 struct GpuInfo {
@@ -66,7 +67,7 @@ struct GpuInfo {
 
 struct SenderSettings {
 	bool autoOptimize = true;
-	TuningPreset preset = TuningPreset::BestQuality;
+	std::string encoderPreset = "auto";
 	std::string lastOptimizedGpuFingerprint;
 };
 
@@ -90,7 +91,8 @@ public:
 
 	// Hardware & network detection (DXGI GPU + Ethernet/Wi-Fi + monitor refresh)
 	static GpuInfo detectHardware();
-	static std::string describeOptimalPreset(const GpuInfo &gpu, TuningPreset preset);
+	static std::vector<EncoderPresetOption> availablePresetsForGpu(const GpuInfo &gpu);
+	static std::string describeOptimalPreset(const GpuInfo &gpu, const std::string &presetId);
 
 	// Locates Sunshine installation folder (defaults to C:\Program Files\Sunshine).
 	static std::wstring findSunshineInstallDir();
@@ -115,9 +117,9 @@ public:
 
 	// Applies GPU-tailored dual-PC optimal settings to Sunshine (via live REST /api/config + /api/restart,
 	// or direct sunshine.conf write + service restart if offline). Clears stale GPU/encoder overrides on GPU swaps.
-	static bool applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu, TuningPreset preset,
-					 bool preferLiveApi, std::string &outSummary, std::string &outError,
-					 uint16_t webPort = kDefaultWebPort);
+	static bool applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu,
+					 const std::string &presetId, bool preferLiveApi, std::string &outSummary,
+					 std::string &outError, uint16_t webPort = kDefaultWebPort);
 
 	// Runs silent first-time dual-PC configuration (--setup-sunshine).
 	static bool setupSunshineForDualPc(std::string &outLog);

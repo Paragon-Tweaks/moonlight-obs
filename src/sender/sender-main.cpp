@@ -72,8 +72,7 @@ enum ControlId {
 	IDC_BTN_WEBUI = 1016,
 	IDC_BTN_UPDATES = 1017,
 	// Advanced dialog controls
-	IDC_ADV_RADIO_QUALITY = 2001,
-	IDC_ADV_RADIO_DELAY = 2002,
+	IDC_ADV_COMBO_PRESET = 2001,
 	IDC_ADV_BTN_APPLY = 2003,
 	IDC_ADV_BTN_CANCEL = 2004,
 };
@@ -493,63 +492,6 @@ void drawCustomCheckbox(const DRAWITEMSTRUCT *dis, bool checked)
 	}
 }
 
-void drawCustomRadioCard(const DRAWITEMSTRUCT *dis, bool selected, const std::wstring &subtitle, COLORREF bgColor)
-{
-	RECT rc = dis->rcItem;
-	bool hover = (g_app.hoveredBtn == dis->hwndItem);
-	bool focused = (dis->itemState & ODS_FOCUS) != 0;
-
-	HBRUSH outerBr = CreateSolidBrush(bgColor);
-	FillRect(dis->hDC, &rc, outerBr);
-	DeleteObject(outerBr);
-
-	COLORREF cardFill = selected ? kColCard : (hover ? RGB(23, 26, 33) : bgColor);
-	COLORREF cardBorder = focused ? kColFocusBorder : (selected ? kColCheckBorder : (hover ? kColCardBorder : bgColor));
-	if (selected || hover || focused) {
-		drawRoundedRect(dis->hDC, rc, g_app.sc(8), cardFill, cardBorder, 1);
-	}
-
-	int sz = g_app.sc(18);
-	int cx = rc.left + g_app.sc(12) + sz / 2;
-	int cy = rc.top + g_app.sc(19);
-	float r = sz * 0.5f - 1.0f;
-
-	{
-		Gdiplus::Graphics g(dis->hDC);
-		g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-		Gdiplus::SolidBrush fillBr(toGpColor(kColInputBg));
-		g.FillEllipse(&fillBr, static_cast<float>(cx) - r, static_cast<float>(cy) - r, r * 2.0f, r * 2.0f);
-
-		Gdiplus::Pen ringPen(toGpColor(selected ? kColCheckBorder : (hover ? kColMuted : kColInputBorder)),
-				     std::max(1.5f, static_cast<float>(g_app.sc(2))));
-		g.DrawEllipse(&ringPen, static_cast<float>(cx) - r, static_cast<float>(cy) - r, r * 2.0f, r * 2.0f);
-
-		if (selected) {
-			float dr = std::max(3.5f, static_cast<float>(sz) * 0.26f);
-			Gdiplus::SolidBrush dotBr(toGpColor(kColText));
-			g.FillEllipse(&dotBr, static_cast<float>(cx) - dr, static_cast<float>(cy) - dr, dr * 2.0f,
-				      dr * 2.0f);
-		}
-	}
-
-	int textLeft = rc.left + g_app.sc(12) + sz + g_app.sc(10);
-	wchar_t title[128] = {};
-	GetWindowTextW(dis->hwndItem, title, 128);
-	SetBkMode(dis->hDC, TRANSPARENT);
-
-	HGDIOBJ oldFont = SelectObject(dis->hDC, g_app.fontSection);
-	SetTextColor(dis->hDC, kColText);
-	RECT titleRc = {textLeft, rc.top + g_app.sc(7), rc.right - g_app.sc(10), rc.top + g_app.sc(29)};
-	DrawTextW(dis->hDC, title, -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-	SelectObject(dis->hDC, g_app.fontSmall);
-	SetTextColor(dis->hDC, kColMuted);
-	RECT subRc = {textLeft, rc.top + g_app.sc(29), rc.right - g_app.sc(10), rc.bottom - g_app.sc(6)};
-	DrawTextW(dis->hDC, subtitle.c_str(), -1, &subRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-	SelectObject(dis->hDC, oldFont);
-}
-
 void drawOwnerButton(const DRAWITEMSTRUCT *dis, COLORREF parentBg = kColCard)
 {
 	int id = static_cast<int>(dis->CtlID);
@@ -738,7 +680,7 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 	}
 }
 
-void runOptimizeAsync(TuningPreset preset, const std::string &statusText)
+void runOptimizeAsync(const std::string &presetId, const std::string &statusText)
 {
 	if (g_app.busyAction)
 		return;
@@ -753,9 +695,9 @@ void runOptimizeAsync(TuningPreset preset, const std::string &statusText)
 	}
 	GpuInfo gpuCopy = g_app.gpu;
 
-	std::thread([credsCopy, gpuCopy, preset]() {
+	std::thread([credsCopy, gpuCopy, presetId]() {
 		std::string summary, err;
-		bool ok = SunshineApi::applyOptimalSettings(credsCopy, gpuCopy, preset, true, summary, err);
+		bool ok = SunshineApi::applyOptimalSettings(credsCopy, gpuCopy, presetId, true, summary, err);
 		auto *res = new ActionMessage{ok, ok ? summary : err, ok, false};
 		if (g_app.hwnd) {
 			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
@@ -769,16 +711,14 @@ void runOptimizeAsync(TuningPreset preset, const std::string &statusText)
 
 struct AdvDialogState {
 	HWND hwnd = nullptr;
-	HWND radioQuality = nullptr;
-	HWND radioDelay = nullptr;
+	HWND comboPreset = nullptr;
 	HWND btnApply = nullptr;
 	HWND btnCancel = nullptr;
-	std::wstring qualitySub;
-	std::wstring delaySub;
+	std::vector<EncoderPresetOption> options;
+	int selectedIndex = 0;
 	std::wstring noteHeader;
 	std::wstring noteBody;
 	RECT rcNoteCard = {};
-	TuningPreset selected = TuningPreset::BestQuality;
 	bool accepted = false;
 	bool done = false;
 };
@@ -808,6 +748,22 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		int pad = g_app.sc(20);
 		int w = rc.right - pad * 2;
 
+		g_adv.comboPreset = CreateWindowExW(
+			0, L"COMBOBOX", nullptr,
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
+				CBS_HASSTRINGS,
+			pad, g_app.sc(92), w, g_app.sc(260), hwnd,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADV_COMBO_PRESET)), g_app.hInst, nullptr);
+		SendMessageW(g_adv.comboPreset, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontBody), TRUE);
+		SetWindowTheme(g_adv.comboPreset, L"DarkMode_CFD", nullptr);
+		SendMessageW(g_adv.comboPreset, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), g_app.sc(28));
+		SendMessageW(g_adv.comboPreset, CB_SETITEMHEIGHT, 0, g_app.sc(26));
+		for (const auto &opt : g_adv.options) {
+			std::wstring wlbl = utf8ToWide(opt.label);
+			SendMessageW(g_adv.comboPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wlbl.c_str()));
+		}
+		SendMessageW(g_adv.comboPreset, CB_SETCURSEL, static_cast<WPARAM>(g_adv.selectedIndex), 0);
+
 		auto mkOwner = [&](const wchar_t *txt, int id, DWORD extra, int x, int y, int bw, int bh) {
 			HWND b = CreateWindowExW(0, L"BUTTON", txt,
 						 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | extra, x, y, bw,
@@ -817,11 +773,6 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return b;
 		};
 
-		g_adv.radioQuality = mkOwner(L"Best Stream Quality (Recommended)", IDC_ADV_RADIO_QUALITY, WS_GROUP, pad,
-					     g_app.sc(70), w, g_app.sc(52));
-		g_adv.radioDelay = mkOwner(L"Lowest Video Transfer Delay", IDC_ADV_RADIO_DELAY, 0, pad, g_app.sc(128), w,
-					   g_app.sc(52));
-
 		g_adv.btnCancel = mkOwner(L"Cancel", IDC_ADV_BTN_CANCEL, WS_GROUP, pad + w - g_app.sc(254),
 					  rc.bottom - g_app.sc(46), g_app.sc(90), g_app.sc(30));
 		g_adv.btnApply = mkOwner(L"Apply && Restart Sunshine", IDC_ADV_BTN_APPLY, 0, pad + w - g_app.sc(156),
@@ -829,20 +780,46 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	}
 
+	case WM_MEASUREITEM: {
+		auto *mis = reinterpret_cast<MEASUREITEMSTRUCT *>(lp);
+		if (mis && mis->CtlType == ODT_COMBOBOX && mis->CtlID == IDC_ADV_COMBO_PRESET) {
+			mis->itemHeight = static_cast<UINT>(g_app.sc(26));
+			return TRUE;
+		}
+		break;
+	}
+
+	case WM_CTLCOLORLISTBOX: {
+		HDC hdc = reinterpret_cast<HDC>(wp);
+		SetTextColor(hdc, kColText);
+		SetBkColor(hdc, kColInputBg);
+		return reinterpret_cast<LRESULT>(g_app.brushInput);
+	}
+
 	case WM_DRAWITEM: {
 		auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
+		if (dis && dis->CtlType == ODT_COMBOBOX && dis->CtlID == IDC_ADV_COMBO_PRESET) {
+			bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
+			bool isComboEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+			COLORREF bg = isComboEdit ? RGB(34, 38, 47) : (isSelected ? RGB(48, 56, 74) : kColInputBg);
+			HBRUSH br = CreateSolidBrush(bg);
+			FillRect(dis->hDC, &dis->rcItem, br);
+			DeleteObject(br);
+			if (dis->itemID != static_cast<UINT>(-1) && dis->itemID < g_adv.options.size()) {
+				std::wstring label = utf8ToWide(g_adv.options[dis->itemID].label);
+				HGDIOBJ oldF = SelectObject(dis->hDC, g_app.fontBody);
+				SetBkMode(dis->hDC, TRANSPARENT);
+				SetTextColor(dis->hDC, kColText);
+				RECT tr = dis->rcItem;
+				tr.left += g_app.sc(8);
+				tr.right -= g_app.sc(8);
+				DrawTextW(dis->hDC, label.c_str(), -1, &tr,
+					  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+				SelectObject(dis->hDC, oldF);
+			}
+			return TRUE;
+		}
 		if (dis && dis->CtlType == ODT_BUTTON) {
-			int id = static_cast<int>(dis->CtlID);
-			if (id == IDC_ADV_RADIO_QUALITY) {
-				drawCustomRadioCard(dis, g_adv.selected == TuningPreset::BestQuality, g_adv.qualitySub,
-						    kColBg);
-				return TRUE;
-			}
-			if (id == IDC_ADV_RADIO_DELAY) {
-				drawCustomRadioCard(dis, g_adv.selected == TuningPreset::LowestDelay, g_adv.delaySub,
-						    kColBg);
-				return TRUE;
-			}
 			drawOwnerButton(dis, kColBg);
 			return TRUE;
 		}
@@ -879,12 +856,27 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		RECT gpuRc = {pad, g_app.sc(42), pad + w, g_app.sc(60)};
 		DrawTextW(memDc, gpuTxt.c_str(), -1, &gpuRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+		SelectObject(memDc, g_app.fontSection);
+		SetTextColor(memDc, kColText);
+		RECT lblRc = {pad, g_app.sc(68), pad + w, g_app.sc(88)};
+		DrawTextW(memDc, L"Hardware Encoder Quality Preset", -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		// Selected preset summary line under the dropdown
+		SelectObject(memDc, g_app.fontSmall);
+		SetTextColor(memDc, kColMuted);
+		std::wstring detailTxt;
+		if (g_adv.selectedIndex >= 0 && static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
+			detailTxt = utf8ToWide(g_adv.options[g_adv.selectedIndex].detail);
+		}
+		RECT detRc = {pad, g_app.sc(132), pad + w, g_app.sc(152)};
+		DrawTextW(memDc, detailTxt.c_str(), -1, &detRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
 		// Honest Gaming Performance Note Card (dynamically measured height)
 		RECT noteCard = g_adv.rcNoteCard;
 		drawRoundedRect(memDc, noteCard, g_app.sc(8), kColNoteBg, kColCardBorder, 1);
 
 		SelectObject(memDc, g_app.fontSection);
-		SetTextColor(memDc, g_app.gpu.tier == GpuTier::ModernHighEnd ? kColGreen : kColAmber);
+		SetTextColor(memDc, kColGreen);
 		RECT nHdr = {noteCard.left + g_app.sc(14), noteCard.top + g_app.sc(10), noteCard.right - g_app.sc(14),
 			     noteCard.top + g_app.sc(30)};
 		DrawTextW(memDc, g_adv.noteHeader.c_str(), -1, &nHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -916,16 +908,16 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			closeAdvDialog(hwnd, false);
 			return 0;
 		}
+		if (id == IDC_ADV_COMBO_PRESET && HIWORD(wp) == CBN_SELCHANGE) {
+			LRESULT sel = SendMessageW(g_adv.comboPreset, CB_GETCURSEL, 0, 0);
+			if (sel >= 0 && static_cast<size_t>(sel) < g_adv.options.size()) {
+				g_adv.selectedIndex = static_cast<int>(sel);
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
 		if (HIWORD(wp) == BN_CLICKED) {
-			if (id == IDC_ADV_RADIO_QUALITY) {
-				g_adv.selected = TuningPreset::BestQuality;
-				InvalidateRect(g_adv.radioQuality, nullptr, FALSE);
-				InvalidateRect(g_adv.radioDelay, nullptr, FALSE);
-			} else if (id == IDC_ADV_RADIO_DELAY) {
-				g_adv.selected = TuningPreset::LowestDelay;
-				InvalidateRect(g_adv.radioQuality, nullptr, FALSE);
-				InvalidateRect(g_adv.radioDelay, nullptr, FALSE);
-			} else if (id == IDC_ADV_BTN_APPLY) {
+			if (id == IDC_ADV_BTN_APPLY) {
 				closeAdvDialog(hwnd, true);
 			} else if (id == IDC_ADV_BTN_CANCEL) {
 				closeAdvDialog(hwnd, false);
@@ -962,17 +954,22 @@ void showAdvancedDialog()
 	}
 
 	g_adv = AdvDialogState{};
-	g_adv.selected = g_app.settings.preset;
-	g_adv.qualitySub = utf8ToWide(SunshineApi::describeOptimalPreset(g_app.gpu, TuningPreset::BestQuality));
-	g_adv.delaySub = utf8ToWide(SunshineApi::describeOptimalPreset(g_app.gpu, TuningPreset::LowestDelay));
-	if (g_app.gpu.tier == GpuTier::ModernHighEnd) {
-		g_adv.noteHeader = L"Gaming FPS Impact: None (Dedicated Encoder)";
+	g_adv.options = SunshineApi::availablePresetsForGpu(g_app.gpu);
+	g_adv.selectedIndex = 0;
+	for (size_t i = 0; i < g_adv.options.size(); ++i) {
+		if (g_adv.options[i].id == g_app.settings.encoderPreset) {
+			g_adv.selectedIndex = static_cast<int>(i);
+			break;
+		}
+	}
+
+	g_adv.noteHeader = L"Gaming FPS Impact: None (Dedicated Hardware Encoder)";
+	if (g_app.gpu.vendor == GpuVendor::Nvidia) {
 		g_adv.noteBody =
-			L"Changing this does NOT affect your gaming PC FPS. Your GPU uses a separate dedicated video encoder chip (with Spatial AQ off). Best Stream Quality looks noticeably sharper on stream for only ~1-2 ms more video transfer delay.";
+			L"With Spatial AQ off, NVENC P1 through P7 all run on the dedicated video encoder chip without touching 3D gaming shaders. Auto defaults to P7 (slowest) for the sharpest stream quality. Step down to P5, P4, or P1 only if streaming 1440p120+ or 4K60+ and seeing stream stutters.";
 	} else {
-		g_adv.noteHeader = L"Note for single-encoder GPUs";
 		g_adv.noteBody =
-			L"Both options keep Spatial AQ off so your gaming FPS stays untouched. However, on single-encoder or older GPUs, Best Stream Quality can drop stream frames at 1440p120+ or 4K60. Pick Lowest Video Transfer Delay if streaming above 60 FPS and seeing stream stutters.";
+			L"Pre-Analysis stays off so encoding runs on your GPU's dedicated media engine without touching gaming FPS. Auto selects the highest-quality hardware preset; pick a faster preset only if you stream at very high framerates and see stream stutters.";
 	}
 
 	int w = g_app.sc(520);
@@ -991,7 +988,7 @@ void showAdvancedDialog()
 		ReleaseDC(g_app.hwnd, hdc);
 	}
 
-	int noteTop = g_app.sc(192);
+	int noteTop = g_app.sc(164);
 	int noteHeight = g_app.sc(34) + noteBodyH + g_app.sc(14);
 	g_adv.rcNoteCard = {pad, noteTop, pad + innerW, noteTop + noteHeight};
 	int h = noteTop + noteHeight + g_app.sc(62);
@@ -1012,7 +1009,7 @@ void showAdvancedDialog()
 				   totalW, totalH, g_app.hwnd, nullptr, g_app.hInst, nullptr);
 	ShowWindow(dlg, SW_SHOW);
 	UpdateWindow(dlg);
-	SetFocus(g_adv.selected == TuningPreset::BestQuality ? g_adv.radioQuality : g_adv.radioDelay);
+	SetFocus(g_adv.btnApply);
 
 	MSG msg = {};
 	BOOL gm = 0;
@@ -1029,10 +1026,11 @@ void showAdvancedDialog()
 	EnableWindow(g_app.hwnd, TRUE);
 	SetForegroundWindow(g_app.hwnd);
 
-	if (g_adv.accepted) {
-		g_app.settings.preset = g_adv.selected;
+	if (g_adv.accepted && g_adv.selectedIndex >= 0 &&
+	    static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
+		g_app.settings.encoderPreset = g_adv.options[g_adv.selectedIndex].id;
 		SunshineApi::saveSettings(g_app.settings);
-		runOptimizeAsync(g_adv.selected, "Applying encoder settings and restarting Sunshine...");
+		runOptimizeAsync(g_app.settings.encoderPreset, "Applying encoder settings and restarting Sunshine...");
 	}
 }
 
@@ -1982,7 +1980,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				InvalidateRect(g_app.chkAutoOpt, nullptr, FALSE);
 				break;
 			case IDC_BTN_OPTIMIZE:
-				runOptimizeAsync(g_app.settings.preset,
+				runOptimizeAsync(g_app.settings.encoderPreset,
 						 "Optimizing Sunshine for " + g_app.gpu.name + "...");
 				break;
 			case IDC_BTN_ADVANCED:
@@ -2044,7 +2042,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			    g_app.lastPoll.reachable && !g_app.lastPoll.authRequired &&
 			    g_app.settings.lastOptimizedGpuFingerprint != g_app.gpu.fingerprint) {
 				g_app.autoOptimizedThisRun = true;
-				runOptimizeAsync(g_app.settings.preset,
+				runOptimizeAsync(g_app.settings.encoderPreset,
 						 "New GPU detected (" + g_app.gpu.name + "), auto-optimizing...");
 				return 0;
 			}
