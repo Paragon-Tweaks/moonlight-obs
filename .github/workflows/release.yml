@@ -132,9 +132,42 @@ jobs:
             dist/moonlight-obs-*-linux-*.tar.gz
             dist/SHA256SUMS-linux.txt
 
+  build-macos:
+    name: macOS Universal (arm64 + x86_64, OBS 31-33)
+    runs-on: macos-15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Cache OBS dependencies (.deps)
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: obs-deps-macos-${{ hashFiles('buildspec.json') }}
+
+      - name: Configure, build, test (FF7 + FF8), and package macOS Universal plugin
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh --ci
+
+      - name: Upload macOS dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: moonlight-obs-macos-universal
+          path: |
+            dist/moonlight-obs-*-macos-universal.pkg
+            dist/moonlight-obs-*-macos-universal.zip
+            dist/SHA256SUMS-macos.txt
+
   draft-release:
     name: Create unsigned draft GitHub Release (optional)
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-macos]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_draft_release == true
     runs-on: windows-2022
     permissions:
@@ -158,6 +191,12 @@ jobs:
           name: moonlight-obs-linux-x86_64
           path: dist
 
+      - name: Download macOS dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: moonlight-obs-macos-universal
+          path: dist
+
       - name: Create unsigned draft GitHub Release
         shell: pwsh
         env:
@@ -169,7 +208,14 @@ jobs:
             "dist/MoonlightOBS-Setup-$ver.exe",
             "dist/moonlight-obs-$ver-windows-x64.zip",
             "dist/SHA256SUMS.txt"
-          ) + (Get-ChildItem dist -Filter "*.deb" | ForEach-Object { $_.FullName }) + (Get-ChildItem dist -Filter "moonlight-obs-*-linux-*.tar.gz" | ForEach-Object { $_.FullName }) + @("dist/SHA256SUMS-linux.txt")
+          ) + (Get-ChildItem dist -Filter "*.deb" | ForEach-Object { $_.FullName }) `
+            + (Get-ChildItem dist -Filter "moonlight-obs-*-linux-*.tar.gz" | ForEach-Object { $_.FullName }) `
+            + @("dist/SHA256SUMS-linux.txt") `
+            + @(
+              "dist/moonlight-obs-$ver-macos-universal.pkg",
+              "dist/moonlight-obs-$ver-macos-universal.zip",
+              "dist/SHA256SUMS-macos.txt"
+            )
           gh release create $tag `
             $assets `
             --repo "${{ github.repository }}" `

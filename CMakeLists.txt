@@ -23,6 +23,8 @@ include(helpers)
 function(moonlight_enable_sdl target_name)
   if(MSVC)
     target_compile_options(${target_name} PRIVATE /sdl)
+  elseif(XCODE)
+    target_compile_options(${target_name} PRIVATE -Wno-error=shorten-64-to-32)
   endif()
 endfunction()
 
@@ -32,31 +34,58 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # --- Dependencies ---
 find_package(libobs REQUIRED)
-find_package(MbedTLS QUIET)
-if(NOT TARGET MbedTLS::mbedtls)
-  find_path(MBEDTLS_INCLUDE_DIR NAMES mbedtls/ssl.h REQUIRED)
-  find_library(MBEDTLS_LIBRARY NAMES mbedtls REQUIRED)
-  find_library(MBEDX509_LIBRARY NAMES mbedx509 REQUIRED)
-  find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto REQUIRED)
+if(APPLE)
+  # Link static Universal MbedTLS 3.x from obs-deps so moonlight-obs.plugin has zero dependency
+  # on OBS's bundled libmbedtls SOVERSION across OBS 31/32/33+ and zero Homebrew dylib leaks.
+  set(MBEDTLS_INCLUDE_DIR "${MOONLIGHT_FFMPEG7_DIR}/include")
+  find_library(MBEDTLS_STATIC_LIB NAMES libmbedtls.a PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(MBEDX509_STATIC_LIB NAMES libmbedx509.a PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(MBEDCRYPTO_STATIC_LIB NAMES libmbedcrypto.a PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
 
-  add_library(MbedTLS::mbedcrypto UNKNOWN IMPORTED)
+  add_library(MbedTLS::mbedcrypto STATIC IMPORTED)
   set_target_properties(
     MbedTLS::mbedcrypto
-    PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
+    PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_STATIC_LIB}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
   )
-  add_library(MbedTLS::mbedx509 UNKNOWN IMPORTED)
+  add_library(MbedTLS::mbedx509 STATIC IMPORTED)
   set_target_properties(
     MbedTLS::mbedx509
-    PROPERTIES IMPORTED_LOCATION "${MBEDX509_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
+    PROPERTIES IMPORTED_LOCATION "${MBEDX509_STATIC_LIB}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
   )
-  add_library(MbedTLS::mbedtls UNKNOWN IMPORTED)
+  add_library(MbedTLS::mbedtls STATIC IMPORTED)
   set_target_properties(
     MbedTLS::mbedtls
-    PROPERTIES IMPORTED_LOCATION "${MBEDTLS_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
+    PROPERTIES IMPORTED_LOCATION "${MBEDTLS_STATIC_LIB}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
   )
+  find_package(CURL REQUIRED)
+  find_package(Threads REQUIRED)
+else()
+  find_package(MbedTLS QUIET)
+  if(NOT TARGET MbedTLS::mbedtls)
+    find_path(MBEDTLS_INCLUDE_DIR NAMES mbedtls/ssl.h REQUIRED)
+    find_library(MBEDTLS_LIBRARY NAMES mbedtls REQUIRED)
+    find_library(MBEDX509_LIBRARY NAMES mbedx509 REQUIRED)
+    find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto REQUIRED)
+
+    add_library(MbedTLS::mbedcrypto UNKNOWN IMPORTED)
+    set_target_properties(
+      MbedTLS::mbedcrypto
+      PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
+    )
+    add_library(MbedTLS::mbedx509 UNKNOWN IMPORTED)
+    set_target_properties(
+      MbedTLS::mbedx509
+      PROPERTIES IMPORTED_LOCATION "${MBEDX509_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
+    )
+    add_library(MbedTLS::mbedtls UNKNOWN IMPORTED)
+    set_target_properties(
+      MbedTLS::mbedtls
+      PROPERTIES IMPORTED_LOCATION "${MBEDTLS_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
+    )
+  endif()
 endif()
 
-if(NOT WIN32)
+if(UNIX AND NOT APPLE)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
   find_package(CURL REQUIRED)
@@ -68,8 +97,8 @@ endif()
 find_path(NLOHMANN_JSON_INCLUDE_DIR NAMES nlohmann/json.hpp REQUIRED)
 
 # Build upstream moonlight-common-c (unmodified git submodule) statically
-# Windows obs-deps ships MbedTLS 3.x (with PSA AEAD); Linux distros like Ubuntu 24.04 ship MbedTLS 2.28 + OpenSSL 3.x
-if(WIN32)
+# Windows and macOS obs-deps ship MbedTLS 3.x (with PSA AEAD); Linux distros like Ubuntu 24.04 ship MbedTLS 2.28 + OpenSSL 3.x
+if(WIN32 OR APPLE)
   if(NOT TARGET mbedcrypto)
     add_library(mbedcrypto INTERFACE)
     target_link_libraries(mbedcrypto INTERFACE MbedTLS::mbedcrypto)
@@ -78,14 +107,14 @@ if(WIN32)
   set(MBEDCRYPTO_LIBRARY MbedTLS::mbedcrypto)
   set(MBEDTLS_INCLUDE_DIRS "")
 else()
-  set(USE_MBEDTLS OFF CACHE BOOL "Use OpenSSL in moonlight-common-c on Unix" FORCE)
+  set(USE_MBEDTLS OFF CACHE BOOL "Use OpenSSL in moonlight-common-c on Linux" FORCE)
 endif()
 set(_saved_build_shared "${BUILD_SHARED_LIBS}")
 set(BUILD_SHARED_LIBS OFF)
 add_subdirectory(deps/moonlight-common-c EXCLUDE_FROM_ALL)
 set(BUILD_SHARED_LIBS "${_saved_build_shared}")
 if(TARGET moonlight-common-c)
-  if(WIN32)
+  if(WIN32 OR APPLE)
     target_link_libraries(moonlight-common-c PRIVATE MbedTLS::mbedcrypto)
   endif()
   set_target_properties(moonlight-common-c PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
@@ -94,6 +123,14 @@ if(TARGET moonlight-common-c)
   else()
     target_compile_options(moonlight-common-c PRIVATE -Wno-error -Wno-unused-parameter)
   endif()
+  if(XCODE)
+    set_target_properties(
+      moonlight-common-c
+      PROPERTIES
+        XCODE_ATTRIBUTE_GCC_TREAT_WARNINGS_AS_ERRORS NO
+        XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION NO
+    )
+  endif()
 endif()
 if(TARGET enet)
   set_target_properties(enet PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
@@ -101,6 +138,14 @@ if(TARGET enet)
     target_compile_options(enet PRIVATE /WX- /wd5287)
   else()
     target_compile_options(enet PRIVATE -Wno-error -Wno-unused-parameter)
+  endif()
+  if(XCODE)
+    set_target_properties(
+      enet
+      PROPERTIES
+        XCODE_ATTRIBUTE_GCC_TREAT_WARNINGS_AS_ERRORS NO
+        XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION NO
+    )
   endif()
 endif()
 
@@ -112,6 +157,14 @@ if(MSVC)
   target_compile_options(pugixml PRIVATE /WX-)
 else()
   target_compile_options(pugixml PRIVATE -Wno-error)
+endif()
+if(XCODE)
+  set_target_properties(
+    pugixml
+    PROPERTIES
+      XCODE_ATTRIBUTE_GCC_TREAT_WARNINGS_AS_ERRORS NO
+      XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION NO
+  )
 endif()
 
 # --- Dynamic FFmpeg Sidecar Decoder Backends (Universal OBS 31/32 FFmpeg 7 + OBS 33 FFmpeg 8) ---
@@ -165,10 +218,21 @@ function(add_moonlight_codec_backend target_name backend_label ffmpeg_root)
       OUTPUT_NAME "${target_name}"
       PREFIX ""
   )
+  if(APPLE)
+    set_target_properties(
+      ${target_name}
+      PROPERTIES
+        SUFFIX ".dylib"
+        INSTALL_NAME_DIR "@loader_path"
+        BUILD_WITH_INSTALL_NAME_DIR TRUE
+        XCODE_ATTRIBUTE_INSTALL_PATH "@loader_path"
+        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/../Frameworks"
+    )
+  endif()
   moonlight_enable_sdl(${target_name})
 endfunction()
 
-if(WIN32)
+if(WIN32 OR APPLE)
   add_moonlight_codec_backend(moonlight-dec-ff7 "FFmpeg 7" "${MOONLIGHT_FFMPEG7_DIR}")
   add_moonlight_codec_backend(moonlight-dec-ff8 "FFmpeg 8" "${MOONLIGHT_FFMPEG8_DIR}")
 endif()
@@ -222,8 +286,13 @@ target_link_libraries(
 if(WIN32)
   target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi winhttp wintrust crypt32)
   target_compile_definitions(moonlight-obs-core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
+elseif(APPLE)
+  # On macOS, load FFmpeg 7 / FFmpeg 8 dynamically via moonlight-dec-ff7.dylib / moonlight-dec-ff8.dylib
+  # so a single Universal plugin bundle runs natively on OBS Studio 31, 32, and 33.
+  target_compile_definitions(moonlight-obs-core PRIVATE MOONLIGHT_WITH_CURL=1)
+  target_link_libraries(moonlight-obs-core PUBLIC CURL::libcurl Threads::Threads)
 else()
-  # On Linux / macOS, link system FFmpeg directly in-process via the same CodecBackend ABI
+  # On Linux, link system FFmpeg directly in-process via the same CodecBackend ABI
   target_sources(
     moonlight-obs-core
     PRIVATE
@@ -287,6 +356,30 @@ target_sources(
 if(WIN32)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE shell32)
   add_dependencies(${CMAKE_PROJECT_NAME} moonlight-dec-ff7 moonlight-dec-ff8)
+elseif(APPLE)
+  add_dependencies(${CMAKE_PROJECT_NAME} moonlight-dec-ff7 moonlight-dec-ff8)
+  # Keep static MbedTLS / PSA symbols private to moonlight-obs.plugin so they never collide with OBS's libmbedtls
+  target_link_options(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE
+      "LINKER:-unexported_symbol,_mbedtls_*"
+      "LINKER:-unexported_symbol,_psa_*"
+  )
+  # Copy FFmpeg 7 and FFmpeg 8 sidecar dylibs into moonlight-obs.plugin/Contents/Frameworks/
+  # BEFORE set_target_properties_plugin() registers its POST_BUILD copy to rundir/.
+  add_custom_command(
+    TARGET ${CMAKE_PROJECT_NAME}
+    POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:${CMAKE_PROJECT_NAME}>/Contents/Frameworks"
+    COMMAND
+      "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:moonlight-dec-ff7>"
+      "$<TARGET_BUNDLE_DIR:${CMAKE_PROJECT_NAME}>/Contents/Frameworks/moonlight-dec-ff7.dylib"
+    COMMAND
+      "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:moonlight-dec-ff8>"
+      "$<TARGET_BUNDLE_DIR:${CMAKE_PROJECT_NAME}>/Contents/Frameworks/moonlight-dec-ff8.dylib"
+    COMMENT "Embed FFmpeg 7 and FFmpeg 8 decoder sidecars into ${CMAKE_PROJECT_NAME}.plugin"
+    VERBATIM
+  )
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
@@ -302,6 +395,16 @@ if(MOONLIGHT_OBS_BUILD_TESTS)
     target_link_libraries(moonlight-obs-tests PRIVATE wtsapi32 advapi32)
     target_compile_definitions(moonlight-obs-tests PRIVATE UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
+  elseif(APPLE)
+    add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
+    # Disable Hardened Runtime on the standalone test binary (never shipped) so CI can isolate FF7 vs FF8 via DYLD_LIBRARY_PATH
+    set_target_properties(
+      moonlight-obs-tests
+      PROPERTIES
+        XCODE_ATTRIBUTE_ENABLE_HARDENED_RUNTIME NO
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-"
+        XCODE_ATTRIBUTE_OTHER_CODE_SIGN_FLAGS ""
+    )
   elseif(UNIX AND NOT APPLE)
     target_sources(moonlight-obs-tests PRIVATE src/sender/sunshine-api.hpp src/sender/sunshine-api-linux.cpp)
     target_link_libraries(moonlight-obs-tests PRIVATE OpenSSL::Crypto)

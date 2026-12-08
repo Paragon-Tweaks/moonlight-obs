@@ -6,7 +6,7 @@
 
 [![Latest Release](assets/badge-release.svg)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)
 [![License](https://img.shields.io/badge/License-GPLv3-1f1f1f?style=flat-square&labelColor=111111)](LICENSE)
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%26%20Linux%20x64-1f1f1f?style=flat-square&labelColor=111111)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-1f1f1f?style=flat-square&labelColor=111111)
 ![OBS Studio](https://img.shields.io/badge/OBS%20Studio-31.1%20%2F%2032%20%2F%2033-1f1f1f?style=flat-square&labelColor=111111)
 ![Languages](https://img.shields.io/badge/Languages-14%20Supported-1f1f1f?style=flat-square&labelColor=111111)
 ![Plugin Size](https://img.shields.io/badge/Plugin%20Size-1.3%20MB-1f1f1f?style=flat-square&labelColor=111111)
@@ -72,7 +72,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
   - **Input Disabled by Default**: Keyboard, mouse, and virtual controller input are turned off on the host so OBS can never interfere with your game.
   - **Auto-Reconnect** picks the stream right back up if your Gaming PC reboots or switches displays.
   - Supports **Stereo, 5.1, and 7.1** audio.
-- **Full Windows & Linux Support:** Runs natively on **Windows 10/11 x64** (D3D11 zero-copy + universal FFmpeg 7/8 backends + Win32 Sender) and **Linux x86_64** (VA-API / NVDEC / software system FFmpeg + Qt6 Sender + `.deb` and portable `.tar.gz` packages). Mix and match freely (Windows Gaming PC -> Linux OBS Streaming PC, Linux Gaming PC -> Windows OBS Streaming PC, or same-OS).
+- **Windows, Linux & macOS Support:** Runs natively on **Windows 10/11 x64** (D3D11 zero-copy + universal FFmpeg 7/8 backends + Win32 Sender), **Linux x86_64** (VA-API / NVDEC / software system FFmpeg + Qt6 Sender + `.deb` and portable `.tar.gz` packages), and **macOS 12.0+ Universal (`arm64` + `x86_64`)** (OBS Studio 31.1 / 32 / 33 plugin with Apple **VideoToolbox** hardware decoding + `.pkg` and portable `.zip`). Mix and match freely (e.g., Windows Gaming PC -> Mac or Linux OBS Streaming PC, Linux Gaming PC -> Windows/Mac OBS Streaming PC, or same-OS).
 - **14 Languages Built In:** Full native localization across the OBS Studio plugin, **Moonlight OBS Sender** (Windows & Linux, with `--lang=<code>` override), and the Windows installer: **English, Deutsch (German), Español (Spanish), Français (French), Italiano (Italian), Português (Brasil), Polski (Polish), Русский (Russian), Українська (Ukrainian), Türkçe (Turkish), 日本語 (Japanese), 한국어 (Korean), 简体中文 (Simplified Chinese), and 繁體中文 (Traditional Chinese)**.
 - **Clean GitHub Auto-Updater**:
   - Checks for updates once when OBS starts and shows a popup only when a newer version is out.
@@ -123,6 +123,15 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 - **Arch / Fedora / SteamOS / Other Distros (Portable `.tar.gz`):** Download `moonlight-obs-<version>-linux-x86_64.tar.gz`, extract it, and run `./install-user.sh` to install the plugin into `~/.config/obs-studio/plugins/moonlight-obs` and `moonlight-obs-sender` into `~/.local/bin`.
 - **Linux Gaming PC Note:** Install [Sunshine](https://github.com/LizardByte/Sunshine/releases) via your distro package (`.deb` / `/usr/bin/sunshine`, `/usr/local/bin/sunshine`, `/opt/sunshine`, or `/snap/bin/sunshine`; `moonlight-obs-sender` verifies system-installed Sunshine binaries before authenticating), then run `moonlight-obs-sender --setup-sunshine` (or launch **Moonlight OBS Sender** from your application menu) to tune your GPU encoder and pair with OBS Studio without touching a browser.
 
+### macOS Setup (Streaming PC / OBS Studio 31.1, 32, or 33)
+- **Installer (`.pkg`, Recommended):** Download `moonlight-obs-<version>-macos-universal.pkg` (Universal Apple Silicon + Intel) from **[Latest Release](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)** and open it to install directly into `~/Library/Application Support/obs-studio/plugins/moonlight-obs.plugin`.
+- **Portable (`.zip`):** Download `moonlight-obs-<version>-macos-universal.zip`, extract it, and copy `moonlight-obs.plugin` into `~/Library/Application Support/obs-studio/plugins/`.
+- **Gatekeeper Note (Unsigned macOS Builds):** macOS builds are currently ad-hoc signed (not Apple Developer notarized yet). Right-click the `.pkg` and click **Open** (or allow it in **System Settings -> Privacy & Security**). If macOS blocks the plugin on first OBS launch, clear quarantine once in Terminal:
+  ```bash
+  xattr -dr com.apple.quarantine ~/Library/Application\ Support/obs-studio/plugins/moonlight-obs.plugin
+  ```
+- *Note: macOS currently includes the OBS Studio Streaming PC plugin (with Apple VideoToolbox hardware decoding). Stream from a Windows or Linux Gaming PC running Sunshine + **Moonlight OBS Sender** directly into OBS Studio on your Mac.*
+
 ### Quick Questions
 - **Do I need to open Moonlight OBS Sender every time I stream?** No. After pairing once, Sunshine starts automatically in the background whenever your Gaming PC boots. You only need to open **Moonlight OBS Sender** again if you want to pair another PC, tweak your hardware encoder preset (**Advanced...**), or click **Reset Password & Config**.
 - **Will this hurt my Gaming PC's FPS?** No. Spatial AQ and Pre-Analysis are kept off so video encoding stays strictly on your GPU's separate hardware encoder chip without touching 3D game rendering.
@@ -166,14 +175,24 @@ sudo apt-get install -y obs-studio libsimde-dev cmake ninja-build pkg-config \
 
 This configures, compiles `moonlight-obs.so` and `moonlight-obs-sender`, runs the full automated verification suite (including all 14 locale parity checks), and outputs `.deb` and portable `.tar.gz` packages into `dist/`.
 
+### Building on macOS (Universal `arm64` + `x86_64`)
+
+Requires **Xcode 16+** (macOS 15 SDK) and **CMake 3.28+**:
+
+```bash
+./scripts/build-macos.sh
+```
+
+This downloads OBS Studio 31.1 + Universal `obs-deps` (FFmpeg 7 & FFmpeg 8) + Qt 6.8, builds `moonlight-obs.plugin` with both `moonlight-dec-ff7.dylib` and `moonlight-dec-ff8.dylib`, runs the automated verification suite against both FFmpeg 7 and FFmpeg 8, checks Universal architectures and `otool -L` purity, and outputs `.pkg`, `.zip`, and `SHA256SUMS-macos.txt` into `dist/`.
+
 ### Signed Release & Publish
 
-Official releases are code-signed locally with a Sectigo USB token (`signtool.exe`), Inno Setup 6, and GitHub CLI (`gh`):
+Official releases are code-signed locally on Windows with a Sectigo USB token (`signtool.exe`), Inno Setup 6, and GitHub CLI (`gh`):
 
-- **`scripts\build-signed-local.bat`**: Builds, tests (FFmpeg 7 + FFmpeg 8), signs all binaries and the installer, and packages locally into `dist\` without publishing.
-- **`scripts\build-and-release.bat`**: Builds, tests, signs, pushes the `v<version>` tag, and publishes the GitHub Release (`MoonlightOBS-Setup-<version>.exe`, portable `.zip`, and `SHA256SUMS.txt`).
+- **`scripts\build-signed-local.bat`**: Builds, tests (FFmpeg 7 + FFmpeg 8), signs all Windows binaries and the installer, and packages locally into `dist\` without publishing.
+- **`scripts\build-and-release.bat`**: Builds, tests, and signs the Windows release, automatically downloads and SHA-256 verifies the matching Linux (`.deb` + `.tar.gz`) and macOS Universal (`.pkg` + `.zip`) packages from the green GitHub Actions CI run for `HEAD`, pushes the `v<version>` tag, and publishes all 3 platforms in one unified GitHub Release.
 
-GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatically builds and runs the full test suite on **Windows x64** (both FFmpeg 7 / OBS 31-32 and FFmpeg 8 / OBS 33) and **Ubuntu 24.04 Linux x86_64** on every push to `main` and pull request. Tag pushes do not overwrite signed releases.
+GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatically builds and runs the full test suite on **Windows x64** (FFmpeg 7 / OBS 31-32 and FFmpeg 8 / OBS 33), **Ubuntu 24.04 Linux x86_64**, and **macOS Universal (`arm64` + `x86_64`, FFmpeg 7 & FFmpeg 8)** on every push to `main` and pull request. Tag pushes do not overwrite signed releases.
 
 ---
 

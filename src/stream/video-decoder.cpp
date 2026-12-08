@@ -188,7 +188,7 @@ enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const 
 	// Pick first software pixel format if available; avoid returning a dead hardware format
 	for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
 		if (*p != AV_PIX_FMT_D3D11 && *p != AV_PIX_FMT_DXVA2_VLD && *p != AV_PIX_FMT_CUDA &&
-		    *p != AV_PIX_FMT_VAAPI && *p != AV_PIX_FMT_VDPAU) {
+		    *p != AV_PIX_FMT_VAAPI && *p != AV_PIX_FMT_VDPAU && *p != AV_PIX_FMT_VIDEOTOOLBOX) {
 			return *p;
 		}
 	}

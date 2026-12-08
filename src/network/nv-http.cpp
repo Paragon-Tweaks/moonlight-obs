@@ -216,6 +216,12 @@ socket_t connectWithTimeout(const std::string &host, uint16_t port, int timeoutM
 		if (candidate == kInvalidSocket) {
 			continue;
 		}
+#ifdef SO_NOSIGPIPE
+		{
+			int noSigPipe = 1;
+			setsockopt(candidate, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+		}
+#endif
 
 		setNonBlocking(candidate, true);
 		int rc = connect(candidate, ai->ai_addr, static_cast<int>(ai->ai_addrlen));
@@ -326,7 +332,12 @@ int bioSendCallback(void *ctxPtr, const unsigned char *buf, size_t len)
 		return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
 	}
 
-	int sent = send(ctx->sock, reinterpret_cast<const char *>(buf), static_cast<int>(len), 0);
+#ifdef MSG_NOSIGNAL
+	constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+	constexpr int kSendFlags = 0;
+#endif
+	int sent = static_cast<int>(send(ctx->sock, reinterpret_cast<const char *>(buf), static_cast<int>(len), kSendFlags));
 	if (sent < 0) {
 		if (isWouldBlock(lastSocketError())) {
 			return MBEDTLS_ERR_SSL_WANT_WRITE;

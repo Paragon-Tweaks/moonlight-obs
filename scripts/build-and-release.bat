@@ -4,9 +4,11 @@ title Moonlight OBS - Build, Sign ^& Publish Release
 cd /d "%~dp0.."
 
 echo ============================================================
-echo   Moonlight OBS - Build, Sign ^& Publish Release
+echo   Moonlight OBS - Build, Sign ^& Publish Multi-Platform Release
 echo ============================================================
-echo   Reminder: Plug in your Sectigo USB code-signing token before continuing.
+echo   1. Plug in your Sectigo USB code-signing token.
+echo   2. Make sure HEAD is pushed and GitHub Actions CI is green
+echo      (Linux + macOS packages are pulled and SHA-256 verified automatically).
 echo.
 
 choice /C YN /M "Build, sign, tag, and PUBLISH this release to GitHub now"

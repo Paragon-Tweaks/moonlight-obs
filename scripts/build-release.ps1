@@ -9,7 +9,9 @@ param(
     [switch]$Draft,
     [switch]$AllowDirty,
     [switch]$SkipTests,
-    [switch]$Unsigned
+    [switch]$Unsigned,
+    [switch]$WindowsOnly,
+    [long]$CiRunId = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -156,9 +158,139 @@ function Invoke-SignAndVerify {
     }
 }
 
+function Resolve-CrossPlatformCiAssets {
+    param(
+        [string]$RepoSlug,
+        [string]$HeadCommit,
+        [string]$Version,
+        [string]$DistDir,
+        [string]$CiTempDir,
+        [long]$ExplicitRunId
+    )
+
+    $runId = $ExplicitRunId
+    if ($runId -le 0) {
+        Write-Host "Looking up green GitHub Actions CI run for commit $HeadCommit..." -ForegroundColor Cyan
+        $listProbe = Invoke-NativeProbe -Executable "gh" -Arguments @(
+            "run", "list",
+            "--repo", $RepoSlug,
+            "--commit", $HeadCommit,
+            "--workflow", "release.yml",
+            "--status", "completed",
+            "--limit", "10",
+            "--json", "databaseId,conclusion,status,headSha,url"
+        )
+        if ($listProbe.ExitCode -ne 0) {
+            throw "gh run list failed ($($listProbe.ExitCode)): $($listProbe.Output)"
+        }
+        $runs = @()
+        if ($listProbe.Output) {
+            $parsed = $listProbe.Output | ConvertFrom-Json
+            if ($parsed -is [System.Array]) { $runs = $parsed } elseif ($parsed) { $runs = @($parsed) }
+        }
+        $match = $runs | Where-Object { $_.conclusion -eq "success" -and $_.headSha -eq $HeadCommit } | Select-Object -First 1
+        if (-not $match) {
+            throw "No green GitHub Actions CI run found for HEAD commit $HeadCommit yet. Push HEAD to GitHub and wait for Windows, Linux, and macOS jobs in Actions to pass, then re-run (or pass -WindowsOnly to publish Windows alone)."
+        }
+        $runId = [long]$match.databaseId
+        Write-Host "  Matched green CI run #$runId ($($match.url))" -ForegroundColor Green
+    } else {
+        Write-Host "Using explicit GitHub Actions CI run #$runId..." -ForegroundColor Cyan
+    }
+
+    if (Test-Path -LiteralPath $CiTempDir) {
+        Remove-Item -LiteralPath $CiTempDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $CiTempDir -Force | Out-Null
+
+    $specs = @(
+        @{
+            Label        = "Linux x86_64"
+            ArtifactName = "moonlight-obs-linux-x86_64"
+            SubDir       = "linux"
+            SumsFile     = "SHA256SUMS-linux.txt"
+            RequiredExts = @(".deb", ".tar.gz")
+        },
+        @{
+            Label        = "macOS Universal"
+            ArtifactName = "moonlight-obs-macos-universal"
+            SubDir       = "macos"
+            SumsFile     = "SHA256SUMS-macos.txt"
+            RequiredExts = @(".pkg", ".zip")
+        }
+    )
+
+    $verifiedPaths = @()
+    foreach ($sp in $specs) {
+        $sub = Join-Path $CiTempDir $sp.SubDir
+        New-Item -ItemType Directory -Path $sub -Force | Out-Null
+        Write-Host "Downloading $($sp.Label) artifact '$($sp.ArtifactName)' from CI run #$runId..."
+        $dlProbe = Invoke-NativeProbe -Executable "gh" -Arguments @(
+            "run", "download", "$runId",
+            "--repo", $RepoSlug,
+            "-n", $sp.ArtifactName,
+            "-D", $sub
+        )
+        if ($dlProbe.ExitCode -ne 0) {
+            throw "Failed to download $($sp.Label) CI artifact '$($sp.ArtifactName)' from run #${runId}: $($dlProbe.Output)"
+        }
+
+        $sumsPath = Join-Path $sub $sp.SumsFile
+        if (-not (Test-Path -LiteralPath $sumsPath)) {
+            throw "Missing checksum manifest $($sp.SumsFile) in $($sp.ArtifactName)"
+        }
+
+        $lines = @(Get-Content -LiteralPath $sumsPath -Encoding UTF8 | Where-Object { $_.Trim().Length -gt 0 })
+        if ($lines.Count -lt 2) {
+            throw "Checksum manifest $($sp.SumsFile) has too few entries ($($lines.Count))"
+        }
+
+        $foundNames = @()
+        foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                throw "Malformed checksum line in $($sp.SumsFile): $line"
+            }
+            $expectedHash = $Matches[1].ToLowerInvariant()
+            $fileName = $Matches[2].Trim()
+            if ($fileName.Contains("/") -or $fileName.Contains("\") -or $fileName.Contains("..")) {
+                throw "Unsafe filename in $($sp.SumsFile): $fileName"
+            }
+            if ($fileName -notlike "*$Version*") {
+                throw "Artifact '$fileName' in $($sp.SumsFile) does not match target version '$Version'"
+            }
+            $filePath = Join-Path $sub $fileName
+            if (-not (Test-Path -LiteralPath $filePath)) {
+                throw "File listed in $($sp.SumsFile) is missing from artifact: $fileName"
+            }
+            $actualHash = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 mismatch for ${fileName}: expected $expectedHash, got $actualHash"
+            }
+            $foundNames += $fileName
+        }
+
+        foreach ($ext in $sp.RequiredExts) {
+            if (-not ($foundNames | Where-Object { $_.EndsWith($ext, [System.StringComparison]::OrdinalIgnoreCase) })) {
+                throw "Missing required '$ext' package in $($sp.ArtifactName) (found: $($foundNames -join ', '))"
+            }
+        }
+
+        foreach ($name in ($foundNames + @($sp.SumsFile))) {
+            $src = Join-Path $sub $name
+            $dst = Join-Path $DistDir $name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            $verifiedPaths += $dst
+            Write-Host "  Verified $($sp.Label): $name" -ForegroundColor Green
+        }
+    }
+
+    return $verifiedPaths
+}
+
 Push-Location $RepoRoot
 $DistDir = Join-Path $RepoRoot "dist"
 $StageDir = Join-Path $DistDir "stage"
+$CiTempDir = Join-Path $DistDir "_ci_artifacts"
 
 try {
     $buildspecPath = Join-Path $RepoRoot "buildspec.json"
@@ -369,6 +501,20 @@ try {
         }
         $headCommit = $headProbe.Output.Trim()
 
+        # Pull and SHA-256 verify Linux + macOS packages from the matching green CI run BEFORE creating/pushing git tag
+        $crossPlatformAssets = @()
+        if (-not $WindowsOnly) {
+            $crossPlatformAssets = Resolve-CrossPlatformCiAssets `
+                -RepoSlug $repoSlug `
+                -HeadCommit $headCommit `
+                -Version $Version `
+                -DistDir $DistDir `
+                -CiTempDir $CiTempDir `
+                -ExplicitRunId $CiRunId
+        } else {
+            Write-Host "Skipping Linux and macOS CI artifacts (-WindowsOnly)." -ForegroundColor Yellow
+        }
+
         $tagProbe = Invoke-NativeProbe -Executable "git" -Arguments @("rev-parse", "--verify", "refs/tags/$TagName")
         if ($tagProbe.ExitCode -ne 0) {
             Write-Host "Creating annotated git tag $TagName..."
@@ -405,10 +551,27 @@ try {
             $m = [regex]::Match($clText, "(?ms)^## \[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)")
             if ($m.Success -and $m.Groups[1].Value.Trim().Length -gt 0) {
                 $sectionText = ($m.Groups[1].Value.Trim() -replace '(\r?\n)+---\s*$', '').Trim()
-                $body = "## What's New in Moonlight OBS $TagName`n`n" + $sectionText + "`n`n### Downloads`n" +
-                    "- **``MoonlightOBS-Setup-$Version.exe``** (Recommended): Signed Windows installer for both your **Gaming PC** and **Streaming PC**.`n" +
+                $downloadsSection = "### Downloads`n`n" +
+                    "**Windows (x64, Signed):**`n" +
+                    "- **``MoonlightOBS-Setup-$Version.exe``** (Recommended): Signed Windows installer for both your **Gaming PC** and **Streaming PC** (OBS Studio 31.1 / 32 / 33).`n" +
                     "- **``moonlight-obs-$Version-windows-x64.zip``**: Portable Streaming PC OBS plugin archive (extract into ``C:\ProgramData\obs-studio\plugins\``).`n" +
-                    "- **``SHA256SUMS.txt``**: SHA-256 checksums for both release files.`n"
+                    "- **``SHA256SUMS.txt``**: SHA-256 checksums for Windows release files.`n"
+                if ($crossPlatformAssets.Count -gt 0) {
+                    $debLeaf = ($crossPlatformAssets | Where-Object { $_.EndsWith(".deb") } | Select-Object -First 1 | Split-Path -Leaf)
+                    $tarLeaf = ($crossPlatformAssets | Where-Object { $_.EndsWith(".tar.gz") } | Select-Object -First 1 | Split-Path -Leaf)
+                    $pkgLeaf = ($crossPlatformAssets | Where-Object { $_.EndsWith(".pkg") } | Select-Object -First 1 | Split-Path -Leaf)
+                    $macZipLeaf = ($crossPlatformAssets | Where-Object { $_.EndsWith("-macos-universal.zip") } | Select-Object -First 1 | Split-Path -Leaf)
+                    $downloadsSection += "`n**Linux (x86_64, Ubuntu 24.04+ / Portable):**`n" +
+                        "- **``$debLeaf``**: Debian/Ubuntu package installing both the OBS Studio plugin and the **Moonlight OBS Sender** Qt6 Gaming PC companion app.`n" +
+                        "- **``$tarLeaf``**: Portable Linux bundle with ``install-user.sh`` for Arch, Fedora, SteamOS, and other distros.`n" +
+                        "- **``SHA256SUMS-linux.txt``**: SHA-256 checksums for Linux release files.`n" +
+                        "`n**macOS (Universal Apple Silicon + Intel, OBS Studio 31.1 / 32 / 33):**`n" +
+                        "- **``$pkgLeaf``**: Universal macOS OBS Studio plugin installer (installs into ``~/Library/Application Support/obs-studio/plugins/``).`n" +
+                        "- **``$macZipLeaf``**: Portable Universal ``moonlight-obs.plugin`` bundle.`n" +
+                        "- **``SHA256SUMS-macos.txt``**: SHA-256 checksums for macOS release files.`n" +
+                        "- *macOS Gatekeeper note: macOS packages are ad-hoc signed (not Apple notarized yet). Right-click the ``.pkg`` -> **Open** (or allow in **System Settings -> Privacy & Security**), and if macOS blocks the plugin on first OBS launch, run ``xattr -dr com.apple.quarantine ~/Library/Application\ Support/obs-studio/plugins/moonlight-obs.plugin``.*`n"
+                }
+                $body = "## What's New in Moonlight OBS $TagName`n`n" + $sectionText + "`n`n" + $downloadsSection
                 $notesFilePath = Join-Path $DistDir "release-notes-$TagName.md"
                 [System.IO.File]::WriteAllText($notesFilePath, $body, (New-Object System.Text.UTF8Encoding($false)))
             }
@@ -419,10 +582,11 @@ try {
             $ghArgs += "--generate-notes"
         }
         if ($Draft) { $ghArgs += "--draft" }
-        $ghArgs += @($InstallerPath, $PortableZip, $ChecksumsPath)
+        $allUploadAssets = @($InstallerPath, $PortableZip, $ChecksumsPath) + $crossPlatformAssets
+        $ghArgs += $allUploadAssets
 
         $kind = if ($Draft) { "draft GitHub Release" } else { "GitHub Release" }
-        Write-Host "Publishing $kind $TagName to $repoSlug..."
+        Write-Host "Publishing $kind $TagName to $repoSlug ($($allUploadAssets.Count) assets)..."
         $ghProbe = Invoke-NativeProbe -Executable "gh" -Arguments $ghArgs
         if ($ghProbe.Output) {
             Write-Host $ghProbe.Output
@@ -439,6 +603,9 @@ try {
 finally {
     if (Test-Path -LiteralPath $StageDir) {
         Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $CiTempDir) {
+        Remove-Item -LiteralPath $CiTempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

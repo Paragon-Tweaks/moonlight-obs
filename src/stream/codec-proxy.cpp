@@ -19,6 +19,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <filesystem>
+#include <mach-o/dyld.h>
 #endif
 
 #ifdef MOONLIGHT_INPROCESS_CODEC_BACKEND
@@ -103,6 +107,100 @@ bool isAvcodecAvailable(const wchar_t *avcodecDllName)
 	}
 	return false;
 }
+#elif defined(__APPLE__)
+std::string getCurrentModuleDir()
+{
+	Dl_info info = {};
+	if (dladdr(reinterpret_cast<const void *>(&getCurrentModuleDir), &info) == 0 || !info.dli_fname ||
+	    info.dli_fname[0] == '\0') {
+		return {};
+	}
+	std::error_code ec;
+	std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(info.dli_fname), ec);
+	if (ec || p.empty()) {
+		p = std::filesystem::path(info.dli_fname);
+	}
+	return p.parent_path().string();
+}
+
+const MoonlightCodecBackendApi *tryLoadBackendDylib(const std::string &modDir, const char *dylibName)
+{
+	// Fail closed: never dlopen a bare relative library name (would search CWD / fallback paths).
+	if (modDir.empty() || !dylibName || dylibName[0] == '\0') {
+		return nullptr;
+	}
+	std::filesystem::path base(modDir);
+	if (!base.is_absolute()) {
+		return nullptr;
+	}
+
+	// Check canonical macOS plugin bundle layout (Contents/Frameworks/) first, then sibling test dir.
+	const std::vector<std::filesystem::path> candidates = {
+		base / ".." / "Frameworks" / dylibName,
+		base / dylibName,
+	};
+
+	for (const auto &rawCand : candidates) {
+		std::error_code ec;
+		std::filesystem::path cand = std::filesystem::weakly_canonical(rawCand, ec);
+		if (ec || cand.empty() || !cand.is_absolute()) {
+			continue;
+		}
+		if (!std::filesystem::is_regular_file(cand, ec) || ec) {
+			continue;
+		}
+		void *mod = dlopen(cand.c_str(), RTLD_NOW | RTLD_LOCAL);
+		if (!mod) {
+			continue;
+		}
+		auto getApiFn = reinterpret_cast<MoonlightCodecBackendGetApiFn>(
+			dlsym(mod, "moonlight_codec_backend_get_api"));
+		if (!getApiFn) {
+			dlclose(mod);
+			continue;
+		}
+		const MoonlightCodecBackendApi *api = getApiFn(MOONLIGHT_CODEC_BACKEND_ABI_VERSION);
+		if (!api || api->abiVersion != MOONLIGHT_CODEC_BACKEND_ABI_VERSION) {
+			dlclose(mod);
+			continue;
+		}
+		return api;
+	}
+	return nullptr;
+}
+
+bool isMacAvcodecAvailable(const char *avcodecDylibName)
+{
+	if (!avcodecDylibName || avcodecDylibName[0] == '\0') {
+		return false;
+	}
+	// 1. Check if OBS has already loaded this libavcodec SOVERSION into the process
+	std::string rpathProbe = std::string("@rpath/") + avcodecDylibName;
+	if (void *existing = dlopen(rpathProbe.c_str(), RTLD_LAZY | RTLD_NOLOAD)) {
+		dlclose(existing);
+		return true;
+	}
+	// 2. Check OBS.app/Contents/Frameworks/ relative to the host executable
+	uint32_t exeBufSize = 0;
+	_NSGetExecutablePath(nullptr, &exeBufSize);
+	if (exeBufSize > 0) {
+		std::vector<char> exeBuf(exeBufSize + 1, '\0');
+		if (_NSGetExecutablePath(exeBuf.data(), &exeBufSize) == 0) {
+			std::error_code ec;
+			std::filesystem::path exePath =
+				std::filesystem::weakly_canonical(std::filesystem::path(exeBuf.data()), ec);
+			if (ec || exePath.empty()) {
+				exePath = std::filesystem::path(exeBuf.data());
+			}
+			std::filesystem::path fwCandidate =
+				exePath.parent_path() / ".." / "Frameworks" / avcodecDylibName;
+			if (std::filesystem::exists(fwCandidate, ec) && !ec) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
 #endif
 
 } // namespace
@@ -146,6 +244,42 @@ const MoonlightCodecBackendApi *CodecBackendLoader::getApi(std::string *outError
 
 	g_lastLoadError =
 		"Could not load a matching FFmpeg decoder backend (moonlight-dec-ff7.dll for OBS 31/32 or moonlight-dec-ff8.dll for OBS 33).";
+	if (outError) {
+		*outError = g_lastLoadError;
+	}
+	return nullptr;
+#elif defined(__APPLE__)
+	std::string modDir = getCurrentModuleDir();
+
+	// Optional explicit override for automated tests (ff7 or ff8)
+	const char *envOverride = std::getenv("MOONLIGHT_OBS_CODEC_BACKEND");
+	std::vector<const char *> order;
+	if (envOverride && std::string(envOverride) == "ff7") {
+		order = {"moonlight-dec-ff7.dylib"};
+	} else if (envOverride && std::string(envOverride) == "ff8") {
+		order = {"moonlight-dec-ff8.dylib"};
+	} else if (isMacAvcodecAvailable("libavcodec.62.dylib")) {
+		// OBS 33.x (FFmpeg 8)
+		order = {"moonlight-dec-ff8.dylib", "moonlight-dec-ff7.dylib"};
+	} else if (isMacAvcodecAvailable("libavcodec.61.dylib")) {
+		// OBS 31.x / 32.x (FFmpeg 7)
+		order = {"moonlight-dec-ff7.dylib", "moonlight-dec-ff8.dylib"};
+	} else {
+		// Standalone test process or custom DYLD_LIBRARY_PATH
+		order = {"moonlight-dec-ff8.dylib", "moonlight-dec-ff7.dylib"};
+	}
+
+	for (const char *dylibName : order) {
+		if (const MoonlightCodecBackendApi *api = tryLoadBackendDylib(modDir, dylibName)) {
+			g_loadedApi = api;
+			g_loadedBackendName = api->backendName ? api->backendName : "FFmpeg";
+			g_lastLoadError.clear();
+			return g_loadedApi;
+		}
+	}
+
+	g_lastLoadError =
+		"Could not load a matching FFmpeg decoder backend (moonlight-dec-ff7.dylib for OBS 31/32 or moonlight-dec-ff8.dylib for OBS 33).";
 	if (outError) {
 		*outError = g_lastLoadError;
 	}

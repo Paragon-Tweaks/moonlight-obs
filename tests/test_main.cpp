@@ -1572,6 +1572,30 @@ bool testLinuxSecurityAndConfigInvariants()
 		  << std::endl;
 	return true;
 }
+#elif defined(__APPLE__)
+bool testMacosSecurityAndConfigInvariants()
+{
+	namespace fs = std::filesystem;
+	fs::path tmpRoot = fs::temp_directory_path() / ("moonlight-obs-macos-sec-test-" + std::to_string(getpid()));
+	std::error_code ec;
+	fs::remove_all(tmpRoot, ec);
+	fs::create_directories(tmpRoot, ec);
+
+	fs::path cfgDir = tmpRoot / "obs-plugin-cfg";
+	fs::path cfgFile = cfgDir / "config.json";
+	CHECK(PluginConfig::instance().loadFromFile(cfgFile.string()), "loadFromFile failed");
+	CHECK(PluginConfig::instance().save(), "PluginConfig::save failed");
+
+	struct stat dirSt = {};
+	struct stat fileSt = {};
+	bool permsOk = (stat(cfgDir.c_str(), &dirSt) == 0 && (dirSt.st_mode & 0777) == 0700 &&
+			stat(cfgFile.c_str(), &fileSt) == 0 && (fileSt.st_mode & 0777) == 0600);
+	fs::remove_all(tmpRoot, ec);
+	CHECK(permsOk, "PluginConfig dir/file must be mode 0700/0600 on macOS");
+
+	std::cout << "[PASS] testMacosSecurityAndConfigInvariants (0700/0600 config.json perms)" << std::endl;
+	return true;
+}
 #endif
 
 } // namespace
@@ -1642,6 +1666,8 @@ int main()
 #endif
 #if defined(__linux__)
 	run(testLinuxSecurityAndConfigInvariants());
+#elif defined(__APPLE__)
+	run(testMacosSecurityAndConfigInvariants());
 #endif
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
