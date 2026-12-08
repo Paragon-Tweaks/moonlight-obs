@@ -62,7 +62,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 - **One Installer for Both PCs**: Run `MoonlightOBS-Setup.exe` on your **Gaming PC** and your **Streaming PC**. It automatically installs Sunshine + **Moonlight OBS Sender** on your Gaming PC, installs the OBS plugin on your Streaming PC, opens the scoped LAN Windows Firewall rules on all network profiles, and starts everything for you.
 - **Universal OBS 31.1 / 32 / 33 Support**: Works out of the box on OBS Studio 31.1, 32.x, and 33.x, and automatically switches decoder backends when you update OBS later.
 - **No Browser Needed to Pair**: **Moonlight OBS Sender** sits on your Gaming PC, shows your real Ethernet LAN IP, and pops up a 4-digit PIN box the instant OBS clicks Pair. Zero browser tabs, zero SSL warnings, zero manual Sunshine password setup (plus a one-click **Reset Password & Config** button if you ever forgot an old Sunshine login). Works via auto-reloading LAN discovery or direct IP across different subnets and VLANs.
-- **Zero-FPS-Impact GPU Auto-Optimizer**: Automatically detects your Gaming PC GPU (NVIDIA, AMD, or Intel) and picks the sharpest dedicated hardware encoder preset (**NVENC P7**, **AMD AMF Quality**, or **Intel QuickSync Slow**) with Spatial AQ / Pre-Analysis off so your gaming FPS stays untouched. Includes a preset dropdown under **Advanced...** and automatically re-tunes Sunshine if you ever upgrade or swap GPUs.
+- **Low-Overhead GPU Auto-Optimizer**: Automatically detects your Gaming PC GPU (NVIDIA, AMD, or Intel) and tunes your dedicated hardware encoder (with Spatial AQ, Pre-Analysis, and `nvenc_realtime_hags` GPU preemption off) so your game's 3D queue stays protected. Includes a custom preset dropdown under **Advanced...** (`Auto`, `P7` down to `P1` on NVIDIA, plus matching AMD/Intel presets) and automatically re-tunes Sunshine if you ever upgrade or swap GPUs.
 - **No Extra Window**: Add **Moonlight Source** right inside OBS (`Sources -> + -> Moonlight Source`), just like a capture card. Video and game audio stay in sync on the same source, and you can right-click the source directly to open **Pair / Manage Gaming PC**.
 - **Tear-Free Direct GPU Decoding with AV1 Safety Guard**: Supports **AV1**, **HEVC (H.265)**, **H.264**, and **10-bit HDR** directly on OBS's exact GPU adapter using a synchronized 8-slot reader-aware zero-copy ring buffer, adaptive frame pacing, and HEVC/AV1 Reference Frame Invalidation (prevents tearing and packet-loss FPS drops), while automatically hiding AV1 on Streaming PC GPUs that cannot hardware-decode it.
 - **Made for Dual-PC Gaming**:
@@ -88,7 +88,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 ### Step 1: Install on Your Gaming PC
 1. Download **`MoonlightOBS-Setup-<version>.exe`** from the **[Latest Release](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)** on your **Gaming PC** and run it.
 2. When asked **"Which PC is this?"**, choose **Gaming PC** and click **Next** through to **Finish**.
-   - The installer automatically downloads and installs **Sunshine** (the background capture service), tunes your GPU encoder for maximum stream quality with zero gaming FPS loss, sets up Windows Firewall for your home network, and opens the **Moonlight OBS Sender** companion app.
+   - The installer automatically downloads and installs **Sunshine** (the background capture service), tunes your GPU encoder for minimal gaming overhead and sharp quality, sets up Windows Firewall for your home network, and opens the **Moonlight OBS Sender** companion app.
 3. Wait a few seconds until **Moonlight OBS Sender** shows a green dot (**Sunshine Ready**).
    - *Already had Sunshine installed from before?* If it shows **Sign in to Sunshine**, type your old Sunshine login once, **or** click **Reset Password & Config** to wipe the old login and set everything up cleanly for you.
 4. Leave **Moonlight OBS Sender** open on your Gaming PC while you finish Step 2 and Step 3.
@@ -114,14 +114,22 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 3. Click **OK**. Your Gaming PC video and game audio will show up right away!
    - *Playing a stretched resolution (4:3, 5:4, 16:10, `1440x1080`, etc.) and seeing black bars on the sides?* Open your Moonlight Source properties -> **Video Settings** -> set **Black Bars / Stretched Res** to **Auto-Crop & Stretch to Fill (Stretched Res)** (or pick a 4:3, 5:4, or 16:10 preset).
 
-### Linux Setup (Ubuntu / Debian `.deb` or Portable `.tar.gz`)
+### Linux Setup (Ubuntu / Debian, Arch / CachyOS, or Portable)
 - **Ubuntu / Debian (`.deb`):** Download `moonlight-obs-<version>-x86_64-linux-gnu.deb` from **[Latest Release](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)** and install:
   ```bash
   sudo apt install ./moonlight-obs-<version>-x86_64-linux-gnu.deb
   ```
   This installs the OBS Studio plugin (`moonlight-obs.so` + all 14 locales) and the **Moonlight OBS Sender** Qt6 companion app (`moonlight-obs-sender`) for Linux Gaming PCs.
-- **Arch / Fedora / SteamOS / Other Distros (Portable `.tar.gz`):** Download `moonlight-obs-<version>-linux-x86_64.tar.gz`, extract it, and run `./install-user.sh` to install the plugin into `~/.config/obs-studio/plugins/moonlight-obs` and `moonlight-obs-sender` into `~/.local/bin`.
-- **Linux Gaming PC Note:** Install [Sunshine](https://github.com/LizardByte/Sunshine/releases) via your distro package (`.deb` / `/usr/bin/sunshine`, `/usr/local/bin/sunshine`, `/opt/sunshine`, or `/snap/bin/sunshine`; `moonlight-obs-sender` verifies system-installed Sunshine binaries before authenticating), then run `moonlight-obs-sender --setup-sunshine` (or launch **Moonlight OBS Sender** from your application menu) to tune your GPU encoder and pair with OBS Studio without touching a browser.
+- **Arch Linux / CachyOS / EndeavourOS (Native Package via `PKGBUILD`):** Rolling distros ship newer FFmpeg/MbedTLS SONAMEs than Ubuntu 24.04, so build a native pacman package in ~15 seconds (auto-detects `mbedtls3` alongside `mbedtls 4.x`, GCC 16, OpenSSL 4.x, and FFmpeg 7/8/9):
+  ```bash
+  sudo pacman -S --needed base-devel cmake ninja pkgconf git obs-studio qt6-base ffmpeg mbedtls3 openssl nlohmann-json curl simde libva libdrm
+  git clone --recursive https://github.com/Paragon-Tweaks/moonlight-obs.git
+  cd moonlight-obs/packaging/arch
+  makepkg -si
+  ```
+  *(Or run `./scripts/build-linux.sh --install-user` from the repo root to install into `~/.config/obs-studio/plugins/moonlight-obs` and `~/.local/bin` without sudo.)*
+- **Fedora / SteamOS / Other Distros:** Either extract `moonlight-obs-<version>-linux-x86_64.tar.gz` (for Ubuntu 24.04-compatible distros) and run `./install-user.sh`, or build natively for your distro's FFmpeg/MbedTLS libraries with `git clone --recursive` followed by `./scripts/build-linux.sh --install-user`.
+- **Linux Gaming PC Note:** Install [Sunshine](https://github.com/LizardByte/Sunshine/releases) via your distro package (e.g., `sudo pacman -S sunshine` on CachyOS or official `.deb` on Ubuntu/Debian; `moonlight-obs-sender` verifies system-installed Sunshine binaries before authenticating), then run `moonlight-obs-sender --setup-sunshine` (or launch **Moonlight OBS Sender** from your application menu) to tune your GPU encoder and pair with OBS Studio without touching a browser.
 
 ### macOS Setup (Streaming PC / OBS Studio 31.1, 32, or 33)
 - **Installer (`.pkg`, Recommended):** Download `moonlight-obs-<version>-macos-universal.pkg` (Universal Apple Silicon + Intel) from **[Latest Release](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)** and open it to install directly into `~/Library/Application Support/obs-studio/plugins/moonlight-obs.plugin`.
@@ -134,7 +142,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 
 ### Quick Questions
 - **Do I need to open Moonlight OBS Sender every time I stream?** No. After pairing once, Sunshine starts automatically in the background whenever your Gaming PC boots. You only need to open **Moonlight OBS Sender** again if you want to pair another PC, tweak your hardware encoder preset (**Advanced...**), or click **Reset Password & Config**.
-- **Will this hurt my Gaming PC's FPS?** No. Spatial AQ and Pre-Analysis are kept off so video encoding stays strictly on your GPU's separate hardware encoder chip without touching 3D game rendering.
+- **Will this hurt my Gaming PC's FPS?** In CPU-bound esports games with an FPS cap, the impact is minimal (typically ~0 to 2%) because encoding runs on the GPU's dedicated hardware encoder with Spatial AQ, Pre-Analysis, and `nvenc_realtime_hags` GPU preemption disabled. On 99% GPU-bound benchmarks, DXGI capture and color conversion take a small GPU slice (you can switch NVENC from `P7` down to `P1` in Sender **Advanced...** to minimize overhead further; only a hardware capture card has literally 0% GPU touch).
 - **Can I still hear my game in my gaming headset?** Yes. **Keep Audio Playing on Gaming PC** is on by default, so your headset and OBS both get game audio at the same time.
 - **How do I manage or re-pair hosts later?** Right-click your **Moonlight Source** in OBS and choose **Pair / Manage Gaming PC...**, or open **Tools -> Moonlight Settings**.
 

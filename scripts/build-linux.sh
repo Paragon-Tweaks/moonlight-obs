@@ -5,15 +5,22 @@ umask 022
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-PRESET="${MOONLIGHT_LINUX_PRESET:-ubuntu-x86_64}"
+IS_DEBIAN=0
+if command -v dpkg-shlibdeps >/dev/null 2>&1 || [[ -f /etc/debian_version ]]; then
+  IS_DEBIAN=1
+fi
+
+PRESET="${MOONLIGHT_LINUX_PRESET:-}"
 BUILD_DIR="${ROOT_DIR}/build_x86_64"
+CI_MODE=0
 SKIP_TESTS=0
 DO_PACKAGE=1
+DO_INSTALL_USER=0
 
 for arg in "$@"; do
   case "$arg" in
     --ci)
-      PRESET="ubuntu-ci-x86_64"
+      CI_MODE=1
       ;;
     --skip-tests)
       SKIP_TESTS=1
@@ -21,8 +28,11 @@ for arg in "$@"; do
     --no-package)
       DO_PACKAGE=0
       ;;
+    --install-user)
+      DO_INSTALL_USER=1
+      ;;
     -h|--help)
-      echo "Usage: $0 [--ci] [--skip-tests] [--no-package]"
+      echo "Usage: $0 [--ci] [--skip-tests] [--no-package] [--install-user]"
       exit 0
       ;;
     *)
@@ -32,21 +42,58 @@ for arg in "$@"; do
   esac
 done
 
+# Ensure nested git submodules (moonlight-common-c + enet + nanors) are present
+if [[ ! -f "${ROOT_DIR}/deps/moonlight-common-c/enet/CMakeLists.txt" ]]; then
+  if [[ -d "${ROOT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
+    echo "=== Initializing missing git submodules (moonlight-common-c / enet / nanors) ==="
+    git submodule update --init --recursive
+  else
+    echo "ERROR: Missing deps/moonlight-common-c/enet submodule. Clone with: git clone --recursive https://github.com/Paragon-Tweaks/moonlight-obs.git" >&2
+    exit 1
+  fi
+fi
+
 VERSION="$(python3 -c 'import json; print(json.load(open("buildspec.json"))["version"])')"
 ARCH="$(uname -m)"
 
-echo "=== Configuring Moonlight OBS v${VERSION} (${PRESET}) ==="
-cmake --preset "${PRESET}" -DCMAKE_INSTALL_PREFIX=/usr
+if [[ -z "${PRESET}" && "${IS_DEBIAN}" -eq 1 ]]; then
+  if [[ "${CI_MODE}" -eq 1 ]]; then
+    PRESET="ubuntu-ci-x86_64"
+  else
+    PRESET="ubuntu-x86_64"
+  fi
+fi
 
-echo "=== Building OBS plugin, Linux Sender, and tests ==="
-cmake --build --preset "${PRESET}" --parallel
+if [[ -n "${PRESET}" ]]; then
+  echo "=== Configuring Moonlight OBS v${VERSION} (${PRESET}) ==="
+  cmake --preset "${PRESET}" -DCMAKE_INSTALL_PREFIX=/usr
+  echo "=== Building OBS plugin, Linux Sender, and tests ==="
+  cmake --build --preset "${PRESET}" --parallel
+else
+  # Generic Linux build for Arch / CachyOS / Fedora / openSUSE / SteamOS (uses standard distro GNUInstallDirs)
+  echo "=== Configuring Moonlight OBS v${VERSION} (Linux ${ARCH}, Ninja) ==="
+  CMAKE_EXTRA=()
+  if [[ "${CI_MODE}" -eq 1 ]]; then
+    CMAKE_EXTRA+=(-DCMAKE_COMPILE_WARNING_AS_ERROR=ON)
+  else
+    CMAKE_EXTRA+=(-DCMAKE_COMPILE_WARNING_AS_ERROR=OFF)
+  fi
+  cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -G Ninja \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DENABLE_FRONTEND_API=ON \
+    -DENABLE_QT=ON \
+    "${CMAKE_EXTRA[@]}"
+  echo "=== Building OBS plugin, Linux Sender, and tests ==="
+  cmake --build "${BUILD_DIR}" --parallel
+fi
 
 if [[ "${SKIP_TESTS}" -eq 0 ]]; then
   echo "=== Running automated test suite ==="
   "${BUILD_DIR}/moonlight-obs-tests"
 fi
 
-if [[ "${DO_PACKAGE}" -eq 0 ]]; then
+if [[ "${DO_PACKAGE}" -eq 0 && "${DO_INSTALL_USER}" -eq 0 ]]; then
   echo "=== Skipping packaging (--no-package) ==="
   exit 0
 fi
@@ -57,23 +104,28 @@ TAR_NAME="moonlight-obs-${VERSION}-linux-${ARCH}.tar.gz"
 rm -rf "${STAGE_ROOT}" "${ROOT_DIR}/release"
 mkdir -p "${DIST_DIR}" "${STAGE_ROOT}"
 
-echo "=== Building Debian package (.deb) via CPack ==="
-chmod -R go-w "${ROOT_DIR}/data"
-(
-  cd "${BUILD_DIR}"
-  cpack -G DEB -B "${ROOT_DIR}/release"
-)
+BUILT_DEB=0
+if [[ "${DO_PACKAGE}" -eq 1 && "${IS_DEBIAN}" -eq 1 ]] && command -v dpkg-shlibdeps >/dev/null 2>&1; then
+  echo "=== Building Debian package (.deb) via CPack ==="
+  chmod -R go-w "${ROOT_DIR}/data"
+  (
+    cd "${BUILD_DIR}"
+    cpack -G DEB -B "${ROOT_DIR}/release"
+  )
 
-for deb in "${ROOT_DIR}/release"/*.deb; do
-  if [[ -f "${deb}" ]]; then
-    cp -f "${deb}" "${DIST_DIR}/"
-  fi
-done
+  for deb in "${ROOT_DIR}/release"/*.deb; do
+    if [[ -f "${deb}" ]]; then
+      cp -f "${deb}" "${DIST_DIR}/"
+      BUILT_DEB=1
+    fi
+  done
+elif [[ "${DO_PACKAGE}" -eq 1 ]]; then
+  echo "=== Skipping .deb packaging (non-Debian distro detected; building native portable bundle) ==="
+fi
 
-echo "=== Building portable Linux tarball (${TAR_NAME}) ==="
+echo "=== Staging Linux binaries (${TAR_NAME}) ==="
 DESTDIR="${STAGE_ROOT}" cmake --install "${BUILD_DIR}"
 
-# Also create an OBS user-plugin-compatible tree inside the tarball alongside /usr layout
 PORTABLE_DIR="${BUILD_DIR}/portable_bundle/moonlight-obs-${VERSION}-linux-${ARCH}"
 rm -rf "${BUILD_DIR}/portable_bundle"
 mkdir -p \
@@ -126,13 +178,24 @@ echo "Installed Sender app to: ${BIN_DIR}/moonlight-obs-sender"
 EOF
 chmod +x "${PORTABLE_DIR}/install-user.sh"
 
-tar -C "${BUILD_DIR}/portable_bundle" -czf "${DIST_DIR}/${TAR_NAME}" "moonlight-obs-${VERSION}-linux-${ARCH}"
+if [[ "${DO_INSTALL_USER}" -eq 1 ]]; then
+  echo "=== Installing for current user (--install-user) ==="
+  "${PORTABLE_DIR}/install-user.sh"
+fi
 
-echo "=== Generating Linux SHA256SUMS ==="
-(
-  cd "${DIST_DIR}"
-  sha256sum *.deb "${TAR_NAME}" > SHA256SUMS-linux.txt
-)
+if [[ "${DO_PACKAGE}" -eq 1 ]]; then
+  tar -C "${BUILD_DIR}/portable_bundle" -czf "${DIST_DIR}/${TAR_NAME}" "moonlight-obs-${VERSION}-linux-${ARCH}"
 
-echo "=== Done! Artifacts in ${DIST_DIR} ==="
-ls -lh "${DIST_DIR}"
+  echo "=== Generating Linux SHA256SUMS ==="
+  (
+    cd "${DIST_DIR}"
+    if [[ "${BUILT_DEB}" -eq 1 ]]; then
+      sha256sum *.deb "${TAR_NAME}" > SHA256SUMS-linux.txt
+    else
+      sha256sum "${TAR_NAME}" > SHA256SUMS-linux.txt
+    fi
+  )
+
+  echo "=== Done! Artifacts in ${DIST_DIR} ==="
+  ls -lh "${DIST_DIR}"
+fi

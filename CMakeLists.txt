@@ -60,28 +60,86 @@ if(APPLE)
   find_package(CURL REQUIRED)
   find_package(Threads REQUIRED)
 else()
-  find_package(MbedTLS QUIET)
-  if(NOT TARGET MbedTLS::mbedtls)
-    find_path(MBEDTLS_INCLUDE_DIR NAMES mbedtls/ssl.h REQUIRED)
-    find_library(MBEDTLS_LIBRARY NAMES mbedtls REQUIRED)
-    find_library(MBEDX509_LIBRARY NAMES mbedx509 REQUIRED)
-    find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto REQUIRED)
+  # On rolling Linux distros (e.g., Arch / CachyOS) where mbedtls 4.x (TF-PSA-Crypto) coexists with
+  # mbedtls3 (which obs-studio itself links), prefer mbedtls3 first so moonlight-obs matches OBS's ABI.
+  if(UNIX AND NOT APPLE)
+    foreach(_mbed3_dir IN ITEMS "/usr/lib/mbedtls3/cmake/MbedTLS" "/usr/lib64/mbedtls3/cmake/MbedTLS" "/usr/local/lib/mbedtls3/cmake/MbedTLS")
+      if(EXISTS "${_mbed3_dir}/MbedTLSConfig.cmake")
+        find_package(MbedTLS CONFIG QUIET PATHS "${_mbed3_dir}" NO_DEFAULT_PATH)
+        if(TARGET MbedTLS::mbedtls AND TARGET MbedTLS::mbedcrypto)
+          message(STATUS "Using MbedTLS 3.x from ${_mbed3_dir} (matches OBS Studio ABI)")
+          break()
+        endif()
+      endif()
+    endforeach()
+  endif()
 
-    add_library(MbedTLS::mbedcrypto UNKNOWN IMPORTED)
-    set_target_properties(
-      MbedTLS::mbedcrypto
-      PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
+  if(NOT TARGET MbedTLS::mbedtls OR NOT TARGET MbedTLS::mbedcrypto)
+    find_package(MbedTLS QUIET)
+  endif()
+
+  if(NOT TARGET MbedTLS::mbedtls OR NOT TARGET MbedTLS::mbedcrypto)
+    find_path(
+      MBEDTLS_INCLUDE_DIR
+      NAMES mbedtls/ssl.h
+      HINTS /usr/include/mbedtls3 /usr/local/include/mbedtls3
     )
-    add_library(MbedTLS::mbedx509 UNKNOWN IMPORTED)
-    set_target_properties(
-      MbedTLS::mbedx509
-      PROPERTIES IMPORTED_LOCATION "${MBEDX509_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
+    find_library(
+      MBEDTLS_LIBRARY
+      NAMES mbedtls
+      HINTS /usr/lib/mbedtls3 /usr/lib64/mbedtls3 /usr/local/lib/mbedtls3
     )
-    add_library(MbedTLS::mbedtls UNKNOWN IMPORTED)
-    set_target_properties(
-      MbedTLS::mbedtls
-      PROPERTIES IMPORTED_LOCATION "${MBEDTLS_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
+    find_library(
+      MBEDX509_LIBRARY
+      NAMES mbedx509
+      HINTS /usr/lib/mbedtls3 /usr/lib64/mbedtls3 /usr/local/lib/mbedtls3
     )
+    find_library(
+      MBEDCRYPTO_LIBRARY
+      NAMES mbedcrypto
+      HINTS /usr/lib/mbedtls3 /usr/lib64/mbedtls3 /usr/local/lib/mbedtls3
+    )
+
+    if(NOT MBEDTLS_INCLUDE_DIR OR NOT MBEDTLS_LIBRARY OR NOT MBEDX509_LIBRARY OR NOT MBEDCRYPTO_LIBRARY)
+      message(
+        FATAL_ERROR
+        "MbedTLS 2.x or 3.x (with mbedtls, mbedx509, and mbedcrypto) is required. "
+        "On Arch/CachyOS install 'mbedtls3' (already pulled in by obs-studio); on Debian/Ubuntu install 'libmbedtls-dev'."
+      )
+    endif()
+
+    if(EXISTS "${MBEDTLS_INCLUDE_DIR}/mbedtls/build_info.h")
+      file(READ "${MBEDTLS_INCLUDE_DIR}/mbedtls/build_info.h" _mbed_build_info)
+      if(_mbed_build_info MATCHES "#define[ \t]+MBEDTLS_VERSION_MAJOR[ \t]+4")
+        message(
+          FATAL_ERROR
+          "Found MbedTLS 4.x in ${MBEDTLS_INCLUDE_DIR}, which removed legacy TLS/X.509/RSA APIs. "
+          "Install 'mbedtls3' (on Arch/CachyOS) or pass -DMbedTLS_DIR=/usr/lib/mbedtls3/cmake/MbedTLS."
+        )
+      endif()
+    endif()
+
+    if(NOT TARGET MbedTLS::mbedcrypto)
+      add_library(MbedTLS::mbedcrypto UNKNOWN IMPORTED)
+      set_target_properties(
+        MbedTLS::mbedcrypto
+        PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
+      )
+    endif()
+    if(NOT TARGET MbedTLS::mbedx509)
+      add_library(MbedTLS::mbedx509 UNKNOWN IMPORTED)
+      set_target_properties(
+        MbedTLS::mbedx509
+        PROPERTIES IMPORTED_LOCATION "${MBEDX509_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
+      )
+    endif()
+    if(NOT TARGET MbedTLS::mbedtls)
+      add_library(MbedTLS::mbedtls UNKNOWN IMPORTED)
+      set_target_properties(
+        MbedTLS::mbedtls
+        PROPERTIES IMPORTED_LOCATION "${MBEDTLS_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
+      )
+    endif()
   endif()
 endif()
 
@@ -108,6 +166,16 @@ if(WIN32 OR APPLE)
   set(MBEDTLS_INCLUDE_DIRS "")
 else()
   set(USE_MBEDTLS OFF CACHE BOOL "Use OpenSSL in moonlight-common-c on Linux" FORCE)
+endif()
+if(
+  NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/moonlight-common-c/CMakeLists.txt"
+  OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/moonlight-common-c/enet/CMakeLists.txt"
+)
+  message(
+    FATAL_ERROR
+    "Missing git submodules under deps/moonlight-common-c (including nested enet/nanors). "
+    "Clone with 'git clone --recursive' or run 'git submodule update --init --recursive'."
+  )
 endif()
 set(_saved_build_shared "${BUILD_SHARED_LIBS}")
 set(BUILD_SHARED_LIBS OFF)

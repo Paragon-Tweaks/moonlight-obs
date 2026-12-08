@@ -776,9 +776,13 @@ bool computeSunshineSpkiPin(std::string &outPin, std::string &outError)
 		return false;
 	}
 
-	X509_PUBKEY *pubkey = X509_get_X509_PUBKEY(cert);
+	const X509_PUBKEY *pubkey = X509_get_X509_PUBKEY(cert);
 	unsigned char *der = nullptr;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
 	int derLen = pubkey ? i2d_X509_PUBKEY(pubkey, &der) : -1;
+#else
+	int derLen = pubkey ? i2d_X509_PUBKEY(const_cast<X509_PUBKEY *>(pubkey), &der) : -1;
+#endif
 	X509_free(cert);
 	if (derLen <= 0 || !der) {
 		if (der) {
@@ -1395,7 +1399,9 @@ bool SunshineApi::startOrRestartService(bool restartIfRunning, std::string &outE
 		}
 	}
 
-	if (!spawnDetached({bin})) {
+	std::vector<std::string> launchArgs;
+	launchArgs.push_back(bin);
+	if (!spawnDetached(launchArgs)) {
 		outError = "Failed to launch Sunshine process.";
 		return false;
 	}

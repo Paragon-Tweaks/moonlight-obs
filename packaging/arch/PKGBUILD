@@ -1,0 +1,68 @@
+# Maintainer: Paragon Tweaks <support@paragontweaks.net>
+# Native Arch Linux / CachyOS / EndeavourOS PKGBUILD for Moonlight OBS
+#
+# Usage from a recursive git clone:
+#   cd packaging/arch && makepkg -si
+
+pkgname=moonlight-obs
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Native low-latency Moonlight/Sunshine OBS Studio source plugin and Gaming PC Sender companion app"
+arch=('x86_64')
+url="https://github.com/Paragon-Tweaks/moonlight-obs"
+license=('GPL-3.0-or-later')
+depends=(
+  'obs-studio'
+  'qt6-base'
+  'ffmpeg'
+  'mbedtls3'
+  'openssl'
+  'curl'
+)
+makedepends=(
+  'cmake'
+  'ninja'
+  'pkgconf'
+  'nlohmann-json'
+  'simde'
+  'libva'
+  'libdrm'
+)
+optdepends=(
+  'sunshine: Host game-streaming service for Linux Gaming PCs'
+)
+
+_repo_root="$(cd "${startdir}/../.." && pwd)"
+
+prepare() {
+  if [[ ! -f "${_repo_root}/deps/moonlight-common-c/enet/CMakeLists.txt" ]]; then
+    if [[ -d "${_repo_root}/.git" ]] && command -v git >/dev/null 2>&1; then
+      git -C "${_repo_root}" submodule update --init --recursive
+    else
+      echo "ERROR: Missing git submodules under deps/moonlight-common-c. Run: git submodule update --init --recursive" >&2
+      return 1
+    fi
+  fi
+}
+
+build() {
+  cmake -S "${_repo_root}" -B "${srcdir}/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DENABLE_FRONTEND_API=ON \
+    -DENABLE_QT=ON \
+    -DMOONLIGHT_OBS_BUILD_TESTS=ON \
+    -DMOONLIGHT_OBS_BUILD_SENDER=ON
+  cmake --build "${srcdir}/build" --parallel
+}
+
+check() {
+  "${srcdir}/build/moonlight-obs-tests"
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install "${srcdir}/build"
+  install -Dm644 "${_repo_root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
