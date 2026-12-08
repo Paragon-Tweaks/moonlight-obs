@@ -2,6 +2,15 @@
 
 All notable changes to **Moonlight OBS** are documented here.
 
+## [0.2.2] - 2026-12-07
+
+### In-App Auto-Updater Fix
+- **Fixed One-Click Installer Download Redirects:** Fixed the OBS in-app updater falsely rejecting GitHub Releases download redirects (`release-assets.githubusercontent.com`) with `"Update download was redirected to an untrusted location"` when GitHub's signed Azure SAS query string contained `%2F` (`application%2Foctet-stream`). Encoded path-traversal checks (`%2e`, `%2f`, `%5c`) are now scoped strictly to the host and path portion before `?` / `#`, while full HTTPS host pinning, Authenticode verification (`CN=London Green`), and file-lock protection remain enforced.
+
+**Full Changelog**: https://github.com/Paragon-Tweaks/moonlight-obs/compare/v0.2.1...v0.2.2
+
+---
+
 ## [0.2.1] - 2026-12-07
 
 ### Pairing Reliability Improvements
