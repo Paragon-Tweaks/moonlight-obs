@@ -4,7 +4,7 @@
 
 # <img src="assets/app.png" alt="Moonlight OBS" width="38" align="absmiddle" /> Moonlight OBS
 
-[![Latest Release](https://img.shields.io/github/v/release/Paragon-Tweaks/moonlight-obs?style=flat-square&color=2ea043&labelColor=111111&label=Release)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)
+[![Latest Release](https://img.shields.io/badge/Release-v0.2.1-2ea043?style=flat-square&labelColor=111111)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)
 [![License](https://img.shields.io/badge/License-GPLv3-1f1f1f?style=flat-square&labelColor=111111)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-1f1f1f?style=flat-square&labelColor=111111)
 ![OBS Studio](https://img.shields.io/badge/OBS%20Studio-31.1%20%2F%2032%20%2F%2033-1f1f1f?style=flat-square&labelColor=111111)
