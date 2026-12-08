@@ -48,10 +48,10 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 
 ## Key Features
 
-- **One Installer for Both PCs**: Run `MoonlightOBS-Setup.exe` on your **Gaming PC** and your **Streaming PC**. It installs the right tools, opens the right Windows Firewall ports on all network profiles, and starts everything automatically.
+- **One Installer for Both PCs**: Run `MoonlightOBS-Setup.exe` on your **Gaming PC** and your **Streaming PC**. It automatically installs Sunshine + **Moonlight OBS Sender** on your Gaming PC, installs the OBS plugin on your Streaming PC, opens the scoped LAN Windows Firewall rules on all network profiles, and starts everything for you.
 - **Universal OBS 31.1 / 32 / 33 Support**: Works out of the box on OBS Studio 31.1, 32.x, and 33.x, and automatically switches decoder backends when you update OBS later.
-- **No Browser Needed to Pair**: **Moonlight OBS Sender** sits on your Gaming PC, shows your real Ethernet LAN IP, and pops up a 4-digit PIN box the instant OBS clicks Pair. Zero browser tabs, zero SSL warnings, zero Sunshine password setup. Works via auto-reloading LAN discovery or direct IP across different subnets and VLANs.
-- **Continuous GPU Auto-Optimizer**: Automatically detects your Gaming PC GPU (NVIDIA, AMD, or Intel) and configures optimal dual-PC encoder settings with zero gaming FPS impact. If you later swap or upgrade your GPU (even switching NVIDIA to AMD), it automatically re-tunes Sunshine for the new card.
+- **No Browser Needed to Pair**: **Moonlight OBS Sender** sits on your Gaming PC, shows your real Ethernet LAN IP, and pops up a 4-digit PIN box the instant OBS clicks Pair. Zero browser tabs, zero SSL warnings, zero manual Sunshine password setup (plus a one-click **Reset Password & Config** button if you ever forgot an old Sunshine login). Works via auto-reloading LAN discovery or direct IP across different subnets and VLANs.
+- **Zero-FPS-Impact GPU Auto-Optimizer**: Automatically detects your Gaming PC GPU (NVIDIA, AMD, or Intel) and picks the sharpest dedicated hardware encoder preset (**NVENC P7**, **AMD AMF Quality**, or **Intel QuickSync Slow**) with Spatial AQ / Pre-Analysis off so your gaming FPS stays untouched. Includes a preset dropdown under **Advanced...** and automatically re-tunes Sunshine if you ever upgrade or swap GPUs.
 - **No Extra Window**: Add **Moonlight Source** right inside OBS (`Sources -> + -> Moonlight Source`), just like a capture card. Video and game audio stay in sync on the same source, and you can right-click the source directly to open **Pair / Manage Gaming PC**.
 - **Tear-Free Direct GPU Decoding with AV1 Safety Guard**: Supports **AV1**, **HEVC (H.265)**, **H.264**, and **10-bit HDR** directly on OBS's exact GPU adapter using a synchronized 8-slot reader-aware zero-copy ring buffer, adaptive frame pacing, and HEVC/AV1 Reference Frame Invalidation (prevents tearing and packet-loss FPS drops), while automatically hiding AV1 on Streaming PC GPUs that cannot hardware-decode it.
 - **Made for Dual-PC Gaming**:
@@ -68,23 +68,44 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 
 ---
 
-## Quick Start (2-Minute Setup)
+## Easy Setup Guide (2 Minutes)
 
-### 1. On Your Gaming PC
-1. Run **`MoonlightOBS-Setup-<version>.exe`** and select **Gaming PC**.
-2. The installer automatically downloads/configures Sunshine as a background service, opens Windows Firewall ports, optimizes your GPU encoder settings, and launches **Moonlight OBS Sender**.
-3. Leave **Moonlight OBS Sender** open (it shows your Gaming PC's LAN IP and waits for OBS).
+> **Before you start:** Plug both your **Gaming PC** and **Streaming PC** into your router with Ethernet cables (Wi-Fi works, but wired Ethernet gives the lowest delay and zero stutters). You do **not** need to install Sunshine or anything else beforehand; the installer does everything for you.
 
-### 2. On Your Streaming PC (OBS Studio)
-1. Close OBS Studio, run **`MoonlightOBS-Setup-<version>.exe`**, and select **Streaming PC**.
-   - *(Portable zip users: extract `moonlight-obs-<version>-windows-x64.zip` into `C:\ProgramData\obs-studio\plugins\`.)*
-2. Open **OBS Studio** (`31.1+`, `32.x`, or `33.x`).
-3. Go to **Tools -> Moonlight Settings** (or add a **Moonlight Source** and right-click it -> **Pair / Manage Gaming PC**), wait for your Gaming PC to appear automatically (or type its direct IP shown in Moonlight OBS Sender if on a different subnet), and click **Pair**.
-4. Type the 4-digit PIN shown in OBS into **Moonlight OBS Sender** on your Gaming PC and click **Pair Now**.
-5. In OBS, click **Sources -> `+` -> Moonlight Source**:
-   - Pick your paired **Host PC** and select **Desktop**.
-   - Choose your **Resolution**, **FPS**, **Bitrate** (60 to 150 Mbps over wired Ethernet), and **Video Codec** (`Auto` or `AV1` / `HEVC`).
-   - Click **OK**. Your Gaming PC video and audio will appear immediately.
+### Step 1: Install on Your Gaming PC
+1. Download **`MoonlightOBS-Setup-<version>.exe`** from the **[Latest Release](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)** on your **Gaming PC** and run it.
+2. When asked **"Which PC is this?"**, choose **Gaming PC** and click **Next** through to **Finish**.
+   - The installer automatically downloads and installs **Sunshine** (the background capture service), tunes your GPU encoder for maximum stream quality with zero gaming FPS loss, sets up Windows Firewall for your home network, and opens the **Moonlight OBS Sender** companion app.
+3. Wait a few seconds until **Moonlight OBS Sender** shows a green dot (**Sunshine Ready**).
+   - *Already had Sunshine installed from before?* If it shows **Sign in to Sunshine**, type your old Sunshine login once, **or** click **Reset Password & Config** to wipe the old login and set everything up cleanly for you.
+4. Leave **Moonlight OBS Sender** open on your Gaming PC while you finish Step 2 and Step 3.
+
+### Step 2: Install on Your Streaming PC (OBS Studio)
+1. Close **OBS Studio** on your **Streaming PC**.
+2. Download and run that same **`MoonlightOBS-Setup-<version>.exe`** on your **Streaming PC**.
+3. When asked **"Which PC is this?"**, choose **Streaming PC** and click **Next** through to **Finish**.
+   - *(Portable OBS users: download `moonlight-obs-<version>-windows-x64.zip` instead and extract the `moonlight-obs` folder into `C:\ProgramData\obs-studio\plugins\`.)*
+4. Open **OBS Studio** (`31.1`, `32.x`, or `33.x`).
+
+### Step 3: Pair Your Two PCs (One-Time Setup)
+1. In OBS Studio on your **Streaming PC**, click **Tools -> Moonlight Settings** in the top menu bar.
+2. Wait a couple seconds for your Gaming PC to appear under **Discover & Pair New Host PC**. Click it, then click **Pair Selected Discovered Host...**.
+   - *Not showing up automatically (different subnet / VLAN)?* Look at the **LAN IP** shown near the top of **Moonlight OBS Sender** on your Gaming PC (for example `192.168.1.50`), type that IP into **Host IP / Hostname** in OBS, and click **Pair by IP...**.
+3. OBS will pop up a **4-digit PIN**.
+4. Switch to **Moonlight OBS Sender** on your **Gaming PC**: a PIN entry box will appear automatically. Type those 4 digits in and click **Pair Now**.
+5. Done! You can close **Moonlight OBS Sender** now. Sunshine runs silently in the background automatically, even after restarting your PC.
+
+### Step 4: Add Your Gaming PC into OBS
+1. In OBS Studio, under **Sources**, click **`+`** -> **Moonlight Source** -> **OK**.
+2. Pick your paired PC under **Host PC**, leave **Application** on **Desktop**, and set your preferred **Resolution**, **FPS**, and **Bitrate** (`80` to `150 Mbps` works great on wired Ethernet; leave **Video Codec** on **Auto**).
+3. Click **OK**. Your Gaming PC video and game audio will show up right away!
+   - *Playing a stretched resolution (4:3, 5:4, 16:10, `1440x1080`, etc.) and seeing black bars on the sides?* Open your Moonlight Source properties -> **Video Settings** -> set **Black Bars / Stretched Res** to **Auto-Crop & Stretch to Fill (Stretched Res)** (or pick a 4:3, 5:4, or 16:10 preset).
+
+### Quick Questions
+- **Do I need to open Moonlight OBS Sender every time I stream?** No. After pairing once, Sunshine starts automatically in the background whenever your Gaming PC boots. You only need to open **Moonlight OBS Sender** again if you want to pair another PC, tweak your hardware encoder preset (**Advanced...**), or click **Reset Password & Config**.
+- **Will this hurt my Gaming PC's FPS?** No. Spatial AQ and Pre-Analysis are kept off so video encoding stays strictly on your GPU's separate hardware encoder chip without touching 3D game rendering.
+- **Can I still hear my game in my gaming headset?** Yes. **Keep Audio Playing on Gaming PC** is on by default, so your headset and OBS both get game audio at the same time.
+- **How do I manage or re-pair hosts later?** Right-click your **Moonlight Source** in OBS and choose **Pair / Manage Gaming PC...**, or open **Tools -> Moonlight Settings**.
 
 ---
 
