@@ -47,6 +47,8 @@ public:
 	static constexpr const char *kReleasesPageUrl = "https://github.com/Paragon-Tweaks/moonlight-obs/releases";
 	// Fixed, safe filename used for the downloaded installer inside %TEMP% (never the server-supplied name).
 	static constexpr const char *kSafeInstallerFileName = "MoonlightOBS-Setup-Update.exe";
+	// Hard upper bound for downloaded installer size (256 MiB) to guard against runaway responses.
+	static constexpr uint64_t kMaxInstallerBytes = 256ULL * 1024 * 1024;
 
 	using DownloadProgressCallback = std::function<void(uint64_t bytesDone, uint64_t bytesTotal)>;
 
@@ -58,11 +60,30 @@ public:
 	static bool shouldPromptOnStartup(const std::string &currentVersion, const std::string &latestVersion,
 					  const std::string &dismissedVersion);
 
+	// Pure state decision for launching a downloaded & verified installer (never launch if user cancelled).
+	static bool shouldLaunchVerifiedInstaller(bool verifiedOk, bool cancelled) { return verifiedOk && !cancelled; }
+
 	// Downloads a release installer URL to destFilePath. HTTPS only; every redirect hop is validated against the
 	// trusted GitHub download hosts (never follows HTTPS -> HTTP or off-GitHub redirects).
 	static bool downloadFile(const std::string &url, const std::string &destFilePath,
 				 const std::string &userAgent, DownloadProgressCallback progressCb,
 				 const std::atomic<bool> *cancelFlag, std::string &outError);
+
+	// Windows: Downloads a release installer directly into a freshly created random-named %TEMP% subdirectory
+	// (with an Administrators/SYSTEM-only DACL when elevated) using an exclusive write handle (CREATE_NEW,
+	// dwShareMode=0, FILE_FLAG_OPEN_REPARSE_POINT), enforces kMaxInstallerBytes and exact Content-Length
+	// completion, then marks read-only and reopens GENERIC_READ + FILE_SHARE_READ while verifying exact
+	// NTFS file identity before returning the locked handle in *outLockedHandle.
+	static bool downloadInstallerLocked(const std::string &url, const std::string &userAgent,
+					    DownloadProgressCallback progressCb, const std::atomic<bool> *cancelFlag,
+					    std::string &outFilePath, void **outLockedHandle, std::string &outError);
+
+	// Windows helpers exposed for lock/TOCTOU unit testing, canonical launch path resolution, and cleanup.
+	static bool createLockedTempInstallerFile(std::string &outFilePath, void **outWriteHandle,
+						  std::string &outError);
+	static bool transitionToReadOnlyLock(void *&inOutHandle, std::string &outError);
+	static std::string resolveLockedLaunchPath(void *lockedHandle);
+	static void cleanupTempInstaller(const std::string &filePath, void *&lockedHandle);
 
 	// Pure parsing & semver helpers (exposed for unit tests)
 	static std::string normalizeVersion(const std::string &ver);
@@ -87,6 +108,8 @@ public:
 	// Windows: WinVerifyTrust (full chain revocation) + leaf signer subject must belong to London Green,
 	// Tulantro LLC, or Paragon Tweaks. Returns false (with outError) for unsigned/tampered/foreign binaries.
 	static bool verifyInstallerSignature(const std::string &filePath, std::string &outError);
+	static bool verifyInstallerSignatureHandle(const std::string &filePath, void *fileHandle,
+						   std::string &outError);
 };
 
 } // namespace moonlight_obs

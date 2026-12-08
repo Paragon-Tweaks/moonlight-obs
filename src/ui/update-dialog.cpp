@@ -31,6 +31,7 @@
 #include <QVBoxLayout>
 
 #include <filesystem>
+#include <memory>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -259,20 +260,16 @@ void UpdateDialog::onDownloadAndInstallClicked()
 		trObs("Update.Downloading").arg(QString::fromStdString(release_.version).toHtmlEscaped()));
 	statusLabel_->setVisible(true);
 
-	// Never join the server-supplied asset name onto %TEMP%: always use a fixed, safe filename.
-	std::error_code tmpEc;
-	std::filesystem::path destPath = std::filesystem::temp_directory_path(tmpEc) /
-					 std::filesystem::path(UpdateChecker::kSafeInstallerFileName);
-	std::filesystem::remove(destPath, tmpEc);
-	std::string destStr = QString::fromStdWString(destPath.wstring()).toStdString();
 	std::string url = release_.installerUrl;
 	std::string ua = "moonlight-obs/" + currentVersion_ + " (Paragon Tweaks)";
 	QPointer<UpdateDialog> guard(this);
 
-	downloadThread_ = std::thread([guard, url, destStr, ua]() {
+	downloadThread_ = std::thread([guard, url, ua]() {
+		std::string destStr;
+		void *lockHandle = nullptr;
 		std::string err;
-		bool ok = UpdateChecker::downloadFile(
-			url, destStr, ua,
+		bool ok = UpdateChecker::downloadInstallerLocked(
+			url, ua,
 			[guard](uint64_t done, uint64_t total) {
 				if (!guard)
 					return;
@@ -294,62 +291,53 @@ void UpdateDialog::onDownloadAndInstallClicked()
 					},
 					Qt::QueuedConnection);
 			},
-			guard ? &guard->cancelFlag_ : nullptr, err);
+			guard ? &guard->cancelFlag_ : nullptr, destStr, &lockHandle, err);
 
-		// Hold a FILE_SHARE_READ-only handle across Authenticode verification and ShellExecuteW so
-		// no same-user process can modify or swap the installer in %TEMP% between verify and launch.
-		void *lockHandle = nullptr;
-		if (ok) {
-#ifdef _WIN32
-			std::wstring wDest = QString::fromStdString(destStr).toStdWString();
-			HANDLE hLock = CreateFileW(wDest.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-						   FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (hLock == INVALID_HANDLE_VALUE) {
-				ok = false;
-				err = "Could not lock downloaded installer for signature verification";
-			} else {
-				lockHandle = static_cast<void *>(hLock);
-			}
-#endif
+		// Cancel check before & after WinVerifyTrust so cancelling during verification never launches setup
+		if (ok && (!guard || guard->cancelFlag_.load())) {
+			UpdateChecker::cleanupTempInstaller(destStr, lockHandle);
+			ok = false;
+			err = "Download cancelled";
 		}
 
-		// Authenticode gate: only ever launch an installer signed by London Green / Tulantro LLC / Paragon Tweaks
+		// Authenticode gate using the exact locked handle (WINTRUST_FILE_INFO.hFile)
 		if (ok) {
 			std::string sigErr;
-			if (!UpdateChecker::verifyInstallerSignature(destStr, sigErr)) {
-#ifdef _WIN32
-				if (lockHandle) {
-					CloseHandle(static_cast<HANDLE>(lockHandle));
-					lockHandle = nullptr;
-				}
-#endif
-				std::error_code ec;
-				std::filesystem::remove(std::filesystem::path(QString::fromStdString(destStr).toStdWString()), ec);
+			if (!UpdateChecker::verifyInstallerSignatureHandle(destStr, lockHandle, sigErr)) {
+				UpdateChecker::cleanupTempInstaller(destStr, lockHandle);
 				ok = false;
 				err = sigErr + ". The downloaded file was deleted. Please download the installer manually from " +
 				      std::string(UpdateChecker::kReleasesPageUrl);
 			}
 		}
 
+		if (ok && (!guard || guard->cancelFlag_.load())) {
+			UpdateChecker::cleanupTempInstaller(destStr, lockHandle);
+			ok = false;
+			err = "Download cancelled";
+		}
+
 		if (!guard) {
-#ifdef _WIN32
-			if (lockHandle) {
-				CloseHandle(static_cast<HANDLE>(lockHandle));
-			}
-#endif
+			UpdateChecker::cleanupTempInstaller(destStr, lockHandle);
 			return;
 		}
+		// RAII ownership guard ensures lockHandle & temp file are cleaned up even if Qt discards the queued
+		// lambda when UpdateDialog is destroyed before the event loop executes it.
+		struct LockedResultGuard {
+			std::string path;
+			void *handle = nullptr;
+			~LockedResultGuard() { UpdateChecker::cleanupTempInstaller(path, handle); }
+		};
+		auto resultGuard = std::make_shared<LockedResultGuard>(LockedResultGuard{destStr, lockHandle});
 		QMetaObject::invokeMethod(
 			guard.data(),
-			[guard, ok, destStr, err, lockHandle]() {
+			[guard, ok, err, resultGuard]() mutable {
 				if (guard) {
-					guard->finishDownload(ok, destStr, err, lockHandle);
-				} else {
-#ifdef _WIN32
-					if (lockHandle) {
-						CloseHandle(static_cast<HANDLE>(lockHandle));
-					}
-#endif
+					std::string path = resultGuard->path;
+					void *h = resultGuard->handle;
+					resultGuard->path.clear();
+					resultGuard->handle = nullptr;
+					guard->finishDownload(ok, path, err, h);
 				}
 			},
 			Qt::QueuedConnection);
@@ -365,6 +353,11 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 	}
 	releaseLockedHandle();
 	lockedInstallerHandle_ = lockedHandle;
+
+	if (!UpdateChecker::shouldLaunchVerifiedInstaller(ok, cancelFlag_.load())) {
+		UpdateChecker::cleanupTempInstaller(savedPath, lockedInstallerHandle_);
+		ok = false;
+	}
 
 	if (!ok) {
 		releaseLockedHandle();
@@ -393,10 +386,11 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 	statusLabel_->setVisible(true);
 
 #ifdef _WIN32
-	std::wstring wPath = QString::fromStdString(savedPath).toStdWString();
+	std::string canonicalPath = UpdateChecker::resolveLockedLaunchPath(lockedInstallerHandle_);
+	std::wstring wPath = QString::fromStdString(canonicalPath.empty() ? savedPath : canonicalPath).toStdWString();
 	HINSTANCE hExec = ShellExecuteW(nullptr, L"open", wPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-	releaseLockedHandle();
 	if (reinterpret_cast<intptr_t>(hExec) <= 32) {
+		UpdateChecker::cleanupTempInstaller(savedPath, lockedInstallerHandle_);
 		downloadBtn_->setEnabled(true);
 		dismissBtn_->setEnabled(true);
 		dismissBtn_->setText(fromStartupPopup_ ? trObs("Update.DismissVersion") : trObs("Update.Close"));
@@ -405,6 +399,7 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 					      .arg(trObs("Update.LaunchFailedWin").toHtmlEscaped()));
 		return;
 	}
+	releaseLockedHandle();
 #else
 	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(savedPath)))) {
 		downloadBtn_->setEnabled(true);

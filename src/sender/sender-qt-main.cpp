@@ -24,6 +24,7 @@
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QIcon>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -37,8 +38,11 @@
 #include <QShowEvent>
 #include <QStackedWidget>
 #include <QStyle>
+#include <QTextBrowser>
+#include <QTextDocument>
 #include <QTimer>
 #include <QUrl>
+#include <QVariant>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -258,9 +262,121 @@ protected:
 	}
 };
 
+class SafeSenderNotesBrowser : public QTextBrowser {
+public:
+	using QTextBrowser::QTextBrowser;
+	QVariant loadResource(int type, const QUrl & /*name*/) override
+	{
+		if (type == QTextDocument::ImageResource) {
+			static const QImage kEmptyImg = []() {
+				QImage img(1, 1, QImage::Format_ARGB32);
+				img.fill(Qt::transparent);
+				return img;
+			}();
+			return QVariant::fromValue(kEmptyImg);
+		}
+		return QVariant(QByteArray());
+	}
+};
+
+class SenderUpdateDialog : public QDialog {
+public:
+	SenderUpdateDialog(const moonlight_obs::ReleaseInfo &release, bool fromStartup, QWidget *parent = nullptr)
+		: QDialog(parent), release_(release), fromStartup_(fromStartup)
+	{
+		setWindowTitle(qTr(StrId::MsgUpdateAvailTitle));
+		setModal(true);
+		setMinimumSize(520, 380);
+
+		auto *root = new QVBoxLayout(this);
+		root->setContentsMargins(20, 16, 20, 16);
+		root->setSpacing(10);
+
+		auto *hdr = new QLabel(qTrFmt(StrId::UpdHeading, release_.version), this);
+		hdr->setTextFormat(Qt::PlainText);
+		hdr->setObjectName("title");
+		root->addWidget(hdr);
+
+		auto *sub = new QLabel(qTrFmt(StrId::UpdSubheading, MOONLIGHT_SENDER_VERSION, release_.version), this);
+		sub->setTextFormat(Qt::PlainText);
+		sub->setObjectName("muted");
+		root->addWidget(sub);
+
+		auto *notes = new SafeSenderNotesBrowser(this);
+		notes->setOpenExternalLinks(false);
+		notes->setOpenLinks(false);
+		notes->setReadOnly(true);
+		notes->setStyleSheet(
+			"QTextBrowser { background-color: #0f1116; color: #eceff4; border: 1px solid #343946; "
+			"border-radius: 6px; padding: 8px; }");
+		connect(notes, &QTextBrowser::anchorClicked, this, [](const QUrl &link) {
+			if (link.scheme() == QLatin1String("https") &&
+			    link.host().compare("github.com", Qt::CaseInsensitive) == 0 && link.userInfo().isEmpty() &&
+			    (link.port() == -1 || link.port() == 443)) {
+				QDesktopServices::openUrl(link);
+			}
+		});
+		QString body = QString::fromStdString(release_.releaseNotes);
+		if (body.trimmed().isEmpty()) {
+			body = qTr(StrId::UpdNoNotes);
+		}
+		body.remove(QRegularExpression(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))")));
+		notes->document()->setMarkdown(
+			body, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub |
+							      QTextDocument::MarkdownNoHTML));
+		root->addWidget(notes, 1);
+
+		if (fromStartup_) {
+			auto *hint = new QLabel(qTr(StrId::UpdDismissHint), this);
+			hint->setObjectName("muted");
+			hint->setWordWrap(true);
+			root->addWidget(hint);
+		}
+
+		auto openRelease = [this]() {
+			const std::string target = moonlight_obs::UpdateChecker::isTrustedReleasePageUrl(
+							   release_.htmlUrl)
+							   ? release_.htmlUrl
+							   : std::string(moonlight_obs::UpdateChecker::kReleasesPageUrl);
+			QDesktopServices::openUrl(QUrl(QString::fromStdString(target)));
+		};
+
+		auto *btns = new QHBoxLayout();
+		btns->addStretch();
+
+		auto *dismissBtn = new QPushButton(qTrBtn(fromStartup_ ? StrId::UpdBtnSkip : StrId::UpdBtnClose), this);
+		connect(dismissBtn, &QPushButton::clicked, this, [this]() {
+			if (fromStartup_) {
+				skippedVersion_ = true;
+			}
+			reject();
+		});
+		btns->addWidget(dismissBtn);
+
+		auto *dlBtn = new QPushButton(qTrBtn(StrId::UpdBtnDownloadRelease), this);
+		dlBtn->setObjectName("primary");
+		dlBtn->setDefault(false);
+		connect(dlBtn, &QPushButton::clicked, this, [this, openRelease]() {
+			openRelease();
+			accept();
+		});
+		btns->addWidget(dlBtn);
+		root->addLayout(btns);
+		notes->setFocus();
+	}
+
+	bool skippedVersion() const { return skippedVersion_; }
+
+private:
+	moonlight_obs::ReleaseInfo release_;
+	bool fromStartup_ = false;
+	bool skippedVersion_ = false;
+};
+
 class AdvancedEncoderDialog : public QDialog {
 public:
-	AdvancedEncoderDialog(const GpuInfo &gpu, const std::string &currentPreset, QWidget *parent = nullptr)
+	AdvancedEncoderDialog(const GpuInfo &gpu, const std::string &currentPreset, bool checkUpdatesOnStartup,
+			      QWidget *parent = nullptr)
 		: QDialog(parent), options_(SunshineApi::availablePresetsForGpu(gpu))
 	{
 		setWindowTitle(qTr(StrId::AdvTitle));
@@ -330,6 +446,10 @@ public:
 		noteLay->addWidget(noteBody);
 		root->addWidget(noteCard);
 
+		chkStartupUpdates_ = new DarkCheckBox(qTrBtn(StrId::AdvChkStartupUpdates), this);
+		chkStartupUpdates_->setChecked(checkUpdatesOnStartup);
+		root->addWidget(chkStartupUpdates_);
+
 		auto *btns = new QHBoxLayout();
 		btns->addStretch();
 		auto *cancelBtn = new QPushButton(qTrBtn(StrId::BtnCancel), this);
@@ -352,10 +472,13 @@ public:
 		return "auto";
 	}
 
+	bool checkUpdatesOnStartup() const { return chkStartupUpdates_ ? chkStartupUpdates_->isChecked() : true; }
+
 private:
 	std::vector<EncoderPresetOption> options_;
 	QComboBox *combo_ = nullptr;
 	QLabel *detailLbl_ = nullptr;
+	DarkCheckBox *chkStartupUpdates_ = nullptr;
 };
 
 struct SharedState {
@@ -381,6 +504,13 @@ public:
 		buildUi();
 		applyVisualState();
 		startPollThread();
+		if (settings_.checkUpdatesOnStartup) {
+			QTimer::singleShot(1500, this, [this]() {
+				if (settings_.checkUpdatesOnStartup) {
+					startUpdateCheck(true);
+				}
+			});
+		}
 	}
 
 	~SenderWindow() override
@@ -943,9 +1073,12 @@ private:
 
 		if (settings_.autoOptimize && !autoOptimizedThisRun_ && !busyAction_ && lastPoll_.reachable &&
 		    !lastPoll_.authRequired && !lastPoll_.needsInitialSetup &&
-		    settings_.lastOptimizedGpuFingerprint != gpu_.fingerprint) {
+		    SunshineApi::needsOptimization(settings_, gpu_)) {
 			autoOptimizedThisRun_ = true;
-			runOptimizeAsync(settings_.encoderPreset, trFmt(StrId::MsgNewGpuOpt, gpu_.name));
+			bool sameGpu = (!settings_.lastOptimizedGpuFingerprint.empty() &&
+					settings_.lastOptimizedGpuFingerprint == gpu_.fingerprint);
+			runOptimizeAsync(settings_.encoderPreset,
+					 trFmt(sameGpu ? StrId::MsgUpdatingTuning : StrId::MsgNewGpuOpt, gpu_.name));
 			return;
 		}
 
@@ -968,6 +1101,7 @@ private:
 		}
 
 		applyVisualState();
+		drainPendingUpdateDialog();
 	}
 
 	void updateButtons()
@@ -1042,8 +1176,7 @@ private:
 		}
 		ipLabel_->setText(ipLine);
 
-		bool isOpt = (!settings_.lastOptimizedGpuFingerprint.empty() &&
-			      settings_.lastOptimizedGpuFingerprint == gpu_.fingerprint);
+		bool isOpt = !SunshineApi::needsOptimization(settings_, gpu_);
 		QString gpuSuffix = isOpt ? qTr(StrId::GpuOptimized)
 					  : (page == PageLogin ? qTr(StrId::GpuSignInToOpt) : qTr(StrId::GpuClickOpt));
 		gpuLabel_->setStyleSheet(isOpt ? "color: #4ab274;" : "color: #969dac;");
@@ -1163,7 +1296,9 @@ private:
 			postToGui([this, ok, msg = ok ? localizedSummary : err]() {
 				busyAction_ = false;
 				if (ok) {
-					settings_ = SunshineApi::loadSettings();
+					SenderSettings disk = SunshineApi::loadSettings();
+					settings_.lastOptimizedGpuFingerprint = disk.lastOptimizedGpuFingerprint;
+					settings_.lastOptimizedConfigRevision = disk.lastOptimizedConfigRevision;
 				}
 				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
 				applyVisualState();
@@ -1174,12 +1309,27 @@ private:
 
 	void onAdvancedClicked()
 	{
-		AdvancedEncoderDialog dlg(gpu_, settings_.encoderPreset, this);
-		if (dlg.exec() == QDialog::Accepted) {
-			settings_.encoderPreset = dlg.selectedPresetId();
+		modalOpen_ = true;
+		AdvancedEncoderDialog dlg(gpu_, settings_.encoderPreset, settings_.checkUpdatesOnStartup, this);
+		int res = dlg.exec();
+		modalOpen_ = false;
+		if (res == QDialog::Accepted) {
+			std::string oldPreset = settings_.encoderPreset;
+			std::string newPreset = dlg.selectedPresetId();
+			bool oldStartupUpdates = settings_.checkUpdatesOnStartup;
+			bool newStartupUpdates = dlg.checkUpdatesOnStartup();
+			settings_.encoderPreset = newPreset;
+			settings_.checkUpdatesOnStartup = newStartupUpdates;
 			SunshineApi::saveSettings(settings_);
-			runOptimizeAsync(settings_.encoderPreset, moonlight_sender::tr(StrId::MsgApplyingEncoder));
+			if (SunshineApi::shouldReoptimizeAfterAdvancedSave(oldPreset, newPreset, oldStartupUpdates,
+									   newStartupUpdates, settings_, gpu_)) {
+				runOptimizeAsync(settings_.encoderPreset,
+						 moonlight_sender::tr(StrId::MsgApplyingEncoder));
+			} else {
+				setFeedback(qTr(StrId::UpdSavedSettings), false, true);
+			}
 		}
+		drainPendingUpdateDialog();
 	}
 
 	void onPairClicked()
@@ -1356,8 +1506,12 @@ private:
 	{
 		if (busyAction_)
 			return;
-		if (!askYesNo(this, QMessageBox::Warning, qTr(StrId::MsgResetTitle), qTr(StrId::MsgResetConfirm),
-			      false)) {
+		modalOpen_ = true;
+		bool confirmed = askYesNo(this, QMessageBox::Warning, qTr(StrId::MsgResetTitle),
+					  qTr(StrId::MsgResetConfirm), false);
+		modalOpen_ = false;
+		if (!confirmed) {
+			drainPendingUpdateDialog();
 			return;
 		}
 		busyAction_ = true;
@@ -1403,8 +1557,12 @@ private:
 		}
 		std::string uuid = cachedClientUuids_[static_cast<size_t>(sel)];
 		std::string name = cachedClientLabels_[static_cast<size_t>(sel)];
-		if (!askYesNo(this, QMessageBox::Question, qTr(StrId::MsgUnpairTitle),
-			      qTrFmt(StrId::MsgUnpairConfirm, name), false)) {
+		modalOpen_ = true;
+		bool confirmed = askYesNo(this, QMessageBox::Question, qTr(StrId::MsgUnpairTitle),
+					  qTrFmt(StrId::MsgUnpairConfirm, name), false);
+		modalOpen_ = false;
+		if (!confirmed) {
+			drainPendingUpdateDialog();
 			return;
 		}
 
@@ -1430,37 +1588,65 @@ private:
 		});
 	}
 
-	void onCheckUpdates()
+	void drainPendingUpdateDialog()
+	{
+		if (!pendingUpdateDialog_ || modalOpen_)
+			return;
+		int curPage = card2Stack_ ? card2Stack_->currentIndex() : PageWaiting;
+		if (pendingUpdateFromStartup_ && (curPage == PagePin || curPage == PageLogin)) {
+			return;
+		}
+		pendingUpdateDialog_ = false;
+		moonlight_obs::ReleaseInfo rel = pendingUpdateRelease_;
+		bool fromStartup = pendingUpdateFromStartup_;
+		modalOpen_ = true;
+		SenderUpdateDialog dlg(rel, fromStartup, this);
+		dlg.exec();
+		modalOpen_ = false;
+		if (dlg.skippedVersion()) {
+			settings_.dismissedUpdateVersion = rel.version;
+			SunshineApi::saveSettings(settings_);
+		}
+	}
+
+	void onCheckUpdates() { startUpdateCheck(false); }
+
+	void startUpdateCheck(bool silentStartup)
 	{
 		if (checkingUpdates_)
 			return;
 		checkingUpdates_ = true;
 		updateButtons();
-		setFeedback(qTr(StrId::MsgCheckingUpdates), false, false, false);
+		if (!silentStartup) {
+			setFeedback(qTr(StrId::MsgCheckingUpdates), false, false, false);
+		}
 
-		launchWorker([this]() {
+		launchWorker([this, silentStartup]() {
 			auto res = moonlight_obs::UpdateChecker::checkForUpdates(MOONLIGHT_SENDER_VERSION);
-			postToGui([this, res]() {
+			postToGui([this, res, silentStartup]() {
 				checkingUpdates_ = false;
 				updateButtons();
 				if (res.status == moonlight_obs::UpdateCheckStatus::UpdateAvailable) {
-					if (askYesNo(this, QMessageBox::Information, qTr(StrId::MsgUpdateAvailTitle),
-						     qTrFmt(StrId::MsgUpdateAvailPrompt, res.latest.version,
-							    MOONLIGHT_SENDER_VERSION),
-						     true)) {
-						std::string url =
-							moonlight_obs::UpdateChecker::isTrustedReleasePageUrl(
-								res.latest.htmlUrl)
-								? res.latest.htmlUrl
-								: std::string(
-									  moonlight_obs::UpdateChecker::kReleasesPageUrl);
-						QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
+					bool shouldShow = !silentStartup ||
+							  moonlight_obs::UpdateChecker::shouldPromptOnStartup(
+								  MOONLIGHT_SENDER_VERSION, res.latest.version,
+								  settings_.dismissedUpdateVersion);
+					if (shouldShow) {
+						setFeedback(qTrFmt(StrId::MsgUpdateAvailShort, res.latest.version),
+							    false, true);
+						pendingUpdateDialog_ = true;
+						pendingUpdateRelease_ = res.latest;
+						pendingUpdateFromStartup_ = silentStartup;
+						drainPendingUpdateDialog();
 					}
-					setFeedback(qTrFmt(StrId::MsgUpdateAvailShort, res.latest.version), false, true);
-				} else if (res.status == moonlight_obs::UpdateCheckStatus::UpToDate) {
-					setFeedback(qTrFmt(StrId::MsgUpToDate, MOONLIGHT_SENDER_VERSION), false, true);
-				} else {
-					setFeedback(qTrFmt(StrId::MsgUpdateFailed, res.errorMessage), true, false);
+				} else if (!silentStartup) {
+					if (res.status == moonlight_obs::UpdateCheckStatus::UpToDate) {
+						setFeedback(qTrFmt(StrId::MsgUpToDate, MOONLIGHT_SENDER_VERSION), false,
+							    true);
+					} else {
+						setFeedback(qTrFmt(StrId::MsgUpdateFailed, res.errorMessage), true,
+							    false);
+					}
 				}
 			});
 		});
@@ -1478,6 +1664,10 @@ private:
 	bool autoSetupAttemptedThisRun_ = false;
 	bool busyAction_ = false;
 	bool checkingUpdates_ = false;
+	bool modalOpen_ = false;
+	bool pendingUpdateDialog_ = false;
+	moonlight_obs::ReleaseInfo pendingUpdateRelease_;
+	bool pendingUpdateFromStartup_ = false;
 	bool feedbackIsError_ = false;
 	std::vector<TrackedWorker> workers_;
 

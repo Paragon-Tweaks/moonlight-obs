@@ -645,7 +645,7 @@ struct PersistentWinHttpSession {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		if (!handle) {
-			handle = WinHttpOpen(L"MoonlightOBS-Sender/0.2.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
+			handle = WinHttpOpen(L"MoonlightOBS-Sender/0.3.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
 					     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 		}
 		return handle;
@@ -1046,9 +1046,10 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 		std::string num = resolveNvidiaPresetNumber(presetId);
 		cfg["nvenc_preset"] = num;
 		cfg["nvenc_twopass"] = (num == "1" || num == "2") ? "disabled" : "quarter_res";
-		// Keep CUDA/3D shaders 0% touched so gaming FPS stays completely unaffected across P1-P7
+		// Keep CUDA/3D shaders 0% touched so gaming FPS stays completely unaffected across P1-P7,
+		// and disable realtime HAGS GPU preemption so Sunshine never preempts the game's GPU queue.
 		cfg["nvenc_spatial_aq"] = "disabled";
-		cfg["nvenc_realtime_hags"] = "enabled";
+		cfg["nvenc_realtime_hags"] = "disabled";
 		cfg["nvenc_latency_over_power"] = "enabled";
 		cfg["nvenc_vbv_increase"] = "10";
 	} else if (gpu.vendor == GpuVendor::Amd) {
@@ -1522,57 +1523,36 @@ std::string SunshineApi::getComputerNameUtf8()
 	return "Gaming PC";
 }
 
-SenderSettings SunshineApi::loadSettings()
+namespace {
+std::mutex g_settingsMutex;
+
+SenderSettings loadSettingsLocked()
 {
 	SenderSettings st;
-	auto applyJson = [&](const std::string &text) -> bool {
-		try {
-			json j = json::parse(text);
-			if (!j.is_object())
-				return false;
-			st.autoOptimize = j.value("autoOptimize", true);
-			if (j.contains("encoderPreset") && j["encoderPreset"].is_string()) {
-				std::string p = toLowerCopy(j["encoderPreset"].get<std::string>());
-				st.encoderPreset = p.empty() ? "auto" : p;
-			} else {
-				// Backwards compatibility with older numeric preset (0 = auto, 1 = fastest)
-				st.encoderPreset = (j.value("preset", 0) == 1) ? "p1" : "auto";
-			}
-			st.lastOptimizedGpuFingerprint = j.value("lastOptimizedGpuFingerprint", "");
-			return true;
-		} catch (...) {
-			return false;
-		}
-	};
-
 	// 1. Per-user settings (private %LOCALAPPDATA%)
 	auto localDir = getLocalAppDataDir();
 	if (!localDir.empty()) {
 		std::ifstream in(localDir / L"sender-settings.json", std::ios::binary);
 		if (in.is_open()) {
 			std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			if (applyJson(text))
+			if (SunshineApi::parseSettingsJson(text, st))
 				return st;
 		}
 	}
 	// 2. Shared defaults written by the elevated installer (only if owned by SYSTEM/Administrators, no links)
 	std::string shared;
 	if (readTrustedFile(getProgramDataDir() / L"sender-settings.json", shared)) {
-		applyJson(shared);
+		SunshineApi::parseSettingsJson(shared, st);
 	}
 	return st;
 }
 
-bool SunshineApi::saveSettings(const SenderSettings &settings)
+bool saveSettingsLocked(const SenderSettings &settings)
 {
-	json j;
-	j["autoOptimize"] = settings.autoOptimize;
-	j["encoderPreset"] = settings.encoderPreset.empty() ? "auto" : settings.encoderPreset;
-	j["lastOptimizedGpuFingerprint"] = settings.lastOptimizedGpuFingerprint;
-	std::string text = j.dump(2);
+	std::string userText = SunshineApi::serializeSettingsJson(settings, false);
 
 	bool savedAny = false;
-	auto writeOne = [&](const std::filesystem::path &p) {
+	auto writeOne = [&](const std::filesystem::path &p, const std::string &text) {
 		if (p.empty())
 			return;
 		std::error_code ec;
@@ -1587,15 +1567,77 @@ bool SunshineApi::saveSettings(const SenderSettings &settings)
 
 	auto localDir = getLocalAppDataDir();
 	if (!localDir.empty())
-		writeOne(localDir / L"sender-settings.json");
-	// Mirror to the locked-down ProgramData folder ONLY when elevated (--setup-sunshine), never through links
+		writeOne(localDir / L"sender-settings.json", userText);
+	// Mirror to the locked-down ProgramData folder ONLY when elevated (--setup-sunshine), never through links,
+	// and strip per-user update dismissal/opt-out preferences so they never leak to other Windows accounts.
 	if (isProcessElevated()) {
 		std::string err;
-		std::string line = text + "\n";
-		if (writeSecureProgramDataFile(L"sender-settings.json", line.data(), line.size(), err))
+		std::string machineLine = SunshineApi::serializeSettingsJson(settings, true) + "\n";
+		if (writeSecureProgramDataFile(L"sender-settings.json", machineLine.data(), machineLine.size(), err))
 			savedAny = true;
 	}
 	return savedAny;
+}
+} // namespace
+
+std::string SunshineApi::serializeSettingsJson(const SenderSettings &settings, bool machineDefaultsScope)
+{
+	json j;
+	j["autoOptimize"] = settings.autoOptimize;
+	j["encoderPreset"] = settings.encoderPreset.empty() ? "auto" : settings.encoderPreset;
+	j["lastOptimizedGpuFingerprint"] = settings.lastOptimizedGpuFingerprint;
+	j["lastOptimizedConfigRevision"] = settings.lastOptimizedConfigRevision;
+	j["checkUpdatesOnStartup"] = machineDefaultsScope ? true : settings.checkUpdatesOnStartup;
+	j["dismissedUpdateVersion"] = machineDefaultsScope ? std::string() : settings.dismissedUpdateVersion;
+	return j.dump(2);
+}
+
+bool SunshineApi::parseSettingsJson(const std::string &text, SenderSettings &outSettings)
+{
+	try {
+		json j = json::parse(text);
+		if (!j.is_object())
+			return false;
+		SenderSettings st;
+		if (j.contains("autoOptimize") && j["autoOptimize"].is_boolean()) {
+			st.autoOptimize = j["autoOptimize"].get<bool>();
+		}
+		if (j.contains("encoderPreset") && j["encoderPreset"].is_string()) {
+			std::string p = toLowerCopy(j["encoderPreset"].get<std::string>());
+			st.encoderPreset = p.empty() ? "auto" : p;
+		} else {
+			// Backwards compatibility with older numeric preset (0 = auto, 1 = fastest)
+			st.encoderPreset = (j.value("preset", 0) == 1) ? "p1" : "auto";
+		}
+		if (j.contains("lastOptimizedGpuFingerprint") && j["lastOptimizedGpuFingerprint"].is_string()) {
+			st.lastOptimizedGpuFingerprint = j["lastOptimizedGpuFingerprint"].get<std::string>();
+		}
+		if (j.contains("lastOptimizedConfigRevision") && j["lastOptimizedConfigRevision"].is_number_integer()) {
+			st.lastOptimizedConfigRevision = j["lastOptimizedConfigRevision"].get<int>();
+		}
+		if (j.contains("checkUpdatesOnStartup") && j["checkUpdatesOnStartup"].is_boolean()) {
+			st.checkUpdatesOnStartup = j["checkUpdatesOnStartup"].get<bool>();
+		}
+		if (j.contains("dismissedUpdateVersion") && j["dismissedUpdateVersion"].is_string()) {
+			st.dismissedUpdateVersion = j["dismissedUpdateVersion"].get<std::string>();
+		}
+		outSettings = std::move(st);
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+SenderSettings SunshineApi::loadSettings()
+{
+	std::lock_guard<std::mutex> lock(g_settingsMutex);
+	return loadSettingsLocked();
+}
+
+bool SunshineApi::saveSettings(const SenderSettings &settings)
+{
+	std::lock_guard<std::mutex> lock(g_settingsMutex);
+	return saveSettingsLocked(settings);
 }
 
 bool SunshineApi::setAutoTuneStartupEntry(bool enable)
@@ -1732,6 +1774,27 @@ void SunshineApi::clearLocalSenderData()
 	}
 }
 
+std::map<std::string, std::string> SunshineApi::recommendedConfigForGpu(const GpuInfo &gpu, const std::string &presetId)
+{
+	return buildOptimalSunshineConfigMap(gpu, presetId);
+}
+
+bool SunshineApi::needsOptimization(const SenderSettings &settings, const GpuInfo &gpu)
+{
+	return settings.lastOptimizedGpuFingerprint.empty() ||
+	       settings.lastOptimizedGpuFingerprint != gpu.fingerprint ||
+	       settings.lastOptimizedConfigRevision < kCurrentConfigRevision;
+}
+
+bool SunshineApi::shouldReoptimizeAfterAdvancedSave(const std::string &oldPreset, const std::string &newPreset,
+						    bool oldStartupUpdates, bool newStartupUpdates,
+						    const SenderSettings &settings, const GpuInfo &gpu)
+{
+	bool presetChanged = (newPreset != oldPreset);
+	bool updToggleChanged = (newStartupUpdates != oldStartupUpdates);
+	return presetChanged || (!updToggleChanged && needsOptimization(settings, gpu));
+}
+
 bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu,
 				       const std::string &presetId, bool preferLiveApi, std::string &outSummary,
 				       std::string &outError, uint16_t webPort)
@@ -1751,6 +1814,7 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 					cfgJson.erase("status");
 					cfgJson.erase("platform");
 					cfgJson.erase("version");
+					json origJson = cfgJson;
 					for (const auto &kv : optimal) {
 						if (kv.second.empty()) {
 							cfgJson.erase(kv.first);
@@ -1758,12 +1822,19 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 							cfgJson[kv.first] = kv.second;
 						}
 					}
-					auto postResp =
-						loopbackRequest(L"POST", L"/api/config", creds, cfgJson.dump(), webPort, 5000);
-					if (postResp.connected && postResp.statusCode == 200) {
-						// Ask Sunshine to apply & restart cleanly
-						loopbackRequest(L"POST", L"/api/restart", creds, "{}", webPort, 5000);
+					if (cfgJson == origJson) {
+						// Already matches all recommended keys: skip POST and restart so
+						// active streams are never interrupted for a no-op.
 						applied = true;
+					} else {
+						auto postResp = loopbackRequest(L"POST", L"/api/config", creds,
+										cfgJson.dump(), webPort, 5000);
+						if (postResp.connected && postResp.statusCode == 200) {
+							// Ask Sunshine to apply & restart cleanly
+							loopbackRequest(L"POST", L"/api/restart", creds, "{}", webPort,
+									5000);
+							applied = true;
+						}
 					}
 				}
 			} catch (...) {
@@ -1775,19 +1846,28 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 	if (!applied) {
 		std::filesystem::path sunshineDir = findSunshineInstallDir();
 		std::filesystem::path confPath = sunshineDir / L"config" / L"sunshine.conf";
+		std::string beforeConf;
+		bool hadBefore = readTrustedFile(confPath, beforeConf);
 		if (!writeConfigMapToSunshineConf(confPath, optimal, true)) {
 			outError = "Could not update sunshine.conf (log in above or run as Admin).";
 			return false;
 		}
+		std::string afterConf;
+		bool unchanged = hadBefore && readTrustedFile(confPath, afterConf) && (beforeConf == afterConf);
 		std::string svcErr;
-		startOrRestartService(true, svcErr);
+		// Start Sunshine if stopped; only restart an already-running Sunshine when config actually changed
+		startOrRestartService(!unchanged, svcErr);
 		applied = true;
 	}
 
-	SenderSettings st = loadSettings();
-	st.encoderPreset = effectivePreset;
-	st.lastOptimizedGpuFingerprint = gpu.fingerprint;
-	saveSettings(st);
+	{
+		std::lock_guard<std::mutex> lock(g_settingsMutex);
+		SenderSettings st = loadSettingsLocked();
+		st.encoderPreset = effectivePreset;
+		st.lastOptimizedGpuFingerprint = gpu.fingerprint;
+		st.lastOptimizedConfigRevision = kCurrentConfigRevision;
+		saveSettingsLocked(st);
+	}
 
 	outSummary = "Optimized for " + gpu.name + ": " + describeOptimalPreset(gpu, effectivePreset);
 	return applied;
@@ -1815,7 +1895,10 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 	SenderSettings existingSt = loadSettings();
 	auto optimal = buildOptimalSunshineConfigMap(gpu, existingSt.encoderPreset);
 	std::filesystem::path confPath = configDir / L"sunshine.conf";
-	writeConfigMapToSunshineConf(confPath, optimal, true);
+	if (!writeConfigMapToSunshineConf(confPath, optimal, true)) {
+		outLog = "Could not write Sunshine configuration.";
+		return false;
+	}
 
 	// 2. Auto-configure local credentials ONLY if Sunshine doesn't have a user login yet
 	std::filesystem::path statePath = configDir / L"sunshine_state.json";
@@ -1856,12 +1939,16 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 		}
 	}
 
-	SenderSettings st = loadSettings();
-	st.autoOptimize = true;
-	if (st.encoderPreset.empty())
-		st.encoderPreset = "auto";
-	st.lastOptimizedGpuFingerprint = gpu.fingerprint;
-	saveSettings(st);
+	{
+		std::lock_guard<std::mutex> lock(g_settingsMutex);
+		SenderSettings st = loadSettingsLocked();
+		st.autoOptimize = true;
+		if (st.encoderPreset.empty())
+			st.encoderPreset = "auto";
+		st.lastOptimizedGpuFingerprint = gpu.fingerprint;
+		st.lastOptimizedConfigRevision = kCurrentConfigRevision;
+		saveSettingsLocked(st);
+	}
 	setAutoTuneStartupEntry(true);
 
 	// 3. Ensure SunshineService is running with the newly tuned config
@@ -1967,12 +2054,12 @@ bool SunshineApi::runSilentAutoTuneIfNeeded(std::string &outLog)
 	}
 
 	GpuInfo gpu = detectHardware();
-	if (!st.lastOptimizedGpuFingerprint.empty() && st.lastOptimizedGpuFingerprint == gpu.fingerprint) {
-		outLog = "GPU unchanged; nothing to do.";
+	if (!needsOptimization(st, gpu)) {
+		outLog = "GPU and tuning profile unchanged; nothing to do.";
 		return true;
 	}
 
-	// GPU changed (e.g., upgraded or switched NVIDIA <-> AMD)! Wait briefly for SunshineService on boot, then re-tune.
+	// GPU changed or recommended Sunshine tuning profile updated! Wait briefly for SunshineService on boot, then re-tune.
 	SunshineCredentials creds;
 	loadCredentials(creds);
 	for (int i = 0; i < 10; ++i) {

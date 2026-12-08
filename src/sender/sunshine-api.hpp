@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,9 @@ struct SenderSettings {
 	bool autoOptimize = true;
 	std::string encoderPreset = "auto";
 	std::string lastOptimizedGpuFingerprint;
+	int lastOptimizedConfigRevision = 0;
+	bool checkUpdatesOnStartup = true;
+	std::string dismissedUpdateVersion;
 };
 
 struct ApiPollResult {
@@ -91,11 +95,27 @@ struct SunshineCredentials {
 class SunshineApi {
 public:
 	static constexpr uint16_t kDefaultWebPort = 47990;
+	// Bump per-platform whenever recommended Sunshine defaults change on that OS
+	// (Windows rev 2 explicitly disables nvenc_realtime_hags; Linux has no HAGS setting and stays at rev 1)
+	// so Auto-Optimize re-applies updated defaults once after upgrading without no-op restarts on other OSes.
+#ifdef _WIN32
+	static constexpr int kCurrentConfigRevision = 2;
+#else
+	static constexpr int kCurrentConfigRevision = 1;
+#endif
 
 	// Hardware & network detection (DXGI GPU + Ethernet/Wi-Fi + monitor refresh)
 	static GpuInfo detectHardware();
 	static std::vector<EncoderPresetOption> availablePresetsForGpu(const GpuInfo &gpu);
 	static std::string describeOptimalPreset(const GpuInfo &gpu, const std::string &presetId);
+	static std::map<std::string, std::string> recommendedConfigForGpu(const GpuInfo &gpu,
+									  const std::string &presetId);
+	static bool needsOptimization(const SenderSettings &settings, const GpuInfo &gpu);
+	static bool shouldReoptimizeAfterAdvancedSave(const std::string &oldPreset, const std::string &newPreset,
+						      bool oldStartupUpdates, bool newStartupUpdates,
+						      const SenderSettings &settings, const GpuInfo &gpu);
+	static std::string serializeSettingsJson(const SenderSettings &settings, bool machineDefaultsScope = false);
+	static bool parseSettingsJson(const std::string &text, SenderSettings &outSettings);
 
 	// Locates Sunshine installation folder (defaults to C:\Program Files\Sunshine).
 	static std::wstring findSunshineInstallDir();

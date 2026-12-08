@@ -26,6 +26,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h>
+#include <bcrypt.h>
+#include <sddl.h>
 #include <softpub.h>
 #include <wincrypt.h>
 #include <winhttp.h>
@@ -516,6 +519,11 @@ std::string UpdateChecker::sanitizeInstallerFileName(const std::string &name)
 
 bool UpdateChecker::verifyInstallerSignature(const std::string &filePath, std::string &outError)
 {
+	return verifyInstallerSignatureHandle(filePath, nullptr, outError);
+}
+
+bool UpdateChecker::verifyInstallerSignatureHandle(const std::string &filePath, void *fileHandle, std::string &outError)
+{
 #ifdef _WIN32
 	std::wstring wPath = utf8ToWide(filePath);
 	if (wPath.empty()) {
@@ -526,6 +534,11 @@ bool UpdateChecker::verifyInstallerSignature(const std::string &filePath, std::s
 	WINTRUST_FILE_INFO fileInfo = {};
 	fileInfo.cbStruct = sizeof(fileInfo);
 	fileInfo.pcwszFilePath = wPath.c_str();
+	if (fileHandle && fileHandle != INVALID_HANDLE_VALUE) {
+		LARGE_INTEGER zero = {};
+		SetFilePointerEx(static_cast<HANDLE>(fileHandle), zero, nullptr, FILE_BEGIN);
+		fileInfo.hFile = static_cast<HANDLE>(fileHandle);
+	}
 
 	GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
 	WINTRUST_DATA wtd = {};
@@ -585,6 +598,7 @@ bool UpdateChecker::verifyInstallerSignature(const std::string &filePath, std::s
 	return ok;
 #else
 	(void)filePath;
+	(void)fileHandle;
 	outError = "Installer signature verification is only supported on Windows.";
 	return false;
 #endif
@@ -812,60 +826,90 @@ bool UpdateChecker::downloadFile(const std::string &url, const std::string &dest
 			outError = "Download failed with HTTP " + std::to_string(status);
 		} else {
 			uint64_t totalSize = 0;
+			bool hasContentLength = false;
 			wchar_t clBuf[64] = {};
 			DWORD clSz = sizeof(clBuf);
 			if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
-						clBuf, &clSz, WINHTTP_NO_HEADER_INDEX)) {
+						clBuf, &clSz, WINHTTP_NO_HEADER_INDEX) &&
+			    clBuf[0] != L'\0') {
 				totalSize = _wcstoui64(clBuf, nullptr, 10);
+				hasContentLength = true;
 			}
 
-			std::ofstream out(std::filesystem::path(utf8ToWide(destFilePath)),
-					  std::ios::binary | std::ios::trunc);
-			if (!out.is_open()) {
-				outError = "Failed to open temporary file for writing";
+			if (hasContentLength && totalSize > kMaxInstallerBytes) {
+				outError = "Installer download exceeds maximum allowed size";
 			} else {
-				uint64_t downloaded = 0;
-				char buf[16384];
-				bool cancelled = false;
-				bool writeErr = false;
-
-				for (;;) {
-					if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-						cancelled = true;
-						break;
-					}
-					DWORD avail = 0;
-					if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) {
-						break;
-					}
-					DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
-					DWORD bytesRead = 0;
-					if (!WinHttpReadData(hRequest, buf, toRead, &bytesRead) || bytesRead == 0) {
-						break;
-					}
-					out.write(buf, bytesRead);
-					if (!out.good()) {
-						writeErr = true;
-						break;
-					}
-					downloaded += bytesRead;
-					if (progressCb) {
-						progressCb(downloaded, totalSize);
-					}
-				}
-				out.flush();
-				out.close();
-
-				if (cancelled) {
-					outError = "Download cancelled";
-					std::error_code ec;
-					std::filesystem::remove(std::filesystem::path(utf8ToWide(destFilePath)), ec);
-				} else if (writeErr) {
-					outError = "Disk write error while saving installer";
-					std::error_code ec;
-					std::filesystem::remove(std::filesystem::path(utf8ToWide(destFilePath)), ec);
+				std::ofstream out(std::filesystem::path(utf8ToWide(destFilePath)),
+						  std::ios::binary | std::ios::trunc);
+				if (!out.is_open()) {
+					outError = "Failed to open temporary file for writing";
 				} else {
-					ok = true;
+					uint64_t downloaded = 0;
+					char buf[16384];
+					bool cancelled = false;
+					bool writeErr = false;
+					bool readErr = false;
+					bool sizeExceeded = false;
+
+					for (;;) {
+						if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+							cancelled = true;
+							break;
+						}
+						DWORD avail = 0;
+						if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+							readErr = true;
+							break;
+						}
+						if (avail == 0) {
+							break;
+						}
+						DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+						DWORD bytesRead = 0;
+						if (!WinHttpReadData(hRequest, buf, toRead, &bytesRead)) {
+							readErr = true;
+							break;
+						}
+						if (bytesRead == 0) {
+							break;
+						}
+						if (downloaded + bytesRead > kMaxInstallerBytes) {
+							sizeExceeded = true;
+							break;
+						}
+						out.write(buf, bytesRead);
+						if (!out.good()) {
+							writeErr = true;
+							break;
+						}
+						downloaded += bytesRead;
+						if (progressCb) {
+							progressCb(downloaded, totalSize);
+						}
+					}
+					out.flush();
+					out.close();
+
+					if (cancelled) {
+						outError = "Download cancelled";
+						std::error_code ec;
+						std::filesystem::remove(std::filesystem::path(utf8ToWide(destFilePath)), ec);
+					} else if (sizeExceeded) {
+						outError = "Installer download exceeded maximum allowed size";
+						std::error_code ec;
+						std::filesystem::remove(std::filesystem::path(utf8ToWide(destFilePath)), ec);
+					} else if (writeErr) {
+						outError = "Disk write error while saving installer";
+						std::error_code ec;
+						std::filesystem::remove(std::filesystem::path(utf8ToWide(destFilePath)), ec);
+					} else if (readErr || downloaded == 0 ||
+						   (hasContentLength && downloaded != totalSize)) {
+						outError = "Download was interrupted before completing";
+						std::error_code ec;
+						std::filesystem::remove(std::filesystem::path(utf8ToWide(destFilePath)), ec);
+					} else {
+						ok = true;
+					}
 				}
 			}
 		}
@@ -884,6 +928,470 @@ bool UpdateChecker::downloadFile(const std::string &url, const std::string &dest
 #else
 	(void)url;
 	(void)destFilePath;
+	(void)userAgent;
+	(void)progressCb;
+	(void)cancelFlag;
+	outError = "Direct installer download is supported on Windows.";
+	return false;
+#endif
+}
+
+bool UpdateChecker::createLockedTempInstallerFile(std::string &outFilePath, void **outWriteHandle,
+						  std::string &outError)
+{
+	outFilePath.clear();
+	if (outWriteHandle)
+		*outWriteHandle = nullptr;
+#ifdef _WIN32
+	if (!outWriteHandle) {
+		outError = "Internal error: missing output handle";
+		return false;
+	}
+	std::error_code tmpEc;
+	std::filesystem::path tmpBase = std::filesystem::temp_directory_path(tmpEc);
+	if (tmpEc || tmpBase.empty()) {
+		outError = "Could not locate system temporary directory";
+		return false;
+	}
+
+	// If running elevated, restrict the temp subdirectory DACL strictly to SYSTEM + Administrators (fail closed
+	// if token elevation or SDDL construction fails so an elevated download never uses a default writable ACL).
+	SECURITY_ATTRIBUTES sa = {};
+	sa.nLength = sizeof(sa);
+	PSECURITY_DESCRIPTOR sd = nullptr;
+	bool useRestrictedDacl = false;
+	{
+		HANDLE tok = nullptr;
+		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+			outError = "Failed to query process token for temporary directory security";
+			return false;
+		}
+		TOKEN_ELEVATION elev = {};
+		DWORD sz = sizeof(elev);
+		BOOL gotElev = GetTokenInformation(tok, TokenElevation, &elev, sz, &sz);
+		CloseHandle(tok);
+		if (!gotElev) {
+			outError = "Failed to query process elevation state";
+			return false;
+		}
+		if (elev.TokenIsElevated) {
+			if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+				    L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+				outError = "Failed to build restricted security descriptor for elevated update";
+				return false;
+			}
+			sa.lpSecurityDescriptor = sd;
+			useRestrictedDacl = true;
+		}
+	}
+
+	static const wchar_t kHex[] = L"0123456789abcdef";
+	bool created = false;
+	for (int attempt = 0; attempt < 8; ++attempt) {
+		unsigned char rnd[16] = {};
+		if (BCryptGenRandom(nullptr, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+			outError = "Secure random number generator unavailable";
+			break;
+		}
+		std::wstring dirName = L"MoonlightOBS-Upd-";
+		dirName.reserve(dirName.size() + 32);
+		for (unsigned char b : rnd) {
+			dirName.push_back(kHex[(b >> 4) & 0xF]);
+			dirName.push_back(kHex[b & 0xF]);
+		}
+		std::filesystem::path subDir = tmpBase / dirName;
+		if (!CreateDirectoryW(subDir.c_str(), useRestrictedDacl ? &sa : nullptr)) {
+			if (GetLastError() == ERROR_ALREADY_EXISTS) {
+				continue;
+			}
+			outError = "Failed to create temporary directory for installer";
+			break;
+		}
+		// Reject unexpected reparse point on the freshly created directory
+		DWORD dirAttr = GetFileAttributesW(subDir.c_str());
+		if (dirAttr == INVALID_FILE_ATTRIBUTES || (dirAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			RemoveDirectoryW(subDir.c_str());
+			outError = "Temporary directory failed safety verification";
+			break;
+		}
+		std::filesystem::path fullPath = subDir / std::filesystem::path(kSafeInstallerFileName);
+		// dwShareMode = 0 (exclusive access during download): NO other process can open the file or create
+		// a writable section mapping while bytes are being written.
+		HANDLE hFile = CreateFileW(fullPath.c_str(),
+					   GENERIC_READ | GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, 0, nullptr,
+					   CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE) {
+			RemoveDirectoryW(subDir.c_str());
+			outError = "Failed to exclusively create temporary installer file";
+			break;
+		}
+		outFilePath = wideToUtf8(fullPath.wstring());
+		*outWriteHandle = static_cast<void *>(hFile);
+		created = true;
+		break;
+	}
+	if (sd) {
+		LocalFree(sd);
+	}
+	if (!created && outError.empty()) {
+		outError = "Failed to allocate unique temporary directory";
+	}
+	return created;
+#else
+	(void)outFilePath;
+	(void)outWriteHandle;
+	outError = "Direct installer download is supported on Windows.";
+	return false;
+#endif
+}
+
+bool UpdateChecker::transitionToReadOnlyLock(void *&inOutHandle, std::string &outError)
+{
+#ifdef _WIN32
+	if (!inOutHandle || inOutHandle == INVALID_HANDLE_VALUE) {
+		outError = "Invalid installer file handle";
+		return false;
+	}
+	HANDLE hWrite = static_cast<HANDLE>(inOutHandle);
+	if (!FlushFileBuffers(hWrite)) {
+		outError = "Failed to flush downloaded installer to disk";
+		return false;
+	}
+
+	// Capture exact file identity (volume serial + NTFS file index) and path while exclusively locked
+	BY_HANDLE_FILE_INFORMATION writeInfo = {};
+	if (!GetFileInformationByHandle(hWrite, &writeInfo)) {
+		outError = "Failed to query downloaded installer file identity";
+		return false;
+	}
+	std::wstring finalPath(MAX_PATH * 2, L'\0');
+	DWORD pathLen = GetFinalPathNameByHandleW(hWrite, finalPath.data(), static_cast<DWORD>(finalPath.size()),
+						  FILE_NAME_NORMALIZED);
+	if (pathLen == 0 || pathLen >= finalPath.size()) {
+		outError = "Failed to resolve downloaded installer path";
+		return false;
+	}
+	finalPath.resize(pathLen);
+
+	// Mark FILE_ATTRIBUTE_READONLY on the handle before dropping exclusive write access, then immediately
+	// reopen GENERIC_READ + FILE_SHARE_READ (which allows ShellExecuteW / SEC_IMAGE while blocking concurrent
+	// writes/deletes) and verify same NTFS file identity + no reparse point before WinVerifyTrust runs.
+	FILE_BASIC_INFO basicInfo = {};
+	if (!GetFileInformationByHandleEx(hWrite, FileBasicInfo, &basicInfo, sizeof(basicInfo))) {
+		outError = "Failed to read installer file attributes";
+		return false;
+	}
+	basicInfo.FileAttributes = (basicInfo.FileAttributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
+	if (!SetFileInformationByHandle(hWrite, FileBasicInfo, &basicInfo, sizeof(basicInfo))) {
+		outError = "Failed to mark installer read-only";
+		return false;
+	}
+
+	CloseHandle(hWrite);
+	inOutHandle = nullptr;
+
+	HANDLE hRead = CreateFileW(finalPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+				   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (hRead == INVALID_HANDLE_VALUE) {
+		outError = "Failed to lock downloaded installer for verification";
+		return false;
+	}
+	BY_HANDLE_FILE_INFORMATION readInfo = {};
+	if (!GetFileInformationByHandle(hRead, &readInfo) ||
+	    readInfo.dwVolumeSerialNumber != writeInfo.dwVolumeSerialNumber ||
+	    readInfo.nFileIndexHigh != writeInfo.nFileIndexHigh ||
+	    readInfo.nFileIndexLow != writeInfo.nFileIndexLow ||
+	    (readInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+	    (readInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) == 0) {
+		CloseHandle(hRead);
+		outError = "Downloaded installer file identity changed before verification";
+		return false;
+	}
+	inOutHandle = static_cast<void *>(hRead);
+	return true;
+#else
+	(void)inOutHandle;
+	outError = "Direct installer download is supported on Windows.";
+	return false;
+#endif
+}
+
+std::string UpdateChecker::resolveLockedLaunchPath(void *lockedHandle)
+{
+#ifdef _WIN32
+	if (!lockedHandle || lockedHandle == INVALID_HANDLE_VALUE) {
+		return {};
+	}
+	std::wstring buf(MAX_PATH * 2, L'\0');
+	DWORD len = GetFinalPathNameByHandleW(static_cast<HANDLE>(lockedHandle), buf.data(),
+					      static_cast<DWORD>(buf.size()), FILE_NAME_NORMALIZED);
+	if (len >= buf.size()) {
+		buf.resize(static_cast<size_t>(len) + 1);
+		len = GetFinalPathNameByHandleW(static_cast<HANDLE>(lockedHandle), buf.data(),
+						static_cast<DWORD>(buf.size()), FILE_NAME_NORMALIZED);
+	}
+	if (len == 0 || len >= buf.size()) {
+		return {};
+	}
+	buf.resize(len);
+	// Reject UNC / network paths; strip \\?\ prefix only for normal local drive paths (\\?\C:\...)
+	if (buf.rfind(L"\\\\?\\UNC\\", 0) == 0 || buf.rfind(L"\\\\", 0) == 0 && buf.rfind(L"\\\\?\\", 0) != 0) {
+		return {};
+	}
+	if (buf.rfind(L"\\\\?\\", 0) == 0 && buf.size() >= 6 && buf[5] == L':') {
+		buf.erase(0, 4);
+	}
+	return wideToUtf8(buf);
+#else
+	(void)lockedHandle;
+	return {};
+#endif
+}
+
+void UpdateChecker::cleanupTempInstaller(const std::string &filePath, void *&lockedHandle)
+{
+#ifdef _WIN32
+	if (lockedHandle && lockedHandle != INVALID_HANDLE_VALUE) {
+		CloseHandle(static_cast<HANDLE>(lockedHandle));
+		lockedHandle = nullptr;
+	}
+	if (!filePath.empty()) {
+		std::error_code ec;
+		std::wstring wPath = utf8ToWide(filePath);
+		SetFileAttributesW(wPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+		std::filesystem::path p(wPath);
+		std::filesystem::remove(p, ec);
+		std::filesystem::path parent = p.parent_path();
+		std::wstring parentName = parent.filename().wstring();
+		if (parentName.rfind(L"MoonlightOBS-Upd-", 0) == 0) {
+			std::filesystem::remove(parent, ec);
+		}
+	}
+#else
+	(void)filePath;
+	lockedHandle = nullptr;
+#endif
+}
+
+bool UpdateChecker::downloadInstallerLocked(const std::string &url, const std::string &userAgent,
+					    DownloadProgressCallback progressCb, const std::atomic<bool> *cancelFlag,
+					    std::string &outFilePath, void **outLockedHandle, std::string &outError)
+{
+	outFilePath.clear();
+	if (outLockedHandle)
+		*outLockedHandle = nullptr;
+	outError.clear();
+#ifdef _WIN32
+	if (!outLockedHandle) {
+		outError = "Internal error: missing output handle";
+		return false;
+	}
+	if (!isTrustedInstallerUrl(url)) {
+		outError = "Refusing to download installer from untrusted URL";
+		return false;
+	}
+
+	HINTERNET hSession =
+		WinHttpOpen(utf8ToWide(userAgent).c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+			    WINHTTP_NO_PROXY_BYPASS, 0);
+	if (!hSession) {
+		outError = "WinHTTP init failed";
+		return false;
+	}
+	WinHttpSetTimeouts(hSession, 10000, 10000, 30000, 30000);
+
+	std::string currentUrl = url;
+	HINTERNET hConnect = nullptr;
+	HINTERNET hRequest = nullptr;
+	bool received = false;
+
+	for (int hop = 0; hop < 8 && !received; ++hop) {
+		if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+			outError = "Download cancelled";
+			break;
+		}
+		if (!isTrustedDownloadUrl(currentUrl)) {
+			outError = "Blocked redirect to untrusted download host";
+			break;
+		}
+
+		std::wstring wUrl = utf8ToWide(currentUrl);
+		URL_COMPONENTS uc = {};
+		uc.dwStructSize = sizeof(uc);
+		wchar_t hostBuf[256] = {};
+		std::vector<wchar_t> pathBuf(std::max<size_t>(2048, wUrl.size() + 2), L'\0');
+		uc.lpszHostName = hostBuf;
+		uc.dwHostNameLength = 256;
+		uc.lpszUrlPath = pathBuf.data();
+		uc.dwUrlPathLength = static_cast<DWORD>(pathBuf.size());
+		if (!WinHttpCrackUrl(wUrl.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
+			outError = "Invalid HTTPS download URL";
+			break;
+		}
+
+		hConnect = WinHttpConnect(hSession, hostBuf, uc.nPort ? uc.nPort : INTERNET_DEFAULT_HTTPS_PORT, 0);
+		if (!hConnect) {
+			outError = "Connection failed";
+			break;
+		}
+		hRequest = WinHttpOpenRequest(hConnect, L"GET", pathBuf.data(), nullptr, WINHTTP_NO_REFERER,
+					      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+		if (!hRequest) {
+			outError = "Request creation failed";
+			break;
+		}
+
+		DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+		WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+		if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+		    !WinHttpReceiveResponse(hRequest, nullptr)) {
+			outError = "Failed to receive download response";
+			break;
+		}
+
+		DWORD status = 0;
+		DWORD statusSz = sizeof(status);
+		WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+				    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
+
+		if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+			DWORD locLen = 0;
+			WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, nullptr,
+					    &locLen, WINHTTP_NO_HEADER_INDEX);
+			std::wstring location;
+			if (locLen > sizeof(wchar_t)) {
+				location.resize(locLen / sizeof(wchar_t));
+				if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+							location.data(), &locLen, WINHTTP_NO_HEADER_INDEX)) {
+					while (!location.empty() && location.back() == L'\0') {
+						location.pop_back();
+					}
+				} else {
+					location.clear();
+				}
+			}
+			WinHttpCloseHandle(hRequest);
+			WinHttpCloseHandle(hConnect);
+			hRequest = nullptr;
+			hConnect = nullptr;
+			if (location.empty()) {
+				outError = "Download redirect without a location";
+				break;
+			}
+			currentUrl = wideToUtf8(location);
+			continue;
+		}
+		received = true;
+	}
+
+	bool ok = false;
+	void *fileHandle = nullptr;
+	std::string tempFilePath;
+	if (received) {
+		DWORD status = 0;
+		DWORD statusSz = sizeof(status);
+		WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+				    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
+
+		if (status != 200) {
+			outError = "Download failed with HTTP " + std::to_string(status);
+		} else {
+			uint64_t totalSize = 0;
+			bool hasContentLength = false;
+			wchar_t clBuf[64] = {};
+			DWORD clSz = sizeof(clBuf);
+			if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+						clBuf, &clSz, WINHTTP_NO_HEADER_INDEX) &&
+			    clBuf[0] != L'\0') {
+				totalSize = _wcstoui64(clBuf, nullptr, 10);
+				hasContentLength = true;
+			}
+
+			if (hasContentLength && totalSize > kMaxInstallerBytes) {
+				outError = "Installer download exceeds maximum allowed size";
+			} else if (createLockedTempInstallerFile(tempFilePath, &fileHandle, outError)) {
+				HANDLE hFile = static_cast<HANDLE>(fileHandle);
+				uint64_t downloaded = 0;
+				char buf[16384];
+				bool cancelled = false;
+				bool writeErr = false;
+				bool readErr = false;
+				bool sizeExceeded = false;
+
+				for (;;) {
+					if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+						cancelled = true;
+						break;
+					}
+					DWORD avail = 0;
+					if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+						readErr = true;
+						break;
+					}
+					if (avail == 0) {
+						break;
+					}
+					DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+					DWORD bytesRead = 0;
+					if (!WinHttpReadData(hRequest, buf, toRead, &bytesRead)) {
+						readErr = true;
+						break;
+					}
+					if (bytesRead == 0) {
+						break;
+					}
+					if (downloaded + bytesRead > kMaxInstallerBytes) {
+						sizeExceeded = true;
+						break;
+					}
+					DWORD written = 0;
+					if (!WriteFile(hFile, buf, bytesRead, &written, nullptr) || written != bytesRead) {
+						writeErr = true;
+						break;
+					}
+					downloaded += bytesRead;
+					if (progressCb) {
+						progressCb(downloaded, totalSize);
+					}
+				}
+
+				if (cancelled || (cancelFlag && cancelFlag->load(std::memory_order_relaxed))) {
+					outError = "Download cancelled";
+					cleanupTempInstaller(tempFilePath, fileHandle);
+				} else if (sizeExceeded) {
+					outError = "Installer download exceeded maximum allowed size";
+					cleanupTempInstaller(tempFilePath, fileHandle);
+				} else if (writeErr) {
+					outError = "Disk write error while saving installer";
+					cleanupTempInstaller(tempFilePath, fileHandle);
+				} else if (readErr || downloaded == 0 ||
+					   (hasContentLength && downloaded != totalSize)) {
+					outError = "Download was interrupted before completing";
+					cleanupTempInstaller(tempFilePath, fileHandle);
+				} else if (!transitionToReadOnlyLock(fileHandle, outError)) {
+					cleanupTempInstaller(tempFilePath, fileHandle);
+				} else {
+					outFilePath = tempFilePath;
+					*outLockedHandle = fileHandle;
+					ok = true;
+				}
+			}
+		}
+	} else if (outError.empty()) {
+		outError = "Too many download redirects";
+	}
+
+	if (hRequest) {
+		WinHttpCloseHandle(hRequest);
+	}
+	if (hConnect) {
+		WinHttpCloseHandle(hConnect);
+	}
+	WinHttpCloseHandle(hSession);
+	return ok;
+#else
+	(void)url;
 	(void)userAgent;
 	(void)progressCb;
 	(void)cancelFlag;

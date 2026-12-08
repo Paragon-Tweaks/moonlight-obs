@@ -4,8 +4,8 @@
 1 24 "sender.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,2,2,0
- PRODUCTVERSION 0,2,2,0
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Tulantro LLC (Paragon Tweaks)"
             VALUE "FileDescription", "Moonlight OBS Sender - Gaming PC Pairing & Host Utility"
-            VALUE "FileVersion", "0.2.2"
+            VALUE "FileVersion", "0.3.0"
             VALUE "InternalName", "MoonlightOBS-Sender"
             VALUE "LegalCopyright", "Copyright (C) 2026 Tulantro LLC (Paragon Tweaks)"
             VALUE "OriginalFilename", "MoonlightOBS-Sender.exe"
             VALUE "ProductName", "Moonlight OBS Sender"
-            VALUE "ProductVersion", "0.2.2"
+            VALUE "ProductVersion", "0.3.0"
         END
     END
     BLOCK "VarFileInfo"

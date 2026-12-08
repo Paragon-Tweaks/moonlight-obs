@@ -10,7 +10,7 @@
 #include "network/nv-http.hpp"
 #include "network/nv-pairing.hpp"
 #include "sender/sender-i18n.hpp"
-#if defined(__linux__)
+#if defined(_WIN32) || defined(__linux__)
 #include "sender/sunshine-api.hpp"
 #endif
 #include "stream/codec-proxy.hpp"
@@ -1300,6 +1300,149 @@ bool testLocaleParityAndCleanStrings()
 	return true;
 }
 
+#if defined(_WIN32) || defined(__linux__)
+bool testSenderConfigRevisionAndNvencDefaults()
+{
+	using namespace moonlight_sender;
+	GpuInfo nvGpu;
+	nvGpu.vendor = GpuVendor::Nvidia;
+	nvGpu.tier = GpuTier::ModernHighEnd;
+	nvGpu.name = "NVIDIA GeForce RTX 5080";
+	nvGpu.fingerprint = "10DE:2C02:NVIDIA GeForce RTX 5080";
+
+	auto cfg = SunshineApi::recommendedConfigForGpu(nvGpu, "auto");
+	CHECK(cfg["encoder"] == "nvenc", "Expected nvenc encoder for NVIDIA GPU");
+	CHECK(cfg["nvenc_preset"] == "7", "Expected auto NVENC preset P7");
+	CHECK(cfg["nvenc_spatial_aq"] == "disabled", "Expected Spatial AQ disabled");
+	CHECK(cfg["nvenc_twopass"] == "quarter_res", "Expected quarter_res two-pass for P7");
+#ifdef _WIN32
+	CHECK(SunshineApi::kCurrentConfigRevision == 2, "Windows config revision should be 2 (HAGS disable)");
+	CHECK(cfg["nvenc_realtime_hags"] == "disabled",
+	      "Expected nvenc_realtime_hags explicitly disabled so Sunshine never preempts game GPU queue");
+#else
+	CHECK(SunshineApi::kCurrentConfigRevision == 1,
+	      "Linux config revision should remain 1 (no Windows HAGS key -> no unnecessary restart)");
+	CHECK(cfg.find("nvenc_realtime_hags") == cfg.end(), "Linux config must not emit Windows-only HAGS key");
+#endif
+
+	// Verify tuning-profile revision triggers one-time automatic re-tune after Sender upgrade
+	SenderSettings st;
+	CHECK(st.checkUpdatesOnStartup, "checkUpdatesOnStartup should default to true");
+	CHECK(st.lastOptimizedConfigRevision == 0, "lastOptimizedConfigRevision should default to 0");
+	CHECK(SunshineApi::needsOptimization(st, nvGpu), "Fresh settings must require optimization");
+
+	st.lastOptimizedGpuFingerprint = nvGpu.fingerprint;
+	st.lastOptimizedConfigRevision = 0; // Pre-revision upgrade
+	CHECK(SunshineApi::needsOptimization(st, nvGpu),
+	      "Same GPU with older config revision must trigger automatic re-tune");
+
+	// M2: toggling ONLY "Check for updates on startup" must NOT trigger Sunshine re-optimization / restart
+	CHECK(!SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "auto", true, false, st, nvGpu),
+	      "Toggling startup updates alone must not restart Sunshine even when revision is stale");
+	CHECK(SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "p5", true, false, st, nvGpu),
+	      "Changing encoder preset must trigger Sunshine re-optimization");
+	CHECK(SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "auto", true, true, st, nvGpu),
+	      "Clicking Apply unchanged while unoptimized should optimize");
+
+	st.lastOptimizedConfigRevision = SunshineApi::kCurrentConfigRevision;
+	CHECK(!SunshineApi::needsOptimization(st, nvGpu),
+	      "Same GPU at current config revision must not re-tune redundantly");
+	CHECK(!SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "auto", true, true, st, nvGpu),
+	      "Already optimized with no changes must not restart Sunshine");
+
+	GpuInfo amdGpu;
+	amdGpu.vendor = GpuVendor::Amd;
+	amdGpu.name = "AMD Radeon RX 7900 XTX";
+	amdGpu.fingerprint = "1002:744C:AMD Radeon RX 7900 XTX";
+	CHECK(SunshineApi::needsOptimization(st, amdGpu), "Swapped GPU must trigger automatic re-tune");
+
+	// Cross-platform settings JSON round-trip + L10 ProgramData machine-defaults scope stripping
+	st.autoOptimize = false;
+	st.encoderPreset = "p5";
+	st.checkUpdatesOnStartup = false;
+	st.dismissedUpdateVersion = "0.3.9";
+	std::string userJson = SunshineApi::serializeSettingsJson(st, false);
+	SenderSettings parsedUser;
+	CHECK(SunshineApi::parseSettingsJson(userJson, parsedUser), "parseSettingsJson(user) failed");
+	CHECK(!parsedUser.autoOptimize && parsedUser.encoderPreset == "p5" &&
+		      parsedUser.lastOptimizedGpuFingerprint == nvGpu.fingerprint &&
+		      parsedUser.lastOptimizedConfigRevision == SunshineApi::kCurrentConfigRevision &&
+		      !parsedUser.checkUpdatesOnStartup && parsedUser.dismissedUpdateVersion == "0.3.9",
+	      "User settings JSON round-trip mismatch");
+
+	std::string machineJson = SunshineApi::serializeSettingsJson(st, true);
+	SenderSettings parsedMachine;
+	CHECK(SunshineApi::parseSettingsJson(machineJson, parsedMachine), "parseSettingsJson(machine) failed");
+	CHECK(parsedMachine.checkUpdatesOnStartup && parsedMachine.dismissedUpdateVersion.empty(),
+	      "ProgramData machine-defaults scope must not leak per-user update opt-out or skipped version");
+
+	// H1: cancel-during-verify state machine must NEVER launch installer if cancelled
+	CHECK(UpdateChecker::shouldLaunchVerifiedInstaller(true, false), "Verified + not cancelled should launch");
+	CHECK(!UpdateChecker::shouldLaunchVerifiedInstaller(true, true),
+	      "Verified + cancelled during verification must NEVER launch");
+	CHECK(!UpdateChecker::shouldLaunchVerifiedInstaller(false, false), "Failed verification must NEVER launch");
+
+#ifdef _WIN32
+	// M4: verify exclusive temp file creation (dwShareMode=0) -> write -> read-only reopen with inode identity
+	// check -> blocks concurrent writes/deletes while allowing read-only opens + resolveLockedLaunchPath +
+	// WinVerifyTrust(hFile), then cleans up temp subdirectory.
+	std::string tmpPath;
+	void *tmpHandle = nullptr;
+	std::string tmpErr;
+	CHECK(UpdateChecker::createLockedTempInstallerFile(tmpPath, &tmpHandle, tmpErr),
+	      "createLockedTempInstallerFile failed: " + tmpErr);
+	CHECK(!tmpPath.empty() && tmpHandle != nullptr, "Expected non-empty path and valid handle");
+	const char sample[] = "MZ_UNSIGNED_TEST_PAYLOAD";
+	DWORD written = 0;
+	CHECK(WriteFile(static_cast<HANDLE>(tmpHandle), sample, sizeof(sample) - 1, &written, nullptr) &&
+		      written == sizeof(sample) - 1,
+	      "WriteFile to locked temp installer failed");
+
+	std::wstring wTmpPath;
+	int wlen = MultiByteToWideChar(CP_UTF8, 0, tmpPath.c_str(), -1, nullptr, 0);
+	wTmpPath.resize(static_cast<size_t>(wlen - 1));
+	MultiByteToWideChar(CP_UTF8, 0, tmpPath.c_str(), -1, wTmpPath.data(), wlen);
+
+	// Concurrent write open MUST fail with sharing violation during download
+	HANDLE hRaceWrite = CreateFileW(wTmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+					OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	CHECK(hRaceWrite == INVALID_HANDLE_VALUE, "Concurrent write open succeeded during locked download!");
+
+	// Transition to read-only lock with NTFS file-identity check
+	CHECK(UpdateChecker::transitionToReadOnlyLock(tmpHandle, tmpErr),
+	      "transitionToReadOnlyLock failed: " + tmpErr);
+	std::string canonicalLaunch = UpdateChecker::resolveLockedLaunchPath(tmpHandle);
+	CHECK(!canonicalLaunch.empty() && canonicalLaunch.rfind("\\\\?\\", 0) != 0,
+	      "resolveLockedLaunchPath must return a clean local drive path, got: " + canonicalLaunch);
+	// Concurrent write open MUST STILL fail while read-only lock is held
+	HANDLE hRaceWrite2 = CreateFileW(wTmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+					 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	CHECK(hRaceWrite2 == INVALID_HANDLE_VALUE, "Concurrent write open succeeded under read-only lock!");
+	// Concurrent read open MUST succeed (required for ShellExecuteW / CreateProcess SEC_IMAGE)
+	HANDLE hReadOk = CreateFileW(wTmpPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+				     FILE_ATTRIBUTE_NORMAL, nullptr);
+	CHECK(hReadOk != INVALID_HANDLE_VALUE, "Read-only open failed under read-only lock");
+	CloseHandle(hReadOk);
+
+	// Signature verification on unsigned payload via hFile MUST reject
+	std::string sigErr;
+	CHECK(!UpdateChecker::verifyInstallerSignatureHandle(tmpPath, tmpHandle, sigErr),
+	      "Unsigned temp installer unexpectedly passed verifyInstallerSignatureHandle");
+
+	std::filesystem::path subDir = std::filesystem::path(wTmpPath).parent_path();
+	UpdateChecker::cleanupTempInstaller(tmpPath, tmpHandle);
+	CHECK(tmpHandle == nullptr, "cleanupTempInstaller must null handle");
+	std::error_code ec;
+	CHECK(!std::filesystem::exists(wTmpPath, ec) && !std::filesystem::exists(subDir, ec),
+	      "cleanupTempInstaller must remove both file and random temp subdirectory");
+#endif
+
+	std::cout << "[PASS] testSenderConfigRevisionAndNvencDefaults (rev=" << SunshineApi::kCurrentConfigRevision
+		  << ", M2/M3/M4/H1/L10 verified)" << std::endl;
+	return true;
+}
+#endif
+
 #if defined(__linux__)
 bool testLinuxSecurityAndConfigInvariants()
 {
@@ -1384,6 +1527,19 @@ bool testLinuxSecurityAndConfigInvariants()
 		CHECK(false, "sunshine.conf did not preserve user keys or set origin_web_ui_allowed=pc:\n" + confText);
 	}
 
+	// 2b. Verify settings persistence for update preferences & config revision
+	moonlight_sender::SenderSettings savedSt = moonlight_sender::SunshineApi::loadSettings();
+	bool revStamped = (savedSt.lastOptimizedConfigRevision == moonlight_sender::SunshineApi::kCurrentConfigRevision);
+	savedSt.checkUpdatesOnStartup = false;
+	savedSt.dismissedUpdateVersion = "0.9.9";
+	moonlight_sender::SunshineApi::saveSettings(savedSt);
+	moonlight_sender::SenderSettings reloadedSt = moonlight_sender::SunshineApi::loadSettings();
+	if (!revStamped || reloadedSt.checkUpdatesOnStartup || reloadedSt.dismissedUpdateVersion != "0.9.9" ||
+	    reloadedSt.lastOptimizedConfigRevision != moonlight_sender::SunshineApi::kCurrentConfigRevision) {
+		restoreEnv();
+		CHECK(false, "SenderSettings persistence failed for configRevision/checkUpdatesOnStartup/dismissedVersion");
+	}
+
 	// 3. Verify loopback listener check rejects a non-Sunshine TCP listener bound by this test process (H1)
 	test_socket_t rogue = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	sockaddr_in sin = {};
@@ -1465,22 +1621,27 @@ int main()
 #ifdef _WIN32
 	registerFfmpegDllDirectoryFromPath();
 #endif
+	// Run every test without short-circuiting so a failure in one test never hides subsequent tests
 	bool ok = true;
-	ok = ok && testIdentityAndConfig();
-	ok = ok && testCryptoPrimitives();
-	ok = ok && testLoopbackPairingAndHttps();
-	ok = ok && testDecoders();
-	ok = ok && testD3D11ZeroCopyInterop();
-	ok = ok && testUpdateChecker();
-	ok = ok && testChunkedAndResponseCap();
-	ok = ok && testHostStringSanitizationAndDiscoveryFilters();
-	ok = ok && testUpdaterUrlValidation();
-	ok = ok && testFractionalFpsConfig();
-	ok = ok && testGpuDecodeCaps();
-	ok = ok && testConnectRefusedFastFail();
-	ok = ok && testLocaleParityAndCleanStrings();
+	auto run = [&](bool res) { ok = ok && res; };
+	run(testIdentityAndConfig());
+	run(testCryptoPrimitives());
+	run(testLoopbackPairingAndHttps());
+	run(testDecoders());
+	run(testD3D11ZeroCopyInterop());
+	run(testUpdateChecker());
+	run(testChunkedAndResponseCap());
+	run(testHostStringSanitizationAndDiscoveryFilters());
+	run(testUpdaterUrlValidation());
+	run(testFractionalFpsConfig());
+	run(testGpuDecodeCaps());
+	run(testConnectRefusedFastFail());
+	run(testLocaleParityAndCleanStrings());
+#if defined(_WIN32) || defined(__linux__)
+	run(testSenderConfigRevisionAndNvencDefaults());
+#endif
 #if defined(__linux__)
-	ok = ok && testLinuxSecurityAndConfigInvariants();
+	run(testLinuxSecurityAndConfigInvariants());
 #endif
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
