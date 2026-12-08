@@ -16,6 +16,7 @@
 #include <mbedtls/error.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
 #include <pugixml.hpp>
 
@@ -751,10 +752,16 @@ NvHttpResult NvHttp::performHttpRequest(bool useTls, uint16_t port, const std::s
 						     clientCertPem.size() + 1);
 		}
 		if (ret == 0) {
+#if MBEDTLS_VERSION_MAJOR >= 3
 			ret = mbedtls_pk_parse_key(&clientKey,
 						   reinterpret_cast<const unsigned char *>(clientKeyPem.c_str()),
 						   clientKeyPem.size() + 1, nullptr, 0, mbedtls_ctr_drbg_random,
 						   &ctrDrbg);
+#else
+			ret = mbedtls_pk_parse_key(&clientKey,
+						   reinterpret_cast<const unsigned char *>(clientKeyPem.c_str()),
+						   clientKeyPem.size() + 1, nullptr, 0);
+#endif
 		}
 		if (ret == 0) {
 			ret = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,

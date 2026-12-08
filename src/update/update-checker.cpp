@@ -30,6 +30,9 @@
 #include <wincrypt.h>
 #include <winhttp.h>
 #include <wintrust.h>
+#elif defined(MOONLIGHT_WITH_CURL)
+#include <curl/curl.h>
+#include <mutex>
 #endif
 
 using json = nlohmann::json;
@@ -231,7 +234,87 @@ bool winHttpGetToString(const std::string &url, const std::string &userAgent, in
 	return ok;
 }
 
-#endif // _WIN32
+#elif defined(MOONLIGHT_WITH_CURL)
+
+struct CurlWriteCtx {
+	std::string *body = nullptr;
+	bool tooLarge = false;
+};
+
+size_t curlWriteCallback(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+	auto *ctx = static_cast<CurlWriteCtx *>(userdata);
+	if (!ctx || !ctx->body) {
+		return 0;
+	}
+	size_t bytes = size * nmemb;
+	if (ctx->body->size() + bytes > (4u * 1024u * 1024u)) {
+		ctx->tooLarge = true;
+		return 0;
+	}
+	ctx->body->append(ptr, bytes);
+	return bytes;
+}
+
+bool curlHttpsGetToString(const std::string &url, const std::string &userAgent, int timeoutMs, int &outStatusCode,
+			  std::string &outBody, std::string &outError)
+{
+	static std::once_flag s_curlInit;
+	std::call_once(s_curlInit, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
+
+	outStatusCode = 0;
+	outBody.clear();
+
+	CURL *curl = curl_easy_init();
+	if (!curl) {
+		outError = "curl_easy_init failed";
+		return false;
+	}
+
+	struct curl_slist *headers = nullptr;
+	headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
+	headers = curl_slist_append(headers, "X-GitHub-Api-Version: 2022-11-28");
+
+	CurlWriteCtx writeCtx{&outBody, false};
+	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent.c_str());
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(timeoutMs));
+	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &writeCtx);
+
+	CURLcode rc = curl_easy_perform(curl);
+	bool ok = false;
+	if (rc == CURLE_OK) {
+		long code = 0;
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+		outStatusCode = static_cast<int>(code);
+		ok = true;
+	} else if (writeCtx.tooLarge) {
+		outError = "GitHub response too large";
+	} else {
+		outError = std::string("Network error checking GitHub (") + curl_easy_strerror(rc) + ")";
+	}
+
+	curl_slist_free_all(headers);
+	curl_easy_cleanup(curl);
+	return ok;
+}
+
+#endif // _WIN32 / MOONLIGHT_WITH_CURL
 
 } // namespace
 
@@ -566,14 +649,19 @@ UpdateCheckResult UpdateChecker::checkForUpdates(const std::string &currentVersi
 	UpdateCheckResult res;
 	res.currentVersion = normalizeVersion(currentVersion);
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(MOONLIGHT_WITH_CURL)
 	std::string url = "https://api.github.com/repos/" + githubRepo + "/releases/latest";
 	std::string ua = "moonlight-obs/" + res.currentVersion + " (Paragon Tweaks)";
 	int statusCode = 0;
 	std::string body;
 	std::string err;
 
-	if (!winHttpGetToString(url, ua, 8000, statusCode, body, err)) {
+#ifdef _WIN32
+	bool fetched = winHttpGetToString(url, ua, 8000, statusCode, body, err);
+#else
+	bool fetched = curlHttpsGetToString(url, ua, 8000, statusCode, body, err);
+#endif
+	if (!fetched) {
 		res.status = UpdateCheckStatus::Error;
 		res.errorMessage = err;
 		return res;
@@ -605,7 +693,7 @@ UpdateCheckResult UpdateChecker::checkForUpdates(const std::string &currentVersi
 #else
 	(void)githubRepo;
 	res.status = UpdateCheckStatus::Error;
-	res.errorMessage = "Automatic update checks are currently implemented for Windows.";
+	res.errorMessage = "Automatic update checks are not enabled in this build.";
 	return res;
 #endif
 }

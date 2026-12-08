@@ -20,6 +20,7 @@ extern "C" {
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -60,28 +61,26 @@ AVCodecID codecIdFromVideoFormat(int videoFormat)
 	return AV_CODEC_ID_NONE;
 }
 
-bool pickPlatformHwType(AVHWDeviceType &outType, AVPixelFormat &outPixFmt, std::string &outName)
+struct PlatformHwCandidate {
+	AVHWDeviceType type;
+	AVPixelFormat pixFmt;
+	const char *name;
+};
+
+std::vector<PlatformHwCandidate> getPlatformHwCandidates()
 {
 #if defined(_WIN32)
-	outType = AV_HWDEVICE_TYPE_D3D11VA;
-	outPixFmt = AV_PIX_FMT_D3D11;
-	outName = "D3D11VA";
-	return true;
+	return {{AV_HWDEVICE_TYPE_D3D11VA, AV_PIX_FMT_D3D11, "D3D11VA"}};
 #elif defined(__APPLE__)
-	outType = AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
-	outPixFmt = AV_PIX_FMT_VIDEOTOOLBOX;
-	outName = "VideoToolbox";
-	return true;
+	return {{AV_HWDEVICE_TYPE_VIDEOTOOLBOX, AV_PIX_FMT_VIDEOTOOLBOX, "VideoToolbox"}};
 #elif defined(__linux__)
-	outType = AV_HWDEVICE_TYPE_VAAPI;
-	outPixFmt = AV_PIX_FMT_VAAPI;
-	outName = "VAAPI";
-	return true;
+	// Try VAAPI (Intel/AMD/mesa) first, then NVDEC (NVIDIA proprietary Linux driver)
+	return {
+		{AV_HWDEVICE_TYPE_VAAPI, AV_PIX_FMT_VAAPI, "VAAPI"},
+		{AV_HWDEVICE_TYPE_CUDA, AV_PIX_FMT_CUDA, "NVDEC"},
+	};
 #else
-	outType = AV_HWDEVICE_TYPE_NONE;
-	outPixFmt = AV_PIX_FMT_NONE;
-	outName = "None";
-	return false;
+	return {};
 #endif
 }
 
@@ -188,7 +187,8 @@ enum AVPixelFormat VideoDecoder::getHwFormatCallback(AVCodecContext *ctx, const 
 	}
 	// Pick first software pixel format if available; avoid returning a dead hardware format
 	for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
-		if (*p != AV_PIX_FMT_D3D11 && *p != AV_PIX_FMT_DXVA2_VLD && *p != AV_PIX_FMT_CUDA) {
+		if (*p != AV_PIX_FMT_D3D11 && *p != AV_PIX_FMT_DXVA2_VLD && *p != AV_PIX_FMT_CUDA &&
+		    *p != AV_PIX_FMT_VAAPI && *p != AV_PIX_FMT_VDPAU) {
 			return *p;
 		}
 	}
@@ -325,10 +325,7 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 	hwDeviceNameZeroCopy_.clear();
 
 	if (tryHardware) {
-		AVHWDeviceType hwType = AV_HWDEVICE_TYPE_NONE;
-		AVPixelFormat pixFmt = AV_PIX_FMT_NONE;
-		std::string hwName;
-		if (pickPlatformHwType(hwType, pixFmt, hwName)) {
+		for (const auto &cand : getPlatformHwCandidates()) {
 			bool supported = false;
 			for (int i = 0;; ++i) {
 				const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
@@ -336,7 +333,7 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 					break;
 				}
 				if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
-				    cfg->device_type == hwType) {
+				    cfg->device_type == cand.type) {
 					supported = true;
 					break;
 				}
@@ -347,14 +344,14 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 			if (supported) {
 				if (preferredAdapterIndex_ >= 0) {
 					std::string adapterStr = std::to_string(preferredAdapterIndex_);
-					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, adapterStr.c_str(), nullptr,
-								      0);
+					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, cand.type, adapterStr.c_str(),
+								      nullptr, 0);
 					if (hwRc < 0) {
 						fellBackAdapter = true;
 					}
 				}
 				if (hwRc < 0) {
-					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, hwType, nullptr, nullptr, 0);
+					hwRc = av_hwdevice_ctx_create(&hwDeviceCtx_, cand.type, nullptr, nullptr, 0);
 				}
 			}
 
@@ -368,9 +365,10 @@ bool VideoDecoder::openDecoder(int videoFormat, int width, int height, bool tryH
 				codecCtx_->extra_hw_frames = 8; // Ample DPB headroom for Reference Frame Invalidation
 				codecCtx_->thread_count = 1; // Zero frame-threading latency for HW decode
 				usingHardware_ = true;
-				hwPixFmt_ = pixFmt;
-				hwDeviceName_ = hwName;
-				hwDeviceNameZeroCopy_ = hwName + " Zero-Copy";
+				hwPixFmt_ = cand.pixFmt;
+				hwDeviceName_ = cand.name;
+				hwDeviceNameZeroCopy_ = std::string(cand.name) + " Zero-Copy";
+				break;
 			}
 		}
 	}

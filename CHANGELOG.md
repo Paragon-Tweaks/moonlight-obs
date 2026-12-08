@@ -2,6 +2,23 @@
 
 All notable changes to **Moonlight OBS** are documented here.
 
+## [0.3.0] - 2026-12-08
+
+### Full Linux Support (OBS Studio Plugin + Gaming PC Sender)
+- **Native Linux OBS Studio Plugin (`moonlight-obs.so`):** Full Linux x86_64 support for OBS Studio 31.1 / 32.x / 33.x using in-process system FFmpeg decoding (**VA-API** -> **NVDEC/CUDA** -> multi-threaded software fallback), OpenGL BGRA rendering, CPU black-bar/stretched-res auto-crop, POSIX `getifaddrs()` multi-NIC mDNS LAN discovery, `libcurl` HTTPS update checking, and MbedTLS 2.28 / 3.x dual compatibility.
+- **Native Linux Gaming PC Companion App (`moonlight-obs-sender`):** Flat-dark Qt6 Gaming PC companion app matching the Windows Sender UI and security model: `/proc/net/tcp` + `/proc/<pid>/exe` loopback listener PID verification before sending Sunshine credentials, `libcurl` loopback HTTPS pairing/unpair/cancel API, `systemd --user` + detached process control, `/sys/class/drm` + `lspci` GPU detection, `~/.config/sunshine/sunshine.conf` NVENC/VA-API tuning, and `0600` symlink-safe credential storage.
+- **Linux Packaging & CI:** Added `scripts/build-linux.sh` and Ubuntu 24.04 CI in `.github/workflows/release.yml`, producing Debian/Ubuntu `.deb` packages (`moonlight-obs` plugin + all 14 locales + `moonlight-obs-sender` + `.desktop` launcher + icon) and portable `.tar.gz` bundles with `install-user.sh` for Arch, Fedora, SteamOS, and other distros.
+
+### 14-Language Localization (i18n)
+- **OBS Studio Plugin & Moonlight OBS Sender (Windows & Linux):** Externalized all UI dialogs, tooltips, source properties, and status strings into **14 native languages**: English (`en-US`), German (`de-DE`), Spanish (`es-ES`), French (`fr-FR`), Italian (`it-IT`), Brazilian Portuguese (`pt-BR`), Polish (`pl-PL`), Russian (`ru-RU`), Ukrainian (`uk-UA`), Turkish (`tr-TR`), Japanese (`ja-JP`), Korean (`ko-KR`), Simplified Chinese (`zh-CN`), and Traditional Chinese (`zh-TW`).
+- **Automatic Locale Detection & Override:** OBS plugin follows OBS Studio's configured language automatically; Windows and Linux Sender auto-detect the OS display language and support `--lang=<code>` (e.g., `--lang=tr`, `--lang=de`, `--lang=zh-CN`).
+- **Multilingual Windows Installer:** Added 12 native Inno Setup installer languages (`English`, `German`, `Spanish`, `French`, `Italian`, `Brazilian Portuguese`, `Polish`, `Russian`, `Ukrainian`, `Turkish`, `Japanese`, `Korean`) with translated role selection prompts while installing all 14 OBS plugin locale files.
+- **Automated Locale Verification:** Added automated parity tests validating 100% key coverage across all 14 OBS `.ini` files and all 14 Sender string tables.
+
+**Full Changelog**: https://github.com/Paragon-Tweaks/moonlight-obs/compare/v0.2.2...v0.3.0
+
+---
+
 ## [0.2.2] - 2026-12-07
 
 ### In-App Auto-Updater Fix

@@ -21,6 +21,10 @@
 #include <windows.h>
 #endif
 
+#ifdef MOONLIGHT_INPROCESS_CODEC_BACKEND
+extern "C" const MoonlightCodecBackendApi *moonlight_codec_backend_get_api(uint32_t expectedAbiVersion);
+#endif
+
 namespace moonlight_obs {
 
 namespace {
@@ -142,6 +146,19 @@ const MoonlightCodecBackendApi *CodecBackendLoader::getApi(std::string *outError
 
 	g_lastLoadError =
 		"Could not load a matching FFmpeg decoder backend (moonlight-dec-ff7.dll for OBS 31/32 or moonlight-dec-ff8.dll for OBS 33).";
+	if (outError) {
+		*outError = g_lastLoadError;
+	}
+	return nullptr;
+#elif defined(MOONLIGHT_INPROCESS_CODEC_BACKEND)
+	const MoonlightCodecBackendApi *api = moonlight_codec_backend_get_api(MOONLIGHT_CODEC_BACKEND_ABI_VERSION);
+	if (api && api->abiVersion == MOONLIGHT_CODEC_BACKEND_ABI_VERSION) {
+		g_loadedApi = api;
+		g_loadedBackendName = api->backendName ? api->backendName : "System FFmpeg";
+		g_lastLoadError.clear();
+		return g_loadedApi;
+	}
+	g_lastLoadError = "In-process FFmpeg codec backend ABI mismatch.";
 	if (outError) {
 		*outError = g_lastLoadError;
 	}

@@ -15,7 +15,7 @@
 #define SunshineReleasesUrl "https://github.com/SunshineStream/Sunshine/releases"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.3.0"
 #endif
 
 #ifndef StageDir
@@ -65,20 +65,152 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+
+[CustomMessages]
+english.RolePageTitle=Choose This PC's Role
+english.RolePageSub=Which PC is this?
+english.RolePageDesc=Run this same installer on both PCs and choose the matching role for each one:
+english.RoleStreaming=Streaming PC (the PC that runs OBS Studio)
+english.RoleGaming=Gaming PC (the PC you play on; installs Sunshine and Moonlight OBS Sender)
+english.RoleBoth=Install both roles on this PC (Gaming PC + Streaming PC, for testing)
+english.TaskFirewall=Configure Windows Firewall rules for low-latency LAN streaming (private LAN ranges, all network profiles)
+english.TaskDesktopIcon=Create a Desktop shortcut for Moonlight OBS Sender (Gaming PC)
+english.LaunchSender=Launch Moonlight OBS Sender now
+
+german.RolePageTitle=Rolle dieses PCs waehlen
+german.RolePageSub=Welcher PC ist dies?
+german.RolePageDesc=Fuehre diesen Installer auf beiden PCs aus und waehle jeweils die passende Rolle:
+german.RoleStreaming=Streaming-PC (der PC mit OBS Studio)
+german.RoleGaming=Gaming-PC (der PC zum Spielen; installiert Sunshine und Moonlight OBS Sender)
+german.RoleBoth=Beide Rollen auf diesem PC installieren (Gaming-PC + Streaming-PC, zum Testen)
+german.TaskFirewall=Windows-Firewall-Regeln fuer LAN-Streaming mit niedriger Latenz konfigurieren
+german.TaskDesktopIcon=Desktop-Verknuepfung fuer Moonlight OBS Sender erstellen (Gaming-PC)
+german.LaunchSender=Moonlight OBS Sender jetzt starten
+
+spanish.RolePageTitle=Elegir el rol de este PC
+spanish.RolePageSub=Que PC es este?
+spanish.RolePageDesc=Ejecuta este mismo instalador en ambos PCs y elige el rol correspondiente en cada uno:
+spanish.RoleStreaming=PC de streaming (el PC que ejecuta OBS Studio)
+spanish.RoleGaming=PC de juegos (el PC donde juegas; instala Sunshine y Moonlight OBS Sender)
+spanish.RoleBoth=Instalar ambos roles en este PC (PC de juegos + PC de streaming, para pruebas)
+spanish.TaskFirewall=Configurar reglas de Firewall de Windows para streaming LAN de baja latencia
+spanish.TaskDesktopIcon=Crear acceso directo en el escritorio para Moonlight OBS Sender (PC de juegos)
+spanish.LaunchSender=Abrir Moonlight OBS Sender ahora
+
+french.RolePageTitle=Choisir le role de ce PC
+french.RolePageSub=Quel est ce PC?
+french.RolePageDesc=Executez ce meme installateur sur les deux PC et choisissez le role adapte pour chacun:
+french.RoleStreaming=PC de streaming (le PC qui execute OBS Studio)
+french.RoleGaming=PC de jeu (le PC sur lequel vous jouez; installe Sunshine et Moonlight OBS Sender)
+french.RoleBoth=Installer les deux roles sur ce PC (PC de jeu + PC de streaming, pour les tests)
+french.TaskFirewall=Configurer les regles du Pare-feu Windows pour le streaming LAN faible latence
+french.TaskDesktopIcon=Creer un raccourci Bureau pour Moonlight OBS Sender (PC de jeu)
+french.LaunchSender=Lancer Moonlight OBS Sender maintenant
+
+italian.RolePageTitle=Scegli il ruolo di questo PC
+italian.RolePageSub=Quale PC e questo?
+italian.RolePageDesc=Esegui questo stesso programma di installazione su entrambi i PC e scegli il ruolo corretto:
+italian.RoleStreaming=PC da streaming (il PC che esegue OBS Studio)
+italian.RoleGaming=PC da gioco (il PC su cui giochi; installa Sunshine e Moonlight OBS Sender)
+italian.RoleBoth=Installa entrambi i ruoli su questo PC (PC da gioco + PC da streaming, per test)
+italian.TaskFirewall=Configura regole Windows Firewall per streaming LAN a bassa latenza
+italian.TaskDesktopIcon=Crea collegamento sul desktop per Moonlight OBS Sender (PC da gioco)
+italian.LaunchSender=Avvia Moonlight OBS Sender ora
+
+brazilianportuguese.RolePageTitle=Escolha a funcao deste PC
+brazilianportuguese.RolePageSub=Qual PC e este?
+brazilianportuguese.RolePageDesc=Execute este mesmo instalador nos dois PCs e escolha a funcao correspondente em cada um:
+brazilianportuguese.RoleStreaming=PC de streaming (o PC que executa o OBS Studio)
+brazilianportuguese.RoleGaming=PC Gamer (o PC em que voce joga; instala Sunshine e Moonlight OBS Sender)
+brazilianportuguese.RoleBoth=Instalar ambas as funcoes neste PC (PC Gamer + PC de streaming, para testes)
+brazilianportuguese.TaskFirewall=Configurar regras do Firewall do Windows para streaming LAN de baixa latencia
+brazilianportuguese.TaskDesktopIcon=Criar atalho na Area de Trabalho para Moonlight OBS Sender (PC Gamer)
+brazilianportuguese.LaunchSender=Abrir Moonlight OBS Sender agora
+
+polish.RolePageTitle=Wybierz role tego komputera
+polish.RolePageSub=Ktory to komputer?
+polish.RolePageDesc=Uruchom ten sam instalator na obu komputerach i wybierz odpowiednia role dla kazdego z nich:
+polish.RoleStreaming=Komputer do streamingu (komputer z OBS Studio)
+polish.RoleGaming=Komputer do gier (komputer na ktorym grasz; instaluje Sunshine i Moonlight OBS Sender)
+polish.RoleBoth=Zainstaluj obie role na tym komputerze (do gier + do streamingu, do testow)
+polish.TaskFirewall=Skonfiguruj reguly Zapory Windows dla streamingu LAN o niskim opoznieniu
+polish.TaskDesktopIcon=Utworz skrot na pulpicie dla Moonlight OBS Sender (Komputer do gier)
+polish.LaunchSender=Uruchom Moonlight OBS Sender teraz
+
+russian.RolePageTitle=Выберите роль этого ПК
+russian.RolePageSub=Какой это ПК?
+russian.RolePageDesc=Запустите этот установщик на обоих ПК и выберите нужную роль для каждого:
+russian.RoleStreaming=Стрим-ПК (ПК с установленным OBS Studio)
+russian.RoleGaming=Игровой ПК (ПК для игр; устанавливает Sunshine и Moonlight OBS Sender)
+russian.RoleBoth=Установить обе роли на этом ПК (Игровой + Стрим-ПК, для тестирования)
+russian.TaskFirewall=Настроить правила брандмауэра Windows для LAN-стриминга с низкой задержкой
+russian.TaskDesktopIcon=Создать ярлык на рабочем столе для Moonlight OBS Sender (Игровой ПК)
+russian.LaunchSender=Запустить Moonlight OBS Sender сейчас
+
+ukrainian.RolePageTitle=Виберіть роль цього ПК
+ukrainian.RolePageSub=Який це ПК?
+ukrainian.RolePageDesc=Запустіть цей інсталятор на обох ПК і виберіть відповідну роль для кожного:
+ukrainian.RoleStreaming=Стрім-ПК (ПК, на якому працює OBS Studio)
+ukrainian.RoleGaming=Ігровий ПК (ПК для ігор; встановлює Sunshine та Moonlight OBS Sender)
+ukrainian.RoleBoth=Встановити обидві ролі на цьому ПК (Ігровий + Стрім-ПК, для тестування)
+ukrainian.TaskFirewall=Налаштувати правила брандмауера Windows для LAN-стрімінгу з низькою затримкою
+ukrainian.TaskDesktopIcon=Створити ярлик на робочому столі для Moonlight OBS Sender (Ігровий ПК)
+ukrainian.LaunchSender=Запустити Moonlight OBS Sender зараз
+
+turkish.RolePageTitle=Bu Bilgisayarin Rolunu Secin
+turkish.RolePageSub=Bu hangi bilgisayar?
+turkish.RolePageDesc=Ayni kurulumu her iki bilgisayarda da calistirin ve her biri icin uygun rolu secin:
+turkish.RoleStreaming=Yayin PC (OBS Studio calistiran bilgisayar)
+turkish.RoleGaming=Oyun PC (Oyun oynadiginiz bilgisayar; Sunshine ve Moonlight OBS Sender kurar)
+turkish.RoleBoth=Bu bilgisayara her iki rolu de kur (Oyun PC + Yayin PC, test icin)
+turkish.TaskFirewall=Dusuk gecikmeli LAN yayini icin Windows Guvenlik Duvari kurallarini ayarla
+turkish.TaskDesktopIcon=Moonlight OBS Sender icin masaustu kisayolu olustur (Oyun PC)
+turkish.LaunchSender=Moonlight OBS Sender uygulamasini simdi baslat
+
+japanese.RolePageTitle=このPCの役割を選択
+japanese.RolePageSub=このPCはどちらですか？
+japanese.RolePageDesc=両方のPCでこのインストーラーを実行し、それぞれに合った役割を選択してください:
+japanese.RoleStreaming=配信PC (OBS Studioを実行するPC)
+japanese.RoleGaming=ゲーミングPC (ゲームをプレイするPC。SunshineとMoonlight OBS Senderを導入)
+japanese.RoleBoth=このPCに両方の役割をインストール (ゲーミングPC + 配信PC、テスト用)
+japanese.TaskFirewall=低遅延LAN配信用のWindowsファイアウォール規則を設定する
+japanese.TaskDesktopIcon=Moonlight OBS Senderのデスクトップショートカットを作成 (ゲーミングPC)
+japanese.LaunchSender=今すぐMoonlight OBS Senderを起動
+
+korean.RolePageTitle=이 PC의 역할 선택
+korean.RolePageSub=어떤 PC인가요?
+korean.RolePageDesc=두 PC 모두에서 이 설치 프로그램을 실행하고 각각에 맞는 역할을 선택하세요:
+korean.RoleStreaming=송출 PC (OBS Studio를 실행하는 PC)
+korean.RoleGaming=게이밍 PC (게임을 플레이하는 PC, Sunshine 및 Moonlight OBS Sender 설치)
+korean.RoleBoth=이 PC에 두 역할 모두 설치 (게이밍 PC + 송출 PC, 테스트용)
+korean.TaskFirewall=저지연 LAN 스트리밍용 Windows 방화벽 규칙 구성
+korean.TaskDesktopIcon=Moonlight OBS Sender 바탕 화면 바로 가기 만들기 (게이밍 PC)
+korean.LaunchSender=지금 Moonlight OBS Sender 실행
 
 [Tasks]
-Name: "firewall"; Description: "Configure Windows Firewall rules for low-latency LAN streaming (private LAN ranges, all network profiles)"; GroupDescription: "Networking (Recommended):"
-Name: "desktopicon"; Description: "Create a Desktop shortcut for Moonlight OBS Sender (Gaming PC)"; GroupDescription: "Shortcuts:"; Check: IsGamingRole
+Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Networking (Recommended):"
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "Shortcuts:"; Check: IsGamingRole
 
 [Files]
 ; Icon for Add/Remove Programs inside {app}
 Source: "..\assets\app.ico"; DestDir: "{app}"; DestName: "moonlight-obs.ico"; Flags: ignoreversion
 
-; Streaming PC (Universal OBS 31.1 / 32 / 33 plugin + dynamic FFmpeg 7 & FFmpeg 8 decoder backends)
+; Streaming PC (Universal OBS 31.1 / 32 / 33 plugin + dynamic FFmpeg 7 & FFmpeg 8 decoder backends + 14 locales)
 Source: "{#StageDir}\bin\64bit\moonlight-obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
 Source: "{#StageDir}\bin\64bit\moonlight-dec-ff7.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
 Source: "{#StageDir}\bin\64bit\moonlight-dec-ff8.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
-Source: "{#StageDir}\data\locale\en-US.ini"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\data\locale"; Flags: ignoreversion; Check: IsStreamingRole
+Source: "{#StageDir}\data\locale\*.ini"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\data\locale"; Flags: ignoreversion; Check: IsStreamingRole
 
 ; Gaming PC (Native dark pairing & Sunshine companion app)
 Source: "{#StageDir}\sender\MoonlightOBS-Sender.exe"; DestDir: "{autopf}\Moonlight OBS Sender"; Flags: ignoreversion; Check: IsGamingRole
@@ -109,7 +241,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Moonlight OBS (Gaming PC UDP)"" dir=in action=allow protocol=UDP localport=47998-48010 program=""{autopf}\Sunshine\sunshine.exe"" remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16 profile=any"; Flags: runhidden; Tasks: firewall; Check: IsGamingRole
 
 ; Launch Moonlight OBS Sender on finish for Gaming PC
-Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Description: "Launch Moonlight OBS Sender now"; Flags: nowait postinstall skipifsilent; Check: IsGamingRole
+Filename: "{autopf}\Moonlight OBS Sender\MoonlightOBS-Sender.exe"; Description: "{cm:LaunchSender}"; Flags: nowait postinstall skipifsilent; Check: IsGamingRole
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Moonlight OBS (LAN & Stream)"""; Flags: runhidden; RunOnceId: "RemoveOldFirewall"
@@ -249,14 +381,14 @@ begin
 
   RolePage := CreateInputOptionPage(
     wpLicense,
-    'Choose This PC''s Role',
-    'Which PC is this?',
-    'Run this same installer on both PCs and choose the matching role for each one:',
+    CustomMessage('RolePageTitle'),
+    CustomMessage('RolePageSub'),
+    CustomMessage('RolePageDesc'),
     True,
     False);
 
-  RolePage.Add('Streaming PC (the PC that runs OBS Studio)');
-  RolePage.Add('Gaming PC (the PC you play on; installs Sunshine and Moonlight OBS Sender)');
+  RolePage.Add(CustomMessage('RoleStreaming'));
+  RolePage.Add(CustomMessage('RoleGaming'));
 
   BothDivider := TBevel.Create(RolePage);
   BothDivider.Parent := RolePage.Surface;
@@ -268,7 +400,7 @@ begin
 
   BothCheckBox := TNewCheckBox.Create(RolePage);
   BothCheckBox.Parent := RolePage.Surface;
-  BothCheckBox.Caption := 'Install both roles on this PC (Gaming PC + Streaming PC, for testing)';
+  BothCheckBox.Caption := CustomMessage('RoleBoth');
   BothCheckBox.Left := 0;
   BothCheckBox.Top := RolePage.SurfaceHeight - ScaleY(30);
   BothCheckBox.Width := RolePage.SurfaceWidth;

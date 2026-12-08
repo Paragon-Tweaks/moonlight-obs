@@ -12,6 +12,8 @@
 #include "config/identity-manager.hpp"
 #include "config/plugin-config.hpp"
 
+#include <obs-module.h>
+
 #include <QFont>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -24,6 +26,11 @@
 namespace moonlight_obs {
 
 namespace {
+
+QString trObs(const char *key)
+{
+	return QString::fromUtf8(obs_module_text(key));
+}
 
 QString formatUrlHost(const std::string &addr)
 {
@@ -44,7 +51,7 @@ PairDialog::PairDialog(const std::string &hostAddress, uint16_t httpPort, const 
 	  manualAddress_(manualAddress),
 	  pin_(IdentityManager::generatePairingPin())
 {
-	setWindowTitle("Pair with Gaming PC");
+	setWindowTitle(trObs("Pair.Title"));
 	setModal(true);
 	setMinimumWidth(450);
 
@@ -52,7 +59,7 @@ PairDialog::PairDialog(const std::string &hostAddress, uint16_t httpPort, const 
 	layout->setSpacing(12);
 	layout->setContentsMargins(18, 16, 18, 16);
 
-	auto *titleLabel = new QLabel(QString("Pairing with <b>%1:%2</b>")
+	auto *titleLabel = new QLabel(trObs("Pair.Header")
 					      .arg(QString::fromStdString(hostAddress_).toHtmlEscaped())
 					      .arg(httpPort_),
 				      this);
@@ -81,20 +88,20 @@ PairDialog::PairDialog(const std::string &hostAddress, uint16_t httpPort, const 
 	progressBar_->setMaximumHeight(6);
 	layout->addWidget(progressBar_);
 
-	statusLabel_ = new QLabel("Waiting for PIN confirmation on your Gaming PC...", this);
+	statusLabel_ = new QLabel(trObs("Pair.Waiting"), this);
 	statusLabel_->setWordWrap(true);
 	statusLabel_->setAlignment(Qt::AlignCenter);
 	layout->addWidget(statusLabel_);
 
 	auto *btnRow = new QHBoxLayout();
 	btnRow->addStretch();
-	retryButton_ = new QPushButton("Try Again", this);
+	retryButton_ = new QPushButton(trObs("Pair.TryAgain"), this);
 	retryButton_->setAutoDefault(false);
 	retryButton_->setVisible(false);
 	connect(retryButton_, &QPushButton::clicked, this, &PairDialog::onRetryClicked);
 	btnRow->addWidget(retryButton_);
 
-	cancelButton_ = new QPushButton("Cancel", this);
+	cancelButton_ = new QPushButton(trObs("Pair.Cancel"), this);
 	cancelButton_->setAutoDefault(false);
 	connect(cancelButton_, &QPushButton::clicked, this, &PairDialog::reject);
 	btnRow->addWidget(cancelButton_);
@@ -114,12 +121,10 @@ PairDialog::~PairDialog()
 void PairDialog::updateInstructionsText()
 {
 	uint16_t webPort = static_cast<uint16_t>(httpPort_ + 1); // Sunshine default Web UI is 47990 (httpPort + 1)
-	instructionsLabel_->setText(
-		QString("On your Gaming PC, enter PIN <b>%3</b> in <b>Moonlight OBS Sender</b> "
-			"(or in Sunshine / Apollo's PIN tab at <b>https://%1:%2/pin</b>).")
-			.arg(formatUrlHost(hostAddress_).toHtmlEscaped())
-			.arg(webPort)
-			.arg(QString::fromStdString(pin_).toHtmlEscaped()));
+	instructionsLabel_->setText(trObs("Pair.Instructions")
+					    .arg(formatUrlHost(hostAddress_).toHtmlEscaped())
+					    .arg(webPort)
+					    .arg(QString::fromStdString(pin_).toHtmlEscaped()));
 }
 
 void PairDialog::reject()
@@ -134,7 +139,7 @@ void PairDialog::reject()
 	// Never block the Qt UI thread waiting on HTTP teardown; finishPairingOnUiThread closes when worker exits
 	cancelFlag_.store(true);
 	if (statusLabel_) {
-		statusLabel_->setText("Cancelling...");
+		statusLabel_->setText(trObs("Pair.Cancelling"));
 	}
 	if (cancelButton_) {
 		cancelButton_->setEnabled(false);
@@ -157,10 +162,10 @@ void PairDialog::onRetryClicked()
 	pinLabel_->setEnabled(true);
 	updateInstructionsText();
 	retryButton_->setVisible(false);
-	cancelButton_->setText("Cancel");
+	cancelButton_->setText(trObs("Pair.Cancel"));
 	cancelButton_->setEnabled(true);
 	progressBar_->setVisible(true);
-	statusLabel_->setText("Waiting for PIN confirmation on your Gaming PC...");
+	statusLabel_->setText(trObs("Pair.Waiting"));
 	startPairing();
 }
 
@@ -227,15 +232,14 @@ void PairDialog::finishPairingOnUiThread(PairResult res)
 	QString errText;
 	switch (result_.state) {
 	case PairState::PinWrong:
-		errText = "Incorrect PIN entered on Gaming PC. Click Try Again for a fresh PIN.";
+		errText = trObs("Pair.ErrPinWrong");
 		break;
 	case PairState::AlreadyInProgress:
-		errText = "A previous pairing request is still open on your Gaming PC. "
-			  "Click Cancel on the PIN prompt in Moonlight OBS Sender (on your Gaming PC), "
-			  "then click Try Again here.";
+		errText = trObs("Pair.ErrAlreadyInProgress");
 		break;
 	default:
-		errText = QString::fromStdString(result_.errorMessage.empty() ? "Pairing failed." : result_.errorMessage);
+		errText = result_.errorMessage.empty() ? trObs("Pair.ErrFailed")
+						       : QString::fromStdString(result_.errorMessage);
 		break;
 	}
 	progressBar_->setVisible(false);
@@ -243,7 +247,7 @@ void PairDialog::finishPairingOnUiThread(PairResult res)
 	statusLabel_->setText(QString("<span style='color:#e06c6c;'>%1</span>").arg(errText.toHtmlEscaped()));
 	retryButton_->setVisible(true);
 	retryButton_->setEnabled(true);
-	cancelButton_->setText("Close");
+	cancelButton_->setText(trObs("Pair.Close"));
 	cancelButton_->setEnabled(true);
 }
 

@@ -11,6 +11,8 @@
 #include "update-dialog.hpp"
 #include "config/plugin-config.hpp"
 
+#include <obs-module.h>
+
 #include <QDesktopServices>
 #include <QFont>
 #include <QHBoxLayout>
@@ -61,6 +63,11 @@ public:
 	}
 };
 
+QString trObs(const char *key)
+{
+	return QString::fromUtf8(obs_module_text(key));
+}
+
 void openTrustedReleasePage(const std::string &url)
 {
 	const std::string target = UpdateChecker::isTrustedReleasePageUrl(url) ? url
@@ -77,7 +84,7 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	  release_(release),
 	  fromStartupPopup_(fromStartupPopup)
 {
-	setWindowTitle("Moonlight OBS Update Available");
+	setWindowTitle(trObs("Update.Title"));
 	setModal(true);
 	setMinimumSize(520, 380);
 
@@ -85,7 +92,7 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	root->setSpacing(10);
 	root->setContentsMargins(16, 16, 16, 16);
 
-	auto *heading = new QLabel(QString("<b>Moonlight OBS v%1 is available</b>")
+	auto *heading = new QLabel(trObs("Update.Heading")
 					   .arg(QString::fromStdString(release_.version).toHtmlEscaped()),
 				   this);
 	QFont f = heading->font();
@@ -93,7 +100,7 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	heading->setFont(f);
 	root->addWidget(heading);
 
-	auto *sub = new QLabel(QString("Installed: <b>v%1</b>  to  Latest release: <b>v%2</b> (by Paragon Tweaks)")
+	auto *sub = new QLabel(trObs("Update.Subheading")
 				       .arg(QString::fromStdString(currentVersion_).toHtmlEscaped(),
 					    QString::fromStdString(release_.version).toHtmlEscaped()),
 			       this);
@@ -112,7 +119,7 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	});
 	QString body = QString::fromStdString(release_.releaseNotes);
 	if (body.trimmed().isEmpty()) {
-		body = "See the GitHub release page for full release notes.";
+		body = trObs("Update.NoNotes");
 	}
 	// Strip markdown image tags before parsing so no external or UNC image URI is even queued
 	body.remove(QRegularExpression(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))")));
@@ -127,29 +134,32 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	progressBar_->setVisible(false);
 	root->addWidget(progressBar_);
 
-	statusLabel_ = new QLabel(
-		fromStartupPopup_ ? "Dismissing hides notifications for this version until the next release." : "",
-		this);
+	statusLabel_ = new QLabel(fromStartupPopup_ ? trObs("Update.DismissHint") : QString(), this);
 	statusLabel_->setWordWrap(true);
 	statusLabel_->setStyleSheet("color: #9aa0a6;");
 	statusLabel_->setVisible(!statusLabel_->text().isEmpty());
 	root->addWidget(statusLabel_);
 
 	auto *btnRow = new QHBoxLayout();
-	githubBtn_ = new QPushButton("View on GitHub", this);
+	githubBtn_ = new QPushButton(trObs("Update.ViewOnGitHub"), this);
 	githubBtn_->setAutoDefault(false);
 	connect(githubBtn_, &QPushButton::clicked, this, &UpdateDialog::onOpenGitHubClicked);
 	btnRow->addWidget(githubBtn_);
 
 	btnRow->addStretch();
 
-	dismissBtn_ = new QPushButton(fromStartupPopup_ ? "Dismiss This Version" : "Close", this);
+	dismissBtn_ = new QPushButton(fromStartupPopup_ ? trObs("Update.DismissVersion") : trObs("Update.Close"), this);
 	dismissBtn_->setAutoDefault(false);
 	connect(dismissBtn_, &QPushButton::clicked, this, &UpdateDialog::onDismissClicked);
 	btnRow->addWidget(dismissBtn_);
 
-	downloadBtn_ = new QPushButton(
-		release_.installerUrl.empty() ? "Download Release" : "Download && Run Installer", this);
+#ifdef _WIN32
+	const bool canRunInstaller = !release_.installerUrl.empty();
+#else
+	const bool canRunInstaller = false;
+#endif
+	downloadBtn_ = new QPushButton(canRunInstaller ? trObs("Update.DownloadInstall") : trObs("Update.DownloadRelease"),
+				       this);
 	downloadBtn_->setAutoDefault(false);
 	downloadBtn_->setDefault(true);
 	connect(downloadBtn_, &QPushButton::clicked, this, &UpdateDialog::onDownloadAndInstallClicked);
@@ -186,7 +196,7 @@ void UpdateDialog::reject()
 	if (downloading_) {
 		closeAfterCancel_ = true;
 		cancelFlag_.store(true);
-		statusLabel_->setText("Cancelling download...");
+		statusLabel_->setText(trObs("Update.Cancelling"));
 		statusLabel_->setVisible(true);
 		dismissBtn_->setEnabled(false);
 		return;
@@ -202,7 +212,7 @@ void UpdateDialog::onDismissClicked()
 	if (downloading_) {
 		closeAfterCancel_ = false;
 		cancelFlag_.store(true);
-		statusLabel_->setText("Cancelling download...");
+		statusLabel_->setText(trObs("Update.Cancelling"));
 		statusLabel_->setVisible(true);
 		dismissBtn_->setEnabled(false);
 		return;
@@ -220,6 +230,11 @@ void UpdateDialog::onOpenGitHubClicked()
 
 void UpdateDialog::onDownloadAndInstallClicked()
 {
+#ifndef _WIN32
+	openTrustedReleasePage(release_.htmlUrl);
+	accept();
+	return;
+#else
 	if (release_.installerUrl.empty() || !UpdateChecker::isTrustedInstallerUrl(release_.installerUrl)) {
 		openTrustedReleasePage(release_.htmlUrl);
 		accept();
@@ -236,12 +251,12 @@ void UpdateDialog::onDownloadAndInstallClicked()
 	closeAfterCancel_ = false;
 	cancelFlag_.store(false);
 	downloadBtn_->setEnabled(false);
-	dismissBtn_->setText("Cancel");
+	dismissBtn_->setText(trObs("Update.Cancel"));
 	dismissBtn_->setEnabled(true);
 	progressBar_->setRange(0, 0); // indeterminate until content length is known
 	progressBar_->setVisible(true);
-	statusLabel_->setText(QString("Downloading Moonlight OBS v%1 installer...")
-				      .arg(QString::fromStdString(release_.version).toHtmlEscaped()));
+	statusLabel_->setText(
+		trObs("Update.Downloading").arg(QString::fromStdString(release_.version).toHtmlEscaped()));
 	statusLabel_->setVisible(true);
 
 	// Never join the server-supplied asset name onto %TEMP%: always use a fixed, safe filename.
@@ -339,6 +354,7 @@ void UpdateDialog::onDownloadAndInstallClicked()
 			},
 			Qt::QueuedConnection);
 	});
+#endif
 }
 
 void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const std::string &error, void *lockedHandle)
@@ -354,14 +370,14 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 		releaseLockedHandle();
 		downloadBtn_->setEnabled(true);
 		dismissBtn_->setEnabled(true);
-		dismissBtn_->setText(fromStartupPopup_ ? "Dismiss This Version" : "Close");
+		dismissBtn_->setText(fromStartupPopup_ ? trObs("Update.DismissVersion") : trObs("Update.Close"));
 		progressBar_->setVisible(false);
 		if (cancelFlag_.load()) {
 			if (closeAfterCancel_) {
 				QDialog::reject();
 				return;
 			}
-			statusLabel_->setText("Download cancelled.");
+			statusLabel_->setText(trObs("Update.DownloadCancelled"));
 			statusLabel_->setVisible(true);
 			return;
 		}
@@ -373,7 +389,7 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 
 	progressBar_->setRange(0, 100);
 	progressBar_->setValue(100);
-	statusLabel_->setText("Installer downloaded! Launching setup. Please close OBS Studio when prompted.");
+	statusLabel_->setText(trObs("Update.LaunchingSetup"));
 	statusLabel_->setVisible(true);
 
 #ifdef _WIN32
@@ -383,17 +399,18 @@ void UpdateDialog::finishDownload(bool ok, const std::string &savedPath, const s
 	if (reinterpret_cast<intptr_t>(hExec) <= 32) {
 		downloadBtn_->setEnabled(true);
 		dismissBtn_->setEnabled(true);
-		dismissBtn_->setText(fromStartupPopup_ ? "Dismiss This Version" : "Close");
+		dismissBtn_->setText(fromStartupPopup_ ? trObs("Update.DismissVersion") : trObs("Update.Close"));
 		progressBar_->setVisible(false);
-		statusLabel_->setText(
-			"<span style='color:#e06c6c;'>Could not launch installer (admin prompt cancelled or blocked). Click Download &amp; Run Installer to retry.</span>");
+		statusLabel_->setText(QString("<span style='color:#e06c6c;'>%1</span>")
+					      .arg(trObs("Update.LaunchFailedWin").toHtmlEscaped()));
 		return;
 	}
 #else
 	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(savedPath)))) {
 		downloadBtn_->setEnabled(true);
 		dismissBtn_->setEnabled(true);
-		statusLabel_->setText("<span style='color:#e06c6c;'>Could not launch downloaded installer.</span>");
+		statusLabel_->setText(QString("<span style='color:#e06c6c;'>%1</span>")
+					      .arg(trObs("Update.LaunchFailed").toHtmlEscaped()));
 		return;
 	}
 #endif

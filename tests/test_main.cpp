@@ -9,17 +9,20 @@
 #include "network/host-discovery.hpp"
 #include "network/nv-http.hpp"
 #include "network/nv-pairing.hpp"
+#include "sender/sender-i18n.hpp"
 #include "stream/codec-proxy.hpp"
 #include "stream/d3d11-zerocopy.hpp"
 #include "stream/moonlight-session.hpp"
 #include "update/update-checker.hpp"
 
+#include <mbedtls/bignum.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/rsa.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
 
 #ifdef _WIN32
@@ -29,6 +32,38 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <d3d11.h>
+using test_socket_t = SOCKET;
+static constexpr test_socket_t kTestInvalidSocket = INVALID_SOCKET;
+using test_socklen_t = int;
+static inline void testCloseSocket(test_socket_t s)
+{
+	if (s != INVALID_SOCKET) {
+		closesocket(s);
+	}
+}
+static inline int testSelectNfds(test_socket_t)
+{
+	return 0;
+}
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using test_socket_t = int;
+static constexpr test_socket_t kTestInvalidSocket = -1;
+using test_socklen_t = socklen_t;
+static inline void testCloseSocket(test_socket_t s)
+{
+	if (s >= 0) {
+		close(s);
+	}
+}
+static inline int testSelectNfds(test_socket_t s)
+{
+	return s + 1;
+}
 #endif
 
 #include <algorithm>
@@ -81,7 +116,15 @@ bool generateSelfSignedCert(std::string &outCertPem, std::string &outKeyPem)
 		mbedtls_x509write_crt_set_subject_name(&crt, "CN=Sunshine Mock Server");
 		mbedtls_x509write_crt_set_issuer_name(&crt, "CN=Sunshine Mock Server");
 		unsigned char serial[1] = {0x02};
+#if MBEDTLS_VERSION_MAJOR >= 3
 		mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof(serial));
+#else
+		mbedtls_mpi serialMpi;
+		mbedtls_mpi_init(&serialMpi);
+		mbedtls_mpi_read_binary(&serialMpi, serial, sizeof(serial));
+		mbedtls_x509write_crt_set_serial(&crt, &serialMpi);
+		mbedtls_mpi_free(&serialMpi);
+#endif
 		mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20450101000000");
 
 		unsigned char certBuf[4096] = {};
@@ -213,28 +256,28 @@ bool testLoopbackPairingAndHttps()
 	auto serverCertSig = IdentityManager::extractCertSignatureFromPem(serverCertPem);
 	CHECK(!serverCertSig.empty(), "Failed to extract mock server cert signature");
 
-	auto bindLoopback = [](uint16_t &outPort) -> SOCKET {
-		SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (s == INVALID_SOCKET)
-			return INVALID_SOCKET;
+	auto bindLoopback = [](uint16_t &outPort) -> test_socket_t {
+		test_socket_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (s == kTestInvalidSocket)
+			return kTestInvalidSocket;
 		sockaddr_in addr = {};
 		addr.sin_family = AF_INET;
 		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		addr.sin_port = 0;
 		if (bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(s, 8) != 0) {
-			closesocket(s);
-			return INVALID_SOCKET;
+			testCloseSocket(s);
+			return kTestInvalidSocket;
 		}
-		int len = sizeof(addr);
+		test_socklen_t len = sizeof(addr);
 		getsockname(s, reinterpret_cast<sockaddr *>(&addr), &len);
 		outPort = ntohs(addr.sin_port);
 		return s;
 	};
 
 	uint16_t httpPort = 0, httpsPort = 0;
-	SOCKET httpListen = bindLoopback(httpPort);
-	SOCKET httpsListen = bindLoopback(httpsPort);
-	CHECK(httpListen != INVALID_SOCKET && httpsListen != INVALID_SOCKET, "Failed to bind loopback listeners");
+	test_socket_t httpListen = bindLoopback(httpPort);
+	test_socket_t httpsListen = bindLoopback(httpsPort);
+	CHECK(httpListen != kTestInvalidSocket && httpsListen != kTestInvalidSocket, "Failed to bind loopback listeners");
 
 	const std::string expectedPin = "4829";
 	std::atomic<bool> stopServer{false};
@@ -254,10 +297,10 @@ bool testLoopbackPairingAndHttps()
 			FD_ZERO(&fds);
 			FD_SET(httpListen, &fds);
 			timeval tv{0, 50000};
-			if (select(0, &fds, nullptr, nullptr, &tv) <= 0)
+			if (select(testSelectNfds(httpListen), &fds, nullptr, nullptr, &tv) <= 0)
 				continue;
-			SOCKET c = accept(httpListen, nullptr, nullptr);
-			if (c == INVALID_SOCKET)
+			test_socket_t c = accept(httpListen, nullptr, nullptr);
+			if (c == kTestInvalidSocket)
 				continue;
 
 			char buf[8192] = {};
@@ -338,7 +381,7 @@ bool testLoopbackPairingAndHttps()
 						   std::to_string(xml.size()) + "\r\nConnection: close\r\n\r\n" + xml;
 				send(c, resp.data(), static_cast<int>(resp.size()), 0);
 			}
-			closesocket(c);
+			testCloseSocket(c);
 		}
 	});
 
@@ -360,8 +403,13 @@ bool testLoopbackPairingAndHttps()
 				      reinterpret_cast<const unsigned char *>(pers), std::strlen(pers));
 		mbedtls_x509_crt_parse(&srvCert, reinterpret_cast<const unsigned char *>(serverCertPem.c_str()),
 				       serverCertPem.size() + 1);
+#if MBEDTLS_VERSION_MAJOR >= 3
 		mbedtls_pk_parse_key(&srvKey, reinterpret_cast<const unsigned char *>(serverKeyPem.c_str()),
 				     serverKeyPem.size() + 1, nullptr, 0, mbedtls_ctr_drbg_random, &drbg);
+#else
+		mbedtls_pk_parse_key(&srvKey, reinterpret_cast<const unsigned char *>(serverKeyPem.c_str()),
+				     serverKeyPem.size() + 1, nullptr, 0);
+#endif
 		mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
 					    MBEDTLS_SSL_PRESET_DEFAULT);
 		mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
@@ -374,13 +422,13 @@ bool testLoopbackPairingAndHttps()
 			FD_ZERO(&fds);
 			FD_SET(httpsListen, &fds);
 			timeval tv{0, 50000};
-			if (select(0, &fds, nullptr, nullptr, &tv) <= 0)
+			if (select(testSelectNfds(httpsListen), &fds, nullptr, nullptr, &tv) <= 0)
 				continue;
-			SOCKET c = accept(httpsListen, nullptr, nullptr);
-			if (c == INVALID_SOCKET)
+			test_socket_t c = accept(httpsListen, nullptr, nullptr);
+			if (c == kTestInvalidSocket)
 				continue;
 			if (dropFirstHttpsConnects.fetch_sub(1) > 0) {
-				closesocket(c);
+				testCloseSocket(c);
 				continue;
 			}
 
@@ -389,12 +437,12 @@ bool testLoopbackPairingAndHttps()
 			mbedtls_ssl_setup(&ssl, &conf);
 
 			auto sendCb = [](void *ctx, const unsigned char *b, size_t l) -> int {
-				SOCKET s = *static_cast<SOCKET *>(ctx);
-				return send(s, reinterpret_cast<const char *>(b), static_cast<int>(l), 0);
+				test_socket_t s = *static_cast<test_socket_t *>(ctx);
+				return static_cast<int>(send(s, reinterpret_cast<const char *>(b), static_cast<int>(l), 0));
 			};
 			auto recvCb = [](void *ctx, unsigned char *b, size_t l) -> int {
-				SOCKET s = *static_cast<SOCKET *>(ctx);
-				return recv(s, reinterpret_cast<char *>(b), static_cast<int>(l), 0);
+				test_socket_t s = *static_cast<test_socket_t *>(ctx);
+				return static_cast<int>(recv(s, reinterpret_cast<char *>(b), static_cast<int>(l), 0));
 			};
 			mbedtls_ssl_set_bio(&ssl, &c, sendCb, recvCb, nullptr);
 
@@ -438,7 +486,7 @@ bool testLoopbackPairingAndHttps()
 				}
 			}
 			mbedtls_ssl_free(&ssl);
-			closesocket(c);
+			testCloseSocket(c);
 		}
 
 		mbedtls_pk_free(&srvKey);
@@ -490,8 +538,8 @@ bool testLoopbackPairingAndHttps()
 	      "Expected CertMismatch when pinned cert does not match server!");
 
 	stopServer.store(true);
-	closesocket(httpListen);
-	closesocket(httpsListen);
+	testCloseSocket(httpListen);
+	testCloseSocket(httpsListen);
 	httpThread.join();
 	httpsThread.join();
 
@@ -829,20 +877,20 @@ bool testChunkedAndResponseCap()
 
 	// Loopback server streaming a 3 MB response: client must stop at the 2 MB cap with a clean error.
 	NvHttp::ensureSocketsInitialized();
-	SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	CHECK(listenSock != INVALID_SOCKET, "socket() failed");
+	test_socket_t listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	CHECK(listenSock != kTestInvalidSocket, "socket() failed");
 	sockaddr_in addr = {};
 	addr.sin_family = AF_INET;
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	CHECK(bind(listenSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 && listen(listenSock, 4) == 0,
 	      "bind/listen failed");
-	int alen = sizeof(addr);
+	test_socklen_t alen = sizeof(addr);
 	getsockname(listenSock, reinterpret_cast<sockaddr *>(&addr), &alen);
 	uint16_t port = ntohs(addr.sin_port);
 
 	std::thread server([listenSock]() {
-		SOCKET c = accept(listenSock, nullptr, nullptr);
-		if (c == INVALID_SOCKET)
+		test_socket_t c = accept(listenSock, nullptr, nullptr);
+		if (c == kTestInvalidSocket)
 			return;
 		char reqBuf[4096];
 		recv(c, reqBuf, sizeof(reqBuf), 0);
@@ -853,13 +901,13 @@ bool testChunkedAndResponseCap()
 			if (send(c, junk.data(), static_cast<int>(junk.size()), 0) <= 0)
 				break;
 		}
-		closesocket(c);
+		testCloseSocket(c);
 	});
 
 	NvHttp http("127.0.0.1", port, 0, "", true);
 	NvHttpResult res = http.rawGet(false, "serverinfo", "", 10000);
 	server.join();
-	closesocket(listenSock);
+	testCloseSocket(listenSock);
 	CHECK(!res.ok() && res.errorMessage.find("too large") != std::string::npos,
 	      "Expected oversized response to be rejected, got: " + res.errorMessage);
 
@@ -1101,19 +1149,18 @@ bool testGpuDecodeCaps()
 
 bool testConnectRefusedFastFail()
 {
-#ifdef _WIN32
 	NvHttp::ensureSocketsInitialized();
-	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	CHECK(s != INVALID_SOCKET, "socket() failed");
+	test_socket_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	CHECK(s != kTestInvalidSocket, "socket() failed");
 	sockaddr_in sin = {};
 	sin.sin_family = AF_INET;
 	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	sin.sin_port = 0;
 	CHECK(bind(s, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) == 0, "bind() failed");
-	int slen = sizeof(sin);
+	test_socklen_t slen = sizeof(sin);
 	CHECK(getsockname(s, reinterpret_cast<sockaddr *>(&sin), &slen) == 0, "getsockname() failed");
 	uint16_t closedPort = ntohs(sin.sin_port);
-	closesocket(s);
+	testCloseSocket(s);
 
 	auto t0 = std::chrono::steady_clock::now();
 	NvHttp http("127.0.0.1", closedPort, 0, "", true);
@@ -1126,9 +1173,89 @@ bool testConnectRefusedFastFail()
 	      "Expected ConnectFailed (not Timeout) on refused port, got code=" +
 		      std::to_string(static_cast<int>(res.code)) + " (" + res.errorMessage + ")");
 	CHECK(elapsedMs < 2500, "Refused non-blocking connect stalled for " + std::to_string(elapsedMs) +
-					"ms (Winsock exceptfds missing?)");
+					"ms (exceptfds/SO_ERROR missing?)");
 	std::cout << "[PASS] testConnectRefusedFastFail (refused in " << elapsedMs << " ms: " << res.errorMessage
 		  << ")" << std::endl;
+	return true;
+}
+
+bool testLocaleParityAndCleanStrings()
+{
+	// 1. Verify all 14 Sender languages resolve cleanly with zero empty entries and zero em/en dashes
+	static const char *kSenderCodes[] = {
+		"en-US", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-BR", "pl-PL",
+		"ru-RU", "uk-UA", "tr-TR", "ja-JP", "ko-KR", "zh-CN", "zh-TW",
+	};
+	const std::string kEmDash = "\xE2\x80\x94";
+	const std::string kEnDash = "\xE2\x80\x93";
+	for (const char *code : kSenderCodes) {
+		moonlight_sender::initSenderLanguage(code);
+		CHECK(std::string(moonlight_sender::currentSenderLanguageCode()) == code,
+		      std::string("Sender language code mismatch for ") + code);
+		for (size_t i = 0; i < static_cast<size_t>(moonlight_sender::StrId::Count); ++i) {
+			std::string val = moonlight_sender::tr(static_cast<moonlight_sender::StrId>(i));
+			CHECK(!val.empty(), std::string("Empty Sender string idx=") + std::to_string(i) + " in " + code);
+			CHECK(val.find(kEmDash) == std::string::npos && val.find(kEnDash) == std::string::npos,
+			      std::string("Em/en dash found in Sender locale ") + code);
+		}
+	}
+	// Verify vue_ptu alias "ua" maps to Ukrainian and "zh-Hans"/"zh-Hant" map to zh-CN/zh-TW
+	moonlight_sender::initSenderLanguage("ua");
+	CHECK(std::string(moonlight_sender::currentSenderLanguageCode()) == "uk-UA", "ua alias failed");
+	moonlight_sender::initSenderLanguage("zh-Hans");
+	CHECK(std::string(moonlight_sender::currentSenderLanguageCode()) == "zh-CN", "zh-Hans alias failed");
+	moonlight_sender::initSenderLanguage("zh-Hant");
+	CHECK(std::string(moonlight_sender::currentSenderLanguageCode()) == "zh-TW", "zh-Hant alias failed");
+	moonlight_sender::initSenderLanguage("en");
+
+#ifdef MOONLIGHT_OBS_SOURCE_DIR
+	// 2. Verify all 14 OBS plugin data/locale/*.ini files exist, match 100% of en-US keys, and have zero em/en dashes
+	std::filesystem::path localeDir = std::filesystem::path(MOONLIGHT_OBS_SOURCE_DIR) / "data" / "locale";
+	auto parseIniKeys = [&](const std::filesystem::path &p, std::vector<std::string> &outKeys,
+				std::string &outErr) -> bool {
+		std::ifstream in(p, std::ios::binary);
+		if (!in.is_open()) {
+			outErr = "Failed to open " + p.string();
+			return false;
+		}
+		std::string line;
+		while (std::getline(in, line)) {
+			if (!line.empty() && line.back() == '\r') {
+				line.pop_back();
+			}
+			if (line.find(kEmDash) != std::string::npos || line.find(kEnDash) != std::string::npos) {
+				outErr = "Em/en dash found in " + p.filename().string() + ": " + line;
+				return false;
+			}
+			if (line.empty() || line.front() == '#') {
+				continue;
+			}
+			size_t eq = line.find('=');
+			if (eq == std::string::npos || eq == 0) {
+				outErr = "Malformed INI line in " + p.filename().string() + ": " + line;
+				return false;
+			}
+			outKeys.push_back(line.substr(0, eq));
+		}
+		std::sort(outKeys.begin(), outKeys.end());
+		return true;
+	};
+
+	std::vector<std::string> enKeys;
+	std::string err;
+	CHECK(parseIniKeys(localeDir / "en-US.ini", enKeys, err), err);
+	CHECK(enKeys.size() >= 120, "Expected at least 120 keys in en-US.ini, got " + std::to_string(enKeys.size()));
+
+	for (const char *code : kSenderCodes) {
+		std::vector<std::string> keys;
+		std::filesystem::path f = localeDir / (std::string(code) + ".ini");
+		CHECK(parseIniKeys(f, keys, err), err);
+		CHECK(keys == enKeys, std::string("Locale key parity mismatch in ") + f.filename().string() +
+					      " (expected " + std::to_string(enKeys.size()) + ", got " +
+					      std::to_string(keys.size()) + ")");
+	}
+	std::cout << "[PASS] testLocaleParityAndCleanStrings (14 OBS locales x " << enKeys.size()
+		  << " keys + 14 Sender locales)" << std::endl;
 #endif
 	return true;
 }
@@ -1193,6 +1320,7 @@ int main()
 	ok = ok && testFractionalFpsConfig();
 	ok = ok && testGpuDecodeCaps();
 	ok = ok && testConnectRefusedFastFail();
+	ok = ok && testLocaleParityAndCleanStrings();
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
 		return 1;

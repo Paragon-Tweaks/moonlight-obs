@@ -16,6 +16,7 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
 
 #include <algorithm>
@@ -125,6 +126,7 @@ std::vector<uint8_t> NvPairingManager::signDataRsaSha256(const std::vector<uint8
 
 	if (mbedtls_ctr_drbg_seed(&ctrDrbg, mbedtls_entropy_func, &entropy,
 				  reinterpret_cast<const unsigned char *>(pers), std::strlen(pers)) == 0 &&
+#if MBEDTLS_VERSION_MAJOR >= 3
 	    mbedtls_pk_parse_key(&pk, reinterpret_cast<const unsigned char *>(keyPem.c_str()), keyPem.size() + 1,
 				 nullptr, 0, mbedtls_ctr_drbg_random, &ctrDrbg) == 0) {
 		unsigned char sigBuf[MBEDTLS_PK_SIGNATURE_MAX_SIZE] = {};
@@ -134,6 +136,17 @@ std::vector<uint8_t> NvPairingManager::signDataRsaSha256(const std::vector<uint8
 			sig.assign(sigBuf, sigBuf + sigLen);
 		}
 	}
+#else
+	    mbedtls_pk_parse_key(&pk, reinterpret_cast<const unsigned char *>(keyPem.c_str()), keyPem.size() + 1,
+				 nullptr, 0) == 0) {
+		unsigned char sigBuf[MBEDTLS_MPI_MAX_SIZE] = {};
+		size_t sigLen = 0;
+		if (mbedtls_pk_sign(&pk, MBEDTLS_MD_SHA256, digest.data(), digest.size(), sigBuf, &sigLen,
+				    mbedtls_ctr_drbg_random, &ctrDrbg) == 0) {
+			sig.assign(sigBuf, sigBuf + sigLen);
+		}
+	}
+#endif
 
 	mbedtls_pk_free(&pk);
 	mbedtls_ctr_drbg_free(&ctrDrbg);

@@ -296,6 +296,25 @@ void HostDiscovery::queryOnce()
 			}
 		}
 	}
+#else
+	// POSIX multi-NIC mDNS discovery via getifaddrs() so multi-interface Linux hosts discover LAN Gaming PCs cleanly
+	struct ifaddrs *ifap = nullptr;
+	if (getifaddrs(&ifap) == 0 && ifap) {
+		for (struct ifaddrs *ifa = ifap; ifa != nullptr && numSockets < 16; ifa = ifa->ifa_next) {
+			if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
+				continue;
+			}
+			if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) {
+				continue;
+			}
+			auto *sin = reinterpret_cast<struct sockaddr_in *>(ifa->ifa_addr);
+			int s = mdns_socket_open_ipv4(sin);
+			if (s >= 0) {
+				sockets[numSockets++] = s;
+			}
+		}
+		freeifaddrs(ifap);
+	}
 #endif
 
 	if (numSockets == 0) {

@@ -12,13 +12,17 @@
 #include "plugin-config.hpp"
 
 #include <mbedtls/asn1.h>
+#include <mbedtls/bignum.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/rsa.h>
+#include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
+#if MBEDTLS_VERSION_MAJOR >= 3
 #include <psa/crypto.h>
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -93,7 +97,9 @@ bool IdentityManager::ensureInitialized(std::string *errorOut)
 		return true;
 	}
 
+#if MBEDTLS_VERSION_MAJOR >= 3
 	psa_crypto_init();
+#endif
 
 	auto &cfg = PluginConfig::instance();
 	certPem_ = cfg.clientCertPem();
@@ -158,12 +164,21 @@ bool IdentityManager::validateCredentials(const std::string &certPem, const std:
 
 	int retCert = mbedtls_x509_crt_parse(&crt, reinterpret_cast<const unsigned char *>(certPem.c_str()),
 					     certPem.size() + 1);
+#if MBEDTLS_VERSION_MAJOR >= 3
 	int retKey = mbedtls_pk_parse_key(&pk, reinterpret_cast<const unsigned char *>(keyPem.c_str()),
 					  keyPem.size() + 1, nullptr, 0, mbedtls_ctr_drbg_random, &rng.ctrDrbg);
+#else
+	int retKey = mbedtls_pk_parse_key(&pk, reinterpret_cast<const unsigned char *>(keyPem.c_str()),
+					  keyPem.size() + 1, nullptr, 0);
+#endif
 
 	bool ok = (retCert == 0 && retKey == 0);
 	if (ok) {
+#if MBEDTLS_VERSION_MAJOR >= 3
 		ok = (mbedtls_pk_check_pair(&crt.pk, &pk, mbedtls_ctr_drbg_random, &rng.ctrDrbg) == 0);
+#else
+		ok = (mbedtls_pk_check_pair(&crt.pk, &pk) == 0);
+#endif
 	}
 
 	mbedtls_x509_crt_free(&crt);
@@ -228,7 +243,17 @@ bool IdentityManager::generateCredentialsLocked(std::string *errorOut)
 	}
 
 	unsigned char serialBytes[1] = {0x01};
+#if MBEDTLS_VERSION_MAJOR >= 3
 	ret = mbedtls_x509write_crt_set_serial_raw(&crt, serialBytes, sizeof(serialBytes));
+#else
+	mbedtls_mpi serialMpi;
+	mbedtls_mpi_init(&serialMpi);
+	ret = mbedtls_mpi_read_binary(&serialMpi, serialBytes, sizeof(serialBytes));
+	if (ret == 0) {
+		ret = mbedtls_x509write_crt_set_serial(&crt, &serialMpi);
+	}
+	mbedtls_mpi_free(&serialMpi);
+#endif
 	if (ret != 0) {
 		if (errorOut) {
 			*errorOut = "Failed to set X.509 serial: " + mbedtlsErrorString(ret);

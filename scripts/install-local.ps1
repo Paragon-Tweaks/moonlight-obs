@@ -12,7 +12,7 @@ $buildBin = Join-Path $repoRoot "build_x64\$Config"
 $dllPath = Join-Path $buildBin "moonlight-obs.dll"
 $ff7Path = Join-Path $buildBin "moonlight-dec-ff7.dll"
 $ff8Path = Join-Path $buildBin "moonlight-dec-ff8.dll"
-$localeSrc = Join-Path $repoRoot "data\locale\en-US.ini"
+$localeDirSrc = Join-Path $repoRoot "data\locale"
 
 foreach ($f in @($dllPath, $ff7Path, $ff8Path)) {
     if (-not (Test-Path -LiteralPath $f)) {
@@ -33,7 +33,7 @@ New-Item -ItemType Directory -Path $binDir, $localeDir -Force | Out-Null
 Copy-Item -LiteralPath $dllPath -Destination (Join-Path $binDir "moonlight-obs.dll") -Force
 Copy-Item -LiteralPath $ff7Path -Destination (Join-Path $binDir "moonlight-dec-ff7.dll") -Force
 Copy-Item -LiteralPath $ff8Path -Destination (Join-Path $binDir "moonlight-dec-ff8.dll") -Force
-Copy-Item -LiteralPath $localeSrc -Destination (Join-Path $localeDir "en-US.ini") -Force
+Copy-Item -Path (Join-Path $localeDirSrc "*.ini") -Destination $localeDir -Force
 
 Write-Host "Installed universal moonlight-obs ($Config, OBS 31.1/32/33) to: $pluginRoot" -ForegroundColor Green
 Write-Host "Restart OBS Studio and open Tools -> Moonlight Settings to pair your gaming PC."

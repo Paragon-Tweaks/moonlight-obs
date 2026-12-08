@@ -9,6 +9,7 @@
  */
 
 #include "sunshine-api.hpp"
+#include "sender-i18n.hpp"
 #include "update/update-checker.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -44,7 +45,7 @@
 #endif
 
 #ifndef MOONLIGHT_SENDER_VERSION
-#define MOONLIGHT_SENDER_VERSION "0.2.2"
+#define MOONLIGHT_SENDER_VERSION "0.3.0"
 #endif
 
 using namespace moonlight_sender;
@@ -168,6 +169,21 @@ std::wstring utf8ToWide(const std::string &s)
 	std::wstring out(static_cast<size_t>(len), L'\0');
 	MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
 	return out;
+}
+
+std::wstring trW(StrId id)
+{
+	return utf8ToWide(tr(id));
+}
+
+std::wstring trFmtW(StrId id, const std::string &a1)
+{
+	return utf8ToWide(trFmt(id, a1));
+}
+
+std::wstring trFmtW(StrId id, const std::string &a1, const std::string &a2)
+{
+	return utf8ToWide(trFmt(id, a1, a2));
 }
 
 std::string wideToUtf8(const std::wstring &w)
@@ -555,7 +571,8 @@ void drawOwnerButton(const DRAWITEMSTRUCT *dis, COLORREF parentBg = kColCard)
 	SetBkMode(dis->hDC, TRANSPARENT);
 	SetTextColor(dis->hDC, fg);
 	HGDIOBJ oldFont = SelectObject(dis->hDC, g_app.fontBody);
-	DrawTextW(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+	RECT txtRc = {rc.left + g_app.sc(6), rc.top, rc.right - g_app.sc(6), rc.bottom};
+	DrawTextW(dis->hDC, text, -1, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 	SelectObject(dis->hDC, oldFont);
 }
 
@@ -695,12 +712,12 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 	ShowWindow(g_app.listClients, g_app.cachedClientLabels.empty() ? SW_HIDE : SW_SHOW);
 	updateUnpairButtonState();
 
-	const wchar_t *svcBtnTxt =
-		(g_app.svcState == SunshineServiceState::Running) ? L"Restart Sunshine" : L"Start Sunshine";
-	wchar_t curBtnTxt[64] = {};
-	GetWindowTextW(g_app.btnRestartSvc, curBtnTxt, 64);
-	if (wcscmp(curBtnTxt, svcBtnTxt) != 0) {
-		SetWindowTextW(g_app.btnRestartSvc, svcBtnTxt);
+	std::wstring svcBtnTxt =
+		(g_app.svcState == SunshineServiceState::Running) ? trW(StrId::BtnRestartSunshine) : trW(StrId::BtnStartSunshine);
+	wchar_t curBtnTxt[128] = {};
+	GetWindowTextW(g_app.btnRestartSvc, curBtnTxt, 128);
+	if (svcBtnTxt != curBtnTxt) {
+		SetWindowTextW(g_app.btnRestartSvc, svcBtnTxt.c_str());
 		InvalidateRect(g_app.btnRestartSvc, nullptr, FALSE);
 	}
 
@@ -1082,10 +1099,10 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 		g_adv.btnPreset = mkOwner(L"", IDC_ADV_COMBO_PRESET, 0, pad, g_app.sc(92), w, g_app.sc(36));
 
-		g_adv.btnCancel = mkOwner(L"Cancel", IDC_ADV_BTN_CANCEL, WS_GROUP, pad + w - g_app.sc(254),
-					  rc.bottom - g_app.sc(46), g_app.sc(90), g_app.sc(30));
-		g_adv.btnApply = mkOwner(L"Apply && Restart Sunshine", IDC_ADV_BTN_APPLY, 0, pad + w - g_app.sc(156),
-					 rc.bottom - g_app.sc(46), g_app.sc(156), g_app.sc(30));
+		g_adv.btnCancel = mkOwner(trW(StrId::BtnCancel).c_str(), IDC_ADV_BTN_CANCEL, WS_GROUP,
+					  pad + w - g_app.sc(322), rc.bottom - g_app.sc(46), g_app.sc(104), g_app.sc(30));
+		g_adv.btnApply = mkOwner(trW(StrId::AdvBtnApply).c_str(), IDC_ADV_BTN_APPLY, 0,
+					 pad + w - g_app.sc(210), rc.bottom - g_app.sc(46), g_app.sc(210), g_app.sc(30));
 		return 0;
 	}
 
@@ -1124,18 +1141,18 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		HGDIOBJ oldFont = SelectObject(memDc, g_app.fontTitle);
 		SetTextColor(memDc, kColText);
 		RECT hdr = {pad, g_app.sc(14), pad + w, g_app.sc(40)};
-		DrawTextW(memDc, L"Encoder Preset", -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::AdvHeader).c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontSmall);
 		SetTextColor(memDc, kColMuted);
-		std::wstring gpuTxt = L"Detected GPU: " + utf8ToWide(g_app.gpu.name);
+		std::wstring gpuTxt = trFmtW(StrId::AdvDetectedGpu, g_app.gpu.name);
 		RECT gpuRc = {pad, g_app.sc(42), pad + w, g_app.sc(60)};
 		DrawTextW(memDc, gpuTxt.c_str(), -1, &gpuRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 		SelectObject(memDc, g_app.fontSection);
 		SetTextColor(memDc, kColText);
 		RECT lblRc = {pad, g_app.sc(68), pad + w, g_app.sc(88)};
-		DrawTextW(memDc, L"Hardware Encoder Quality Preset", -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::AdvPresetLabel).c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		// Selected preset summary line under the dropdown
 		SelectObject(memDc, g_app.fontSmall);
@@ -1238,16 +1255,14 @@ void showAdvancedDialog()
 		}
 	}
 
-	g_adv.noteHeader = L"Gaming FPS Impact: None (Dedicated Hardware Encoder)";
+	g_adv.noteHeader = trW(StrId::AdvNoteHeader);
 	if (g_app.gpu.vendor == GpuVendor::Nvidia) {
-		g_adv.noteBody =
-			L"With Spatial AQ off, NVENC P1 through P7 all run on the dedicated video encoder chip without touching 3D gaming shaders. Auto defaults to P7 (slowest) for the sharpest stream quality. Step down to P5, P4, or P1 only if streaming 1440p120+ or 4K60+ and seeing stream stutters.";
+		g_adv.noteBody = trW(StrId::AdvNoteBodyNvidia);
 	} else {
-		g_adv.noteBody =
-			L"Pre-Analysis stays off so encoding runs on your GPU's dedicated media engine without touching gaming FPS. Auto selects the highest-quality hardware preset; pick a faster preset only if you stream at very high framerates and see stream stutters.";
+		g_adv.noteBody = trW(StrId::AdvNoteBodyOther);
 	}
 
-	int w = g_app.sc(520);
+	int w = g_app.sc(560);
 	int pad = g_app.sc(20);
 	int innerW = w - pad * 2;
 
@@ -1280,8 +1295,8 @@ void showAdvancedDialog()
 	int py = parentRc.top + ((parentRc.bottom - parentRc.top) - totalH) / 2;
 
 	EnableWindow(g_app.hwnd, FALSE);
-	HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"MoonlightOBSAdvDlg", L"Advanced Encoder Tuning", style, px, py,
-				   totalW, totalH, g_app.hwnd, nullptr, g_app.hInst, nullptr);
+	HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"MoonlightOBSAdvDlg", trW(StrId::AdvTitle).c_str(), style, px,
+				   py, totalW, totalH, g_app.hwnd, nullptr, g_app.hInst, nullptr);
 	ShowWindow(dlg, SW_SHOW);
 	UpdateWindow(dlg);
 	SetFocus(g_adv.btnApply);
@@ -1305,7 +1320,7 @@ void showAdvancedDialog()
 	    static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
 		g_app.settings.encoderPreset = g_adv.options[g_adv.selectedIndex].id;
 		SunshineApi::saveSettings(g_app.settings);
-		runOptimizeAsync(g_app.settings.encoderPreset, "Applying encoder settings and restarting Sunshine...");
+		runOptimizeAsync(g_app.settings.encoderPreset, tr(StrId::MsgApplyingEncoder));
 	}
 }
 
@@ -1362,14 +1377,14 @@ void layoutControls()
 
 	// Card 1: y = 66 .. 212 (146px tall, equal 16px top/bottom margins)
 	int c1Top = g_app.sc(66);
-	int col2W = g_app.sc(112);
-	int col1W = g_app.sc(102);
+	int col2W = g_app.sc(152);
+	int col1W = g_app.sc(124);
 	int col2X = pad + w - g_app.sc(16) - col2W;
 	int col1X = col2X - g_app.sc(8) - col1W;
 	mv(g_app.btnCopyIp, col1X, c1Top + g_app.sc(16), col1W, g_app.sc(30));
 	mv(g_app.btnRestartSvc, col2X, c1Top + g_app.sc(16), col2W, g_app.sc(30));
 
-	mv(g_app.chkAutoOpt, pad + g_app.sc(16), c1Top + g_app.sc(103), g_app.sc(246), g_app.sc(30));
+	mv(g_app.chkAutoOpt, pad + g_app.sc(16), c1Top + g_app.sc(103), col1X - (pad + g_app.sc(24)), g_app.sc(30));
 	mv(g_app.btnOptimize, col1X, c1Top + g_app.sc(103), col1W, g_app.sc(30));
 	mv(g_app.btnAdvanced, col2X, c1Top + g_app.sc(103), col2W, g_app.sc(30));
 
@@ -1380,16 +1395,16 @@ void layoutControls()
 	positionEditInFrame(g_app.editPin, g_app.rcFramePin, g_app.fontPin);
 	positionEditInFrame(g_app.editDevName, g_app.rcFrameDevName, g_app.fontBody);
 
-	mv(g_app.btnPair, pad + g_app.sc(16), pTop + g_app.sc(138), g_app.sc(124), g_app.sc(30));
-	mv(g_app.btnCancelPair, pad + g_app.sc(148), pTop + g_app.sc(138), g_app.sc(88), g_app.sc(30));
+	mv(g_app.btnPair, pad + g_app.sc(16), pTop + g_app.sc(138), g_app.sc(142), g_app.sc(30));
+	mv(g_app.btnCancelPair, pad + g_app.sc(166), pTop + g_app.sc(138), g_app.sc(104), g_app.sc(30));
 
 	// Card 2 existing Sunshine login controls (aligned frames)
-	g_app.rcFrameUser = {pad + g_app.sc(16), pTop + g_app.sc(94), pad + g_app.sc(214), pTop + g_app.sc(124)};
-	g_app.rcFramePass = {pad + g_app.sc(226), pTop + g_app.sc(94), pad + w - g_app.sc(16), pTop + g_app.sc(124)};
+	g_app.rcFrameUser = {pad + g_app.sc(16), pTop + g_app.sc(94), pad + g_app.sc(234), pTop + g_app.sc(124)};
+	g_app.rcFramePass = {pad + g_app.sc(246), pTop + g_app.sc(94), pad + w - g_app.sc(16), pTop + g_app.sc(124)};
 	positionEditInFrame(g_app.editUser, g_app.rcFrameUser, g_app.fontBody);
 	positionEditInFrame(g_app.editPass, g_app.rcFramePass, g_app.fontBody);
-	mv(g_app.btnLogin, pad + g_app.sc(16), pTop + g_app.sc(138), g_app.sc(104), g_app.sc(30));
-	mv(g_app.btnResetLogin, pad + g_app.sc(128), pTop + g_app.sc(138), g_app.sc(176), g_app.sc(30));
+	mv(g_app.btnLogin, pad + g_app.sc(16), pTop + g_app.sc(138), g_app.sc(120), g_app.sc(30));
+	mv(g_app.btnResetLogin, pad + g_app.sc(144), pTop + g_app.sc(138), g_app.sc(228), g_app.sc(30));
 
 	// Card 3: y = 422 .. 562 (140px tall)
 	int lTop = g_app.sc(422);
@@ -1402,9 +1417,11 @@ void layoutControls()
 	mv(g_app.btnRefresh, col2X, lTop + g_app.sc(76), col2W, g_app.sc(30));
 
 	// Footer: y = 574 .. 604 (Feedback on left, uniform 30px buttons on right)
-	g_app.rcFeedback = {pad, g_app.sc(574), pad + w - g_app.sc(234), g_app.sc(604)};
-	mv(g_app.btnWebUi, pad + w - g_app.sc(224), g_app.sc(574), g_app.sc(104), g_app.sc(30));
-	mv(g_app.btnUpdates, pad + w - g_app.sc(112), g_app.sc(574), g_app.sc(112), g_app.sc(30));
+	int webW = g_app.sc(120);
+	int updW = g_app.sc(132);
+	g_app.rcFeedback = {pad, g_app.sc(574), pad + w - (webW + updW + g_app.sc(18)), g_app.sc(604)};
+	mv(g_app.btnWebUi, pad + w - webW - updW - g_app.sc(8), g_app.sc(574), webW, g_app.sc(30));
+	mv(g_app.btnUpdates, pad + w - updW, g_app.sc(574), updW, g_app.sc(30));
 }
 
 void paintWindow(HWND hwnd, HDC hdc)
@@ -1426,12 +1443,11 @@ void paintWindow(HWND hwnd, HDC hdc)
 	HGDIOBJ oldFont = SelectObject(memDc, g_app.fontTitle);
 	SetTextColor(memDc, kColText);
 	RECT titleRc = {pad, g_app.sc(12), pad + w, g_app.sc(38)};
-	DrawTextW(memDc, L"Gaming PC Host", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+	DrawTextW(memDc, trW(StrId::HeaderTitle).c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 	SelectObject(memDc, g_app.fontSmall);
 	SetTextColor(memDc, kColMuted);
-	std::wstring subTxt = L"v" + utf8ToWide(MOONLIGHT_SENDER_VERSION) +
-			      L"  |  Paragon Tweaks  |  Auto-tuned for dual-PC OBS streaming";
+	std::wstring subTxt = trFmtW(StrId::HeaderSubtitle, MOONLIGHT_SENDER_VERSION);
 	RECT subRc = {pad, g_app.sc(38), pad + w, g_app.sc(56)};
 	DrawTextW(memDc, subTxt.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1440,26 +1456,26 @@ void paintWindow(HWND hwnd, HDC hdc)
 	drawRoundedRect(memDc, statusCard, g_app.sc(10), kColCard, kColCardBorder, 1);
 
 	COLORREF dotCol = kColAmber;
-	std::wstring svcLabel = L"Checking Sunshine...";
+	std::wstring svcLabel = trW(StrId::SvcChecking);
 	if (g_app.hasPolled) {
 		if (g_app.lastPoll.reachable && !g_app.lastPoll.authRequired) {
 			dotCol = kColGreen;
-			svcLabel = L"Sunshine Ready";
+			svcLabel = trW(StrId::SvcReady);
 		} else if (g_app.lastPoll.reachable && g_app.lastPoll.authRequired) {
 			dotCol = kColAmber;
-			svcLabel = L"Sunshine Running (Sign in below)";
+			svcLabel = trW(StrId::SvcRunningSignIn);
 		} else if (g_app.svcState == SunshineServiceState::Starting) {
 			dotCol = kColAmber;
-			svcLabel = L"Starting Sunshine...";
+			svcLabel = trW(StrId::SvcStarting);
 		} else if (g_app.svcState == SunshineServiceState::Running) {
 			dotCol = kColAmber;
-			svcLabel = L"Connecting to Sunshine...";
+			svcLabel = trW(StrId::SvcConnecting);
 		} else if (g_app.svcState == SunshineServiceState::NotInstalled) {
 			dotCol = kColRed;
-			svcLabel = L"Sunshine Not Installed (re-run Setup)";
+			svcLabel = trW(StrId::SvcNotInstalled);
 		} else {
 			dotCol = kColRed;
-			svcLabel = L"Sunshine Stopped";
+			svcLabel = trW(StrId::SvcStopped);
 		}
 	}
 
@@ -1468,18 +1484,19 @@ void paintWindow(HWND hwnd, HDC hdc)
 
 	SelectObject(memDc, g_app.fontSection);
 	SetTextColor(memDc, kColText);
-	RECT svcRc = {statusCard.left + g_app.sc(34), statusCard.top + g_app.sc(11), statusCard.right - g_app.sc(246),
+	RECT svcRc = {statusCard.left + g_app.sc(34), statusCard.top + g_app.sc(11), statusCard.right - g_app.sc(308),
 		      statusCard.top + g_app.sc(33)};
 	DrawTextW(memDc, svcLabel.c_str(), -1, &svcRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 	SelectObject(memDc, g_app.fontBody);
 	SetTextColor(memDc, g_app.gpu.primaryIsWifi ? kColAmber : kColMuted);
-	std::wstring ipLine = L"LAN IP:  " + utf8ToWide(g_app.lanIp.empty() ? "Detecting..." : g_app.lanIp) + L"  (" +
+	std::wstring ipLine = trW(StrId::LanIpPrefix) + L"  " +
+			      (g_app.lanIp.empty() ? trW(StrId::Detecting) : utf8ToWide(g_app.lanIp)) + L"  (" +
 			      utf8ToWide(g_app.pcName) + L")";
 	if (g_app.gpu.primaryIsWifi) {
-		ipLine += L"  [Wi-Fi - Ethernet recommended for fewer stutters]";
+		ipLine += L"  " + trW(StrId::WifiHint);
 	}
-	RECT ipRc = {statusCard.left + g_app.sc(16), statusCard.top + g_app.sc(40), statusCard.right - g_app.sc(246),
+	RECT ipRc = {statusCard.left + g_app.sc(16), statusCard.top + g_app.sc(40), statusCard.right - g_app.sc(308),
 		     statusCard.top + g_app.sc(62)};
 	DrawTextW(memDc, ipLine.c_str(), -1, &ipRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1490,9 +1507,10 @@ void paintWindow(HWND hwnd, HDC hdc)
 	bool needSignIn = (computeCard2Mode() == Card2Mode::Login);
 	SelectObject(memDc, g_app.fontSmall);
 	SetTextColor(memDc, isOptForThisGpu ? kColGreen : kColMuted);
-	std::wstring gpuSuffix =
-		isOptForThisGpu ? L"  (Optimized)" : (needSignIn ? L"  (Sign in below to optimize)" : L"  (Click Optimize Now)");
-	std::wstring gpuLine = L"GPU: " + utf8ToWide(g_app.gpu.name) + gpuSuffix;
+	std::wstring gpuSuffix = L"  " + (isOptForThisGpu ? trW(StrId::GpuOptimized)
+							  : (needSignIn ? trW(StrId::GpuSignInToOpt)
+									: trW(StrId::GpuClickOpt)));
+	std::wstring gpuLine = trW(StrId::GpuPrefix) + L" " + utf8ToWide(g_app.gpu.name) + gpuSuffix;
 	RECT gpuRc = {statusCard.left + g_app.sc(16), statusCard.top + g_app.sc(68), statusCard.right - g_app.sc(16),
 		      statusCard.top + g_app.sc(86)};
 	DrawTextW(memDc, gpuLine.c_str(), -1, &gpuRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1524,111 +1542,99 @@ void paintWindow(HWND hwnd, HDC hdc)
 
 	if (c2Mode == Card2Mode::Pin) {
 		const auto &p = g_app.lastPoll.pendingPairings.back();
-		std::wstring reqTitle = L"OBS Studio wants to pair (" +
-					utf8ToWide(p.address.empty() ? "LAN Device" : p.address) + L")";
+		std::wstring reqTitle =
+			trFmtW(StrId::PairReqTitle, p.address.empty() ? tr(StrId::LanDevice) : p.address);
 		DrawTextW(memDc, reqTitle.c_str(), -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 		SelectObject(memDc, g_app.fontBody);
 		SetTextColor(memDc, kColMuted);
 		RECT descRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(40), pairCard.right - g_app.sc(16),
 			       pairCard.top + g_app.sc(62)};
-		DrawTextW(memDc, L"Enter the 4-digit PIN shown in OBS on your Streaming PC and click Pair Now:", -1,
-			  &descRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+		DrawTextW(memDc, trW(StrId::PairReqDesc).c_str(), -1, &descRc,
+			  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 		SelectObject(memDc, g_app.fontSmall);
 		RECT pinLbl = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(70), pairCard.left + g_app.sc(140),
 			       pairCard.top + g_app.sc(86)};
-		DrawTextW(memDc, L"4-Digit PIN", -1, &pinLbl, DT_LEFT | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::LblPin).c_str(), -1, &pinLbl, DT_LEFT | DT_SINGLELINE);
 
 		RECT nameLbl = {pairCard.left + g_app.sc(152), pairCard.top + g_app.sc(70),
 				pairCard.right - g_app.sc(16), pairCard.top + g_app.sc(86)};
-		DrawTextW(memDc, L"Streaming PC Name", -1, &nameLbl, DT_LEFT | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::LblStreamingPcName).c_str(), -1, &nameLbl, DT_LEFT | DT_SINGLELINE);
 
 		drawInputFrame(g_app.rcFramePin, g_app.editPin);
 		drawInputFrame(g_app.rcFrameDevName, g_app.editDevName);
 	} else if (c2Mode == Card2Mode::Login) {
-		DrawTextW(memDc, L"Sign in to Sunshine", -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::LoginTitle).c_str(), -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontSmall);
 		SetTextColor(memDc, kColMuted);
 		RECT descRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(38), pairCard.right - g_app.sc(16),
 			       pairCard.top + g_app.sc(68)};
-		DrawTextW(memDc,
-			  L"Sunshine was already set up on this PC. Enter your Sunshine Web UI username and password once so this app can pair and optimize for you:",
-			  -1, &descRc, DT_LEFT | DT_WORDBREAK);
+		DrawTextW(memDc, trW(StrId::LoginDesc).c_str(), -1, &descRc, DT_LEFT | DT_WORDBREAK);
 
-		RECT uLbl = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(74), pairCard.left + g_app.sc(214),
+		RECT uLbl = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(74), pairCard.left + g_app.sc(234),
 			     pairCard.top + g_app.sc(90)};
-		DrawTextW(memDc, L"Username", -1, &uLbl, DT_LEFT | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::LblUsername).c_str(), -1, &uLbl, DT_LEFT | DT_SINGLELINE);
 
-		RECT pLbl = {pairCard.left + g_app.sc(226), pairCard.top + g_app.sc(74), pairCard.right - g_app.sc(16),
+		RECT pLbl = {pairCard.left + g_app.sc(246), pairCard.top + g_app.sc(74), pairCard.right - g_app.sc(16),
 			     pairCard.top + g_app.sc(90)};
-		DrawTextW(memDc, L"Password", -1, &pLbl, DT_LEFT | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::LblPassword).c_str(), -1, &pLbl, DT_LEFT | DT_SINGLELINE);
 
 		drawInputFrame(g_app.rcFrameUser, g_app.editUser);
 		drawInputFrame(g_app.rcFramePass, g_app.editPass);
 	} else if (c2Mode == Card2Mode::NotInstalled) {
-		DrawTextW(memDc, L"Sunshine Required", -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::NotInstalledTitle).c_str(), -1, &pHeadRc,
+			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontBody);
 		SetTextColor(memDc, kColAmber);
 		RECT waitRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(48), pairCard.right - g_app.sc(16),
 			       pairCard.top + g_app.sc(74)};
-		DrawTextW(memDc, L"Sunshine is not installed on this PC.", -1, &waitRc,
+		DrawTextW(memDc, trW(StrId::NotInstalledBody).c_str(), -1, &waitRc,
 			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontSmall);
 		SetTextColor(memDc, kColMuted);
 		RECT guideRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(80), pairCard.right - g_app.sc(16),
 				pairCard.top + g_app.sc(150)};
-		DrawTextW(memDc,
-			  L"Re-run Moonlight OBS Setup and choose Gaming PC to install and configure Sunshine automatically.",
-			  -1, &guideRc, DT_LEFT | DT_WORDBREAK);
+		DrawTextW(memDc, trW(StrId::NotInstalledGuideWin).c_str(), -1, &guideRc, DT_LEFT | DT_WORDBREAK);
 	} else if (c2Mode == Card2Mode::Stopped) {
-		DrawTextW(memDc, L"Sunshine Service Stopped", -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::StoppedTitle).c_str(), -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontBody);
 		SetTextColor(memDc, kColAmber);
 		RECT waitRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(48), pairCard.right - g_app.sc(16),
 			       pairCard.top + g_app.sc(74)};
-		DrawTextW(memDc, L"Sunshine is not running. Click Start Sunshine above.", -1, &waitRc,
-			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::StoppedBody).c_str(), -1, &waitRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontSmall);
 		SetTextColor(memDc, kColMuted);
 		RECT guideRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(80), pairCard.right - g_app.sc(16),
 				pairCard.top + g_app.sc(150)};
-		DrawTextW(memDc,
-			  L"Once Sunshine is running, OBS on your Streaming PC will find this PC automatically or connect using the LAN IP above.",
-			  -1, &guideRc, DT_LEFT | DT_WORDBREAK);
+		DrawTextW(memDc, trW(StrId::StoppedGuide).c_str(), -1, &guideRc, DT_LEFT | DT_WORDBREAK);
 	} else if (c2Mode == Card2Mode::Checking) {
-		DrawTextW(memDc, L"Pair with OBS Studio", -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::WaitingTitle).c_str(), -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontBody);
 		SetTextColor(memDc, kColMuted);
 		RECT waitRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(48), pairCard.right - g_app.sc(16),
 			       pairCard.top + g_app.sc(74)};
-		DrawTextW(memDc, L"Checking local Sunshine connection...", -1, &waitRc,
-			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::CheckingConn).c_str(), -1, &waitRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 	} else {
-		DrawTextW(memDc, L"Pair with OBS Studio", -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::WaitingTitle).c_str(), -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontBody);
 		SetTextColor(memDc, kColText);
 		RECT waitRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(48), pairCard.right - g_app.sc(16),
 			       pairCard.top + g_app.sc(72)};
-		DrawTextW(memDc, L"Waiting for pair request from OBS Studio...", -1, &waitRc,
-			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		DrawTextW(memDc, trW(StrId::WaitingBody).c_str(), -1, &waitRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontSmall);
 		SetTextColor(memDc, kColMuted);
 		RECT guideRc = {pairCard.left + g_app.sc(16), pairCard.top + g_app.sc(80), pairCard.right - g_app.sc(16),
 				pairCard.top + g_app.sc(156)};
-		DrawTextW(memDc,
-			  L"1. On your Streaming PC, open OBS -> Tools -> Moonlight Settings (or right-click Moonlight Source -> Pair).\n"
-			  L"2. Select this PC (or type the LAN IP above if on a different subnet) and click Pair.\n"
-			  L"3. A 4-digit PIN box will appear right here automatically. No browser needed.",
-			  -1, &guideRc, DT_LEFT | DT_WORDBREAK);
+		DrawTextW(memDc, trW(StrId::WaitingGuide).c_str(), -1, &guideRc, DT_LEFT | DT_WORDBREAK);
 	}
 
 	// --- Card 3: Paired Streaming PCs ---
@@ -1639,7 +1645,8 @@ void paintWindow(HWND hwnd, HDC hdc)
 	SetTextColor(memDc, kColText);
 	RECT lHeadRc = {listCard.left + g_app.sc(16), listCard.top + g_app.sc(12), listCard.right - g_app.sc(16),
 			listCard.top + g_app.sc(34)};
-	std::wstring pairedHdr = L"Paired Streaming PCs (" + std::to_wstring(g_app.lastPoll.pairedClients.size()) + L")";
+	std::wstring pairedHdr =
+		trFmtW(StrId::PairedClientsHeader, std::to_string(g_app.lastPoll.pairedClients.size()));
 	DrawTextW(memDc, pairedHdr.c_str(), -1, &lHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 	// Custom dark frame for paired list (and empty-state placeholder when 0 clients)
@@ -1649,7 +1656,7 @@ void paintWindow(HWND hwnd, HDC hdc)
 		SetTextColor(memDc, kColMuted);
 		RECT emptyRc = {g_app.rcFrameList.left + g_app.sc(12), g_app.rcFrameList.top,
 				g_app.rcFrameList.right - g_app.sc(12), g_app.rcFrameList.bottom};
-		DrawTextW(memDc, L"No Streaming PCs paired yet.", -1, &emptyRc,
+		DrawTextW(memDc, trW(StrId::NoPairedClients).c_str(), -1, &emptyRc,
 			  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 	}
 
@@ -1745,7 +1752,7 @@ void onPairClicked()
 			 std::all_of(pin.begin(), pin.end(),
 				     [](unsigned char c) { return std::isdigit(c) != 0; });
 	if (!allDigits) {
-		setFeedback("Enter a valid 4-digit PIN from OBS Studio.", true, false);
+		setFeedback(tr(StrId::MsgEnterValidPin), true, false);
 		SetFocus(g_app.editPin);
 		return;
 	}
@@ -1754,7 +1761,7 @@ void onPairClicked()
 		devName = "OBS Studio";
 
 	g_app.busyAction = true;
-	setFeedback("Pairing with OBS Studio...", false, false, false);
+	setFeedback(tr(StrId::MsgPairing), false, false, false);
 	updateControlsVisibility();
 
 	std::string activeId = g_app.activePairingId;
@@ -1771,17 +1778,14 @@ void onPairClicked()
 		bool authReq = false;
 		std::string err;
 		if (!SunshineApi::getPendingPairings(credsCopy, fresh, authReq, err)) {
-			auto *res = new ActionMessage{false, err.empty() ? "Could not reach local Sunshine." : err,
-						      false, false};
+			auto *res = new ActionMessage{false, err.empty() ? tr(StrId::MsgReachFailed) : err, false, false};
 			if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
 			return;
 		}
 		if (fresh.empty()) {
-			auto *res = new ActionMessage{
-				false, "Pairing request expired or was cancelled in OBS. Click Pair in OBS to try again.",
-				false, false};
+			auto *res = new ActionMessage{false, tr(StrId::MsgPairExpired), false, false};
 			if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
@@ -1810,9 +1814,7 @@ void onPairClicked()
 				}
 			}
 			if (targetId.empty()) {
-				auto *res = new ActionMessage{
-					false, "Pairing request expired. Check the new request shown above.", false,
-					false};
+				auto *res = new ActionMessage{false, tr(StrId::MsgPairExpiredNew), false, false};
 				if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 					delete res;
 				}
@@ -1844,8 +1846,7 @@ void onPairClicked()
 			}
 		}
 
-		auto *res = new ActionMessage{
-			ok, ok ? "Paired! Add 'Moonlight Source' in OBS on your Streaming PC." : err, false, false};
+		auto *res = new ActionMessage{ok, ok ? tr(StrId::MsgPairedOk) : err, false, false};
 		if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
@@ -1857,7 +1858,7 @@ void onCancelPairingClicked()
 	if (g_app.busyAction || g_app.activePairingId.empty())
 		return;
 	g_app.busyAction = true;
-	setFeedback("Cancelling pairing request...", false, false, false);
+	setFeedback(tr(StrId::MsgCancellingPair), false, false, false);
 	updateControlsVisibility();
 
 	std::string activeId = g_app.activePairingId;
@@ -1886,7 +1887,7 @@ void onCancelPairingClicked()
 				}
 			}
 		}
-		auto *res = new ActionMessage{ok, ok ? "Pairing request cancelled." : err, false, false};
+		auto *res = new ActionMessage{ok, ok ? tr(StrId::MsgPairCancelled) : err, false, false};
 		if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
@@ -1901,12 +1902,12 @@ void onLoginClicked()
 	newCreds.username = getEditTextUtf8(g_app.editUser);
 	newCreds.password = getEditTextUtf8(g_app.editPass);
 	if (!newCreds.valid()) {
-		setFeedback("Enter your Sunshine username and password.", true, false);
+		setFeedback(tr(StrId::MsgEnterLogin), true, false);
 		SetFocus(newCreds.username.empty() ? g_app.editUser : g_app.editPass);
 		return;
 	}
 	g_app.busyAction = true;
-	setFeedback("Checking Sunshine login...", false, false, false);
+	setFeedback(tr(StrId::MsgCheckingLogin), false, false, false);
 	updateControlsVisibility();
 
 	auto bridge = g_app.bridge;
@@ -1921,8 +1922,7 @@ void onLoginClicked()
 				bridge->creds = newCreds;
 			}
 		}
-		auto *res = new ActionMessage{ok, ok ? "Signed in to Sunshine (saved for future launches)." : err, false,
-					      ok, false};
+		auto *res = new ActionMessage{ok, ok ? tr(StrId::MsgSignedIn) : err, false, ok, false};
 		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
@@ -1933,13 +1933,8 @@ void onResetSunshineLoginClicked()
 {
 	if (g_app.busyAction)
 		return;
-	int choice = MessageBoxW(
-		g_app.hwnd,
-		L"Reset Sunshine's local password and configuration completely?\n\n"
-		L"This clears Sunshine's saved login, paired devices, and sunshine.conf, then automatically creates "
-		L"a fresh login and applies optimal dual-PC settings so Moonlight OBS Sender connects right away.\n\n"
-		L"You will need to re-pair OBS Studio afterward.",
-		L"Reset Sunshine Password & Config", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+	int choice = MessageBoxW(g_app.hwnd, trW(StrId::MsgResetConfirm).c_str(), trW(StrId::MsgResetTitle).c_str(),
+				 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
 	if (choice != IDYES) {
 		return;
 	}
@@ -1953,7 +1948,7 @@ void onResetSunshineLoginClicked()
 	}
 
 	g_app.busyAction = true;
-	setFeedback("Resetting Sunshine login and config...", false, false, false);
+	setFeedback(tr(StrId::MsgResetting), false, false, false);
 	updateControlsVisibility();
 
 	std::thread([bridge]() {
@@ -1988,18 +1983,16 @@ void launchElevatedResetSunshine()
 			DWORD code = 1;
 			GetExitCodeProcess(hProc, &code);
 			CloseHandle(hProc);
-			auto *res = new ActionMessage{
-				code == 0,
-				code == 0 ? "Sunshine reset complete. Ready to pair with OBS."
-					  : "Could not reset Sunshine config. Make sure Sunshine is installed.",
-				code == 0, code == 0, code == 0};
+			auto *res = new ActionMessage{code == 0,
+						      code == 0 ? tr(StrId::MsgResetDone) : tr(StrId::MsgResetFailed),
+						      code == 0, code == 0, code == 0};
 			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
 		}).detach();
 	} else {
 		g_app.busyAction = false;
-		setFeedback("Admin prompt cancelled.", true, false);
+		setFeedback(tr(StrId::MsgAdminCancelled), true, false);
 		updateControlsVisibility();
 	}
 }
@@ -2010,21 +2003,22 @@ void onUnpairClicked()
 		return;
 	int sel = static_cast<int>(SendMessageW(g_app.listClients, LB_GETCURSEL, 0, 0));
 	if (sel < 0 || sel >= static_cast<int>(g_app.cachedClientUuids.size())) {
-		setFeedback("Select a paired Streaming PC first.", true, false);
+		setFeedback(tr(StrId::MsgSelectClientFirst), true, false);
 		return;
 	}
 	std::string uuid = g_app.cachedClientUuids[static_cast<size_t>(sel)];
 	std::string name = (sel < static_cast<int>(g_app.cachedClientLabels.size()))
 				   ? g_app.cachedClientLabels[static_cast<size_t>(sel)]
 				   : uuid;
-	std::wstring displayName = utf8ToWide(name.empty() ? uuid : name);
-	std::wstring prompt = L"Unpair \"" + displayName + L"\"? It will need to enter a new PIN before streaming again.";
-	if (MessageBoxW(g_app.hwnd, prompt.c_str(), L"Unpair Streaming PC", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+	std::string displayStr = name.empty() ? uuid : name;
+	std::wstring prompt = trFmtW(StrId::MsgUnpairConfirm, displayStr);
+	if (MessageBoxW(g_app.hwnd, prompt.c_str(), trW(StrId::MsgUnpairTitle).c_str(), MB_YESNO | MB_ICONQUESTION) !=
+	    IDYES) {
 		return;
 	}
 
 	g_app.busyAction = true;
-	setFeedback("Unpairing " + (name.empty() ? uuid : name) + "...", false, false, false);
+	setFeedback(trFmt(StrId::MsgUnpairing, displayStr), false, false, false);
 	updateControlsVisibility();
 
 	auto bridge = g_app.bridge;
@@ -2036,7 +2030,7 @@ void onUnpairClicked()
 	std::thread([bridge, credsCopy, uuid]() {
 		std::string err;
 		bool ok = SunshineApi::unpairClient(credsCopy, uuid, err);
-		auto *res = new ActionMessage{ok, ok ? "Streaming PC unpaired." : err, false, false};
+		auto *res = new ActionMessage{ok, ok ? tr(StrId::MsgUnpaired) : err, false, false};
 		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
@@ -2048,14 +2042,14 @@ void onRestartServiceClicked()
 	if (g_app.busyAction)
 		return;
 	g_app.busyAction = true;
-	setFeedback("Restarting Sunshine service...", false, false, false);
+	setFeedback(tr(StrId::MsgRestartingSvc), false, false, false);
 	updateControlsVisibility();
 
 	auto bridge = g_app.bridge;
 	std::thread([bridge]() {
 		std::string err;
 		if (SunshineApi::startOrRestartService(true, err)) {
-			auto *res = new ActionMessage{true, "Sunshine service is running.", false, false};
+			auto *res = new ActionMessage{true, tr(StrId::MsgSvcRunning), false, false};
 			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
@@ -2085,9 +2079,7 @@ void launchElevatedServiceRestart()
 			GetExitCodeProcess(hProc, &code);
 			CloseHandle(hProc);
 			auto *res = new ActionMessage{
-				code == 0,
-				code == 0 ? "Sunshine service restarted."
-					  : "Could not start Sunshine service. Make sure Sunshine is installed.",
+				code == 0, code == 0 ? tr(StrId::MsgSvcRestarted) : tr(StrId::MsgSvcStartFailed),
 				false, false};
 			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
@@ -2095,7 +2087,7 @@ void launchElevatedServiceRestart()
 		}).detach();
 	} else {
 		g_app.busyAction = false;
-		setFeedback("Admin prompt cancelled.", true, false);
+		setFeedback(tr(StrId::MsgAdminCancelled), true, false);
 		updateControlsVisibility();
 	}
 }
@@ -2106,7 +2098,7 @@ void onCheckUpdatesClicked()
 		return;
 	g_app.checkingUpdates = true;
 	EnableWindow(g_app.btnUpdates, FALSE);
-	setFeedback("Checking GitHub Releases for updates...", false, false, false);
+	setFeedback(tr(StrId::MsgCheckingUpdates), false, false, false);
 
 	auto bridge = g_app.bridge;
 	std::thread([bridge]() {
@@ -2168,7 +2160,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		recreateFonts();
 
 		// Size window accurately to this monitor's DPI and clamp to work area
-		int winW = g_app.sc(580);
+		int winW = g_app.sc(624);
 		int winH = g_app.sc(618);
 		DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
 		RECT adj = {0, 0, winW, winH};
@@ -2187,26 +2179,27 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		SetWindowPos(hwnd, nullptr, px, py, totalW, totalH, SWP_NOZORDER | SWP_NOACTIVATE);
 
 		// Card 1 controls
-		g_app.btnCopyIp = createDarkButton(hwnd, L"Copy IP", IDC_BTN_COPY_IP);
-		g_app.btnRestartSvc = createDarkButton(hwnd, L"Restart Sunshine", IDC_BTN_RESTART_SVC);
-		g_app.chkAutoOpt = createDarkButton(hwnd, L"Auto-optimize if GPU changes", IDC_CHK_AUTO_OPT);
-		g_app.btnOptimize = createDarkButton(hwnd, L"Optimize Now", IDC_BTN_OPTIMIZE);
-		g_app.btnAdvanced = createDarkButton(hwnd, L"Advanced...", IDC_BTN_ADVANCED);
+		g_app.btnCopyIp = createDarkButton(hwnd, trW(StrId::BtnCopyIp).c_str(), IDC_BTN_COPY_IP);
+		g_app.btnRestartSvc = createDarkButton(hwnd, trW(StrId::BtnRestartSunshine).c_str(), IDC_BTN_RESTART_SVC);
+		g_app.chkAutoOpt = createDarkButton(hwnd, trW(StrId::ChkAutoOpt).c_str(), IDC_CHK_AUTO_OPT);
+		g_app.btnOptimize = createDarkButton(hwnd, trW(StrId::BtnOptimizeNow).c_str(), IDC_BTN_OPTIMIZE);
+		g_app.btnAdvanced = createDarkButton(hwnd, trW(StrId::BtnAdvanced).c_str(), IDC_BTN_ADVANCED);
 
 		// Card 2 pairing controls
 		g_app.editPin = createDarkEdit(hwnd, L"", L"0000", IDC_EDIT_PIN, ES_NUMBER | ES_CENTER, g_app.fontPin);
 		SendMessageW(g_app.editPin, EM_SETLIMITTEXT, 4, 0);
-		g_app.editDevName =
-			createDarkEdit(hwnd, L"OBS Studio", L"Streaming PC name", IDC_EDIT_DEVNAME, 0, g_app.fontBody);
-		g_app.btnPair = createDarkButton(hwnd, L"Pair Now", IDC_BTN_PAIR);
-		g_app.btnCancelPair = createDarkButton(hwnd, L"Cancel", IDC_BTN_CANCEL_PAIR);
+		g_app.editDevName = createDarkEdit(hwnd, L"OBS Studio", trW(StrId::CueStreamingPcName).c_str(),
+						   IDC_EDIT_DEVNAME, 0, g_app.fontBody);
+		g_app.btnPair = createDarkButton(hwnd, trW(StrId::BtnPairNow).c_str(), IDC_BTN_PAIR);
+		g_app.btnCancelPair = createDarkButton(hwnd, trW(StrId::BtnCancel).c_str(), IDC_BTN_CANCEL_PAIR);
 
 		// Card 2 existing Sunshine login controls
-		g_app.editUser = createDarkEdit(hwnd, L"", L"Sunshine username", IDC_EDIT_USER, 0, g_app.fontBody);
-		g_app.editPass =
-			createDarkEdit(hwnd, L"", L"Sunshine password", IDC_EDIT_PASS, ES_PASSWORD, g_app.fontBody);
-		g_app.btnLogin = createDarkButton(hwnd, L"Sign In", IDC_BTN_LOGIN);
-		g_app.btnResetLogin = createDarkButton(hwnd, L"Reset Password && Config", IDC_BTN_RESET_LOGIN);
+		g_app.editUser =
+			createDarkEdit(hwnd, L"", trW(StrId::CueUsername).c_str(), IDC_EDIT_USER, 0, g_app.fontBody);
+		g_app.editPass = createDarkEdit(hwnd, L"", trW(StrId::CuePassword).c_str(), IDC_EDIT_PASS, ES_PASSWORD,
+						g_app.fontBody);
+		g_app.btnLogin = createDarkButton(hwnd, trW(StrId::BtnSignIn).c_str(), IDC_BTN_LOGIN);
+		g_app.btnResetLogin = createDarkButton(hwnd, trW(StrId::BtnResetLogin).c_str(), IDC_BTN_RESET_LOGIN);
 
 		// Card 3 paired clients owner-draw dark listbox
 		g_app.listClients = CreateWindowExW(
@@ -2219,12 +2212,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		SendMessageW(g_app.listClients, LB_SETITEMHEIGHT, 0, g_app.sc(24));
 		SetWindowTheme(g_app.listClients, L"DarkMode_Explorer", nullptr);
 
-		g_app.btnUnpair = createDarkButton(hwnd, L"Unpair", IDC_BTN_UNPAIR);
-		g_app.btnRefresh = createDarkButton(hwnd, L"Refresh", IDC_BTN_REFRESH);
+		g_app.btnUnpair = createDarkButton(hwnd, trW(StrId::BtnUnpair).c_str(), IDC_BTN_UNPAIR);
+		g_app.btnRefresh = createDarkButton(hwnd, trW(StrId::BtnRefresh).c_str(), IDC_BTN_REFRESH);
 
 		// Footer buttons
-		g_app.btnWebUi = createDarkButton(hwnd, L"Open Web UI", IDC_BTN_WEBUI);
-		g_app.btnUpdates = createDarkButton(hwnd, L"Check Updates", IDC_BTN_UPDATES);
+		g_app.btnWebUi = createDarkButton(hwnd, trW(StrId::BtnOpenWebUi).c_str(), IDC_BTN_WEBUI);
+		g_app.btnUpdates = createDarkButton(hwnd, trW(StrId::BtnCheckUpdates).c_str(), IDC_BTN_UPDATES);
 
 		layoutControls();
 		updateControlsVisibility(true);
@@ -2348,11 +2341,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			switch (id) {
 			case IDC_BTN_COPY_IP:
 				if (g_app.lanIp.empty()) {
-					setFeedback("No LAN IP address detected yet.", true, false);
+					setFeedback(tr(StrId::MsgNoLanIp), true, false);
 				} else {
 					copyTextToClipboard(hwnd, g_app.lanIp);
-					setFeedback("Copied Gaming PC IP (" + g_app.lanIp + ") to clipboard.", false,
-						    true);
+					setFeedback(trFmt(StrId::MsgCopiedIp, g_app.lanIp), false, true);
 				}
 				break;
 			case IDC_BTN_RESTART_SVC:
@@ -2362,15 +2354,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				g_app.settings.autoOptimize = !g_app.settings.autoOptimize;
 				SunshineApi::saveSettings(g_app.settings);
 				SunshineApi::setAutoTuneStartupEntry(g_app.settings.autoOptimize);
-				setFeedback(g_app.settings.autoOptimize
-						    ? "Auto-optimize enabled (re-tunes automatically if you swap GPUs)."
-						    : "Auto-optimize disabled.",
+				setFeedback(g_app.settings.autoOptimize ? tr(StrId::MsgAutoOptOn)
+									: tr(StrId::MsgAutoOptOff),
 					    false, g_app.settings.autoOptimize);
 				InvalidateRect(g_app.chkAutoOpt, nullptr, FALSE);
 				break;
 			case IDC_BTN_OPTIMIZE:
-				runOptimizeAsync(g_app.settings.encoderPreset,
-						 "Optimizing Sunshine for " + g_app.gpu.name + "...");
+				runOptimizeAsync(g_app.settings.encoderPreset, trFmt(StrId::MsgOptimizing, g_app.gpu.name));
 				break;
 			case IDC_BTN_ADVANCED:
 				showAdvancedDialog();
@@ -2391,7 +2381,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				onUnpairClicked();
 				break;
 			case IDC_BTN_REFRESH:
-				setFeedback("Refreshing Sunshine status...", false, false);
+				setFeedback(tr(StrId::MsgRefreshing), false, false);
 				triggerImmediatePoll();
 				break;
 			case IDC_BTN_WEBUI:
@@ -2435,7 +2425,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			    g_app.settings.lastOptimizedGpuFingerprint != g_app.gpu.fingerprint) {
 				g_app.autoOptimizedThisRun = true;
 				runOptimizeAsync(g_app.settings.encoderPreset,
-						 "New GPU detected (" + g_app.gpu.name + "), auto-optimizing...");
+						 trFmt(StrId::MsgNewGpuOpt, g_app.gpu.name));
 				return 0;
 			}
 
@@ -2518,11 +2508,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		auto *res = reinterpret_cast<moonlight_obs::UpdateCheckResult *>(lp);
 		if (res) {
 			if (res->status == moonlight_obs::UpdateCheckStatus::UpdateAvailable) {
-				std::wstring msg = L"Moonlight OBS v" + utf8ToWide(res->latest.version) +
-						   L" is available (installed: v" +
-						   utf8ToWide(MOONLIGHT_SENDER_VERSION) +
-						   L").\n\nOpen the GitHub release page to download it?";
-				if (MessageBoxW(hwnd, msg.c_str(), L"Moonlight OBS Update Available",
+				std::wstring msg = trFmtW(StrId::MsgUpdateAvailPrompt, res->latest.version,
+							  MOONLIGHT_SENDER_VERSION);
+				if (MessageBoxW(hwnd, msg.c_str(), trW(StrId::MsgUpdateAvailTitle).c_str(),
 						MB_YESNO | MB_ICONINFORMATION) == IDYES) {
 					// Only ever open this repo's GitHub page (never an arbitrary server-supplied URL)
 					const std::string releaseUrl =
@@ -2532,12 +2520,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 					ShellExecuteW(hwnd, L"open", utf8ToWide(releaseUrl).c_str(), nullptr,
 						      nullptr, SW_SHOWNORMAL);
 				}
-				setFeedback("Update available: v" + res->latest.version, false, true);
+				setFeedback(trFmt(StrId::MsgUpdateAvailShort, res->latest.version), false, true);
 			} else if (res->status == moonlight_obs::UpdateCheckStatus::UpToDate) {
-				setFeedback(std::string("You're up to date (v") + MOONLIGHT_SENDER_VERSION + ").", false,
-					    true);
+				setFeedback(trFmt(StrId::MsgUpToDate, MOONLIGHT_SENDER_VERSION), false, true);
 			} else {
-				setFeedback("Update check failed: " + res->errorMessage, true, false);
+				setFeedback(trFmt(StrId::MsgUpdateFailed, res->errorMessage), true, false);
 			}
 			delete res;
 		}
@@ -2576,6 +2563,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 {
 	std::wstring cmd = lpCmdLine ? lpCmdLine : L"";
+	std::string langOverride;
+	size_t langPos = cmd.find(L"--lang=");
+	if (langPos != std::wstring::npos) {
+		size_t start = langPos + 7;
+		size_t end = cmd.find_first_of(L" \t\"", start);
+		langOverride = wideToUtf8(cmd.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start));
+	}
+	initSenderLanguage(langOverride);
+
 	if (cmd.find(L"--setup-sunshine") != std::wstring::npos) {
 		std::string log;
 		bool ok = SunshineApi::setupSunshineForDualPc(log);
@@ -2638,8 +2634,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 	RegisterClassExW(&wc);
 
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Moonlight OBS Sender", style, CW_USEDEFAULT, CW_USEDEFAULT,
-				    600, 640, nullptr, nullptr, hInst, nullptr);
+	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, trW(StrId::WindowTitle).c_str(), style, CW_USEDEFAULT,
+				    CW_USEDEFAULT, 640, 640, nullptr, nullptr, hInst, nullptr);
 	if (!hwnd) {
 		Gdiplus::GdiplusShutdown(gpToken);
 		if (hMutex)

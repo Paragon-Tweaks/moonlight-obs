@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Moonlight OBS Sender
+GenericName=Dual-PC Streaming Companion
+Comment=Pair and tune Sunshine on your Linux Gaming PC for Moonlight OBS
+Exec=moonlight-obs-sender
+Icon=moonlight-obs-sender
+Terminal=false
+Categories=AudioVideo;Video;Network;
+Keywords=Moonlight;OBS;Sunshine;Streaming;Dual-PC;
+StartupWMClass=moonlight-obs-sender

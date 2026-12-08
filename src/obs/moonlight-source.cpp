@@ -212,7 +212,11 @@ int detectObsD3D11AdapterIndex()
 
 class MoonlightSourceContext {
 public:
+#ifdef _WIN32
 	static constexpr uint32_t kGpuSlots = D3D11ZeroCopy::kSharedSlotCount;
+#else
+	static constexpr uint32_t kGpuSlots = 8;
+#endif
 	static constexpr size_t kGpuFifoCapacity = 4;
 	static constexpr size_t kJitterWindowSize = 60;
 
@@ -1787,7 +1791,7 @@ obs_properties_t *moonlight_source_properties(void *data)
 	auto *ctx = static_cast<MoonlightSourceContext *>(data);
 	obs_properties_t *props = obs_properties_create();
 
-	std::string statusText = plainStatusText(ctx ? ctx->status().message : "Not connected");
+	std::string statusText = plainStatusText(ctx ? ctx->status().message : obs_module_text("Status.NotConnected"));
 	obs_properties_add_text(props, kPropStatus, statusText.c_str(), OBS_TEXT_INFO);
 	obs_properties_add_button2(props, kPropRefreshStats, obs_module_text("Prop.RefreshStats"),
 				   onRefreshStatsClicked, data);
@@ -1869,9 +1873,7 @@ obs_properties_t *moonlight_source_properties(void *data)
 	auto gpuCaps = D3D11ZeroCopy::probeGpuDecodeCaps(adapterIdx);
 	if (gpuCaps.probed && !gpuCaps.hasAv1Hw) {
 		showAv1 = false;
-		obs_property_set_long_description(
-			codecProp,
-			"AV1 is hidden because this Streaming PC's GPU does not have a hardware AV1 decoder. Use Auto or HEVC instead.");
+		obs_property_set_long_description(codecProp, obs_module_text("Prop.CodecAv1HiddenDesc"));
 	}
 #endif
 	if (showAv1) {

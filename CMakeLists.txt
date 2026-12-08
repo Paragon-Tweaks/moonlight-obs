@@ -9,6 +9,12 @@ option(ENABLE_QT "Use Qt functionality" ON)
 option(MOONLIGHT_OBS_BUILD_TESTS "Build standalone protocol and decoder test suite" ON)
 option(MOONLIGHT_OBS_BUILD_SENDER "Build standalone Gaming PC Moonlight OBS Sender pairing app" ON)
 
+if(UNIX AND NOT APPLE)
+  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Native Moonlight/Sunshine OBS Studio plugin and Gaming PC Sender companion app")
+  set(CPACK_DEBIAN_PACKAGE_SECTION "video")
+  set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/Paragon-Tweaks/moonlight-obs")
+endif()
+
 include(compilerconfig)
 include(defaults)
 include(helpers)
@@ -26,39 +32,85 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # --- Dependencies ---
 find_package(libobs REQUIRED)
-find_package(MbedTLS REQUIRED)
+find_package(MbedTLS QUIET)
+if(NOT TARGET MbedTLS::mbedtls)
+  find_path(MBEDTLS_INCLUDE_DIR NAMES mbedtls/ssl.h REQUIRED)
+  find_library(MBEDTLS_LIBRARY NAMES mbedtls REQUIRED)
+  find_library(MBEDX509_LIBRARY NAMES mbedx509 REQUIRED)
+  find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto REQUIRED)
 
-# Locate nlohmann/json (header-only, pre-built in obs-deps)
+  add_library(MbedTLS::mbedcrypto UNKNOWN IMPORTED)
+  set_target_properties(
+    MbedTLS::mbedcrypto
+    PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
+  )
+  add_library(MbedTLS::mbedx509 UNKNOWN IMPORTED)
+  set_target_properties(
+    MbedTLS::mbedx509
+    PROPERTIES IMPORTED_LOCATION "${MBEDX509_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
+  )
+  add_library(MbedTLS::mbedtls UNKNOWN IMPORTED)
+  set_target_properties(
+    MbedTLS::mbedtls
+    PROPERTIES IMPORTED_LOCATION "${MBEDTLS_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
+  )
+endif()
+
+if(NOT WIN32)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
+  find_package(CURL REQUIRED)
+  find_package(Threads REQUIRED)
+endif()
+
+# Locate nlohmann/json (header-only, pre-built in obs-deps or system package)
 find_path(NLOHMANN_JSON_INCLUDE_DIR NAMES nlohmann/json.hpp REQUIRED)
 
-# Build upstream moonlight-common-c (unmodified git submodule) statically using MbedTLS/PSA Crypto
-if(NOT TARGET mbedcrypto)
-  add_library(mbedcrypto INTERFACE)
-  target_link_libraries(mbedcrypto INTERFACE MbedTLS::mbedcrypto)
+# Build upstream moonlight-common-c (unmodified git submodule) statically
+# Windows obs-deps ships MbedTLS 3.x (with PSA AEAD); Linux distros like Ubuntu 24.04 ship MbedTLS 2.28 + OpenSSL 3.x
+if(WIN32)
+  if(NOT TARGET mbedcrypto)
+    add_library(mbedcrypto INTERFACE)
+    target_link_libraries(mbedcrypto INTERFACE MbedTLS::mbedcrypto)
+  endif()
+  set(USE_MBEDTLS ON CACHE BOOL "Use MbedTLS in moonlight-common-c" FORCE)
+  set(MBEDCRYPTO_LIBRARY MbedTLS::mbedcrypto)
+  set(MBEDTLS_INCLUDE_DIRS "")
+else()
+  set(USE_MBEDTLS OFF CACHE BOOL "Use OpenSSL in moonlight-common-c on Unix" FORCE)
 endif()
-set(USE_MBEDTLS ON CACHE BOOL "Use MbedTLS in moonlight-common-c" FORCE)
-set(MBEDCRYPTO_LIBRARY MbedTLS::mbedcrypto)
-set(MBEDTLS_INCLUDE_DIRS "")
 set(_saved_build_shared "${BUILD_SHARED_LIBS}")
 set(BUILD_SHARED_LIBS OFF)
 add_subdirectory(deps/moonlight-common-c EXCLUDE_FROM_ALL)
 set(BUILD_SHARED_LIBS "${_saved_build_shared}")
 if(TARGET moonlight-common-c)
-  target_link_libraries(moonlight-common-c PRIVATE MbedTLS::mbedcrypto)
+  if(WIN32)
+    target_link_libraries(moonlight-common-c PRIVATE MbedTLS::mbedcrypto)
+  endif()
+  set_target_properties(moonlight-common-c PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
   if(MSVC)
     target_compile_options(moonlight-common-c PRIVATE /WX- /wd5287)
+  else()
+    target_compile_options(moonlight-common-c PRIVATE -Wno-error -Wno-unused-parameter)
   endif()
 endif()
-if(TARGET enet AND MSVC)
-  target_compile_options(enet PRIVATE /WX- /wd5287)
+if(TARGET enet)
+  set_target_properties(enet PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
+  if(MSVC)
+    target_compile_options(enet PRIVATE /WX- /wd5287)
+  else()
+    target_compile_options(enet PRIVATE -Wno-error -Wno-unused-parameter)
+  endif()
 endif()
 
 # Build vendored pugixml statically
 add_library(pugixml STATIC deps/pugixml/pugixml.cpp)
 target_include_directories(pugixml PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/deps/pugixml")
-set_target_properties(pugixml PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(pugixml PROPERTIES POSITION_INDEPENDENT_CODE ON COMPILE_WARNING_AS_ERROR OFF)
 if(MSVC)
   target_compile_options(pugixml PRIVATE /WX-)
+else()
+  target_compile_options(pugixml PRIVATE -Wno-error)
 endif()
 
 # --- Dynamic FFmpeg Sidecar Decoder Backends (Universal OBS 31/32 FFmpeg 7 + OBS 33 FFmpeg 8) ---
@@ -169,6 +221,30 @@ target_link_libraries(
 if(WIN32)
   target_link_libraries(moonlight-obs-core PUBLIC ws2_32 iphlpapi bcrypt d3d11 dxgi winhttp wintrust crypt32)
   target_compile_definitions(moonlight-obs-core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
+else()
+  # On Linux / macOS, link system FFmpeg directly in-process via the same CodecBackend ABI
+  target_sources(
+    moonlight-obs-core
+    PRIVATE
+      src/stream/codec-backend-exports.cpp
+      src/stream/video-decoder.hpp
+      src/stream/video-decoder.cpp
+      src/stream/audio-decoder.hpp
+      src/stream/audio-decoder.cpp
+  )
+  target_include_directories(
+    moonlight-obs-core
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/moonlight-common-c/src"
+  )
+  target_compile_definitions(
+    moonlight-obs-core
+    PRIVATE
+      MOONLIGHT_INPROCESS_CODEC_BACKEND=1
+      MOONLIGHT_WITH_FFMPEG=1
+      MOONLIGHT_WITH_CURL=1
+      MOONLIGHT_BACKEND_LABEL="System FFmpeg"
+  )
+  target_link_libraries(moonlight-obs-core PUBLIC PkgConfig::FFMPEG CURL::libcurl Threads::Threads)
 endif()
 
 # --- OBS Studio Plugin Module (built against OBS 31.1 + Qt 6.8 for universal OBS 31/32/33 loading) ---
@@ -216,8 +292,9 @@ set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_nam
 
 # --- Standalone Unit & Loopback Protocol Tests ---
 if(MOONLIGHT_OBS_BUILD_TESTS)
-  add_executable(moonlight-obs-tests tests/test_main.cpp)
+  add_executable(moonlight-obs-tests tests/test_main.cpp src/sender/sender-i18n.hpp src/sender/sender-i18n.cpp)
   target_link_libraries(moonlight-obs-tests PRIVATE moonlight-obs-core)
+  target_compile_definitions(moonlight-obs-tests PRIVATE MOONLIGHT_OBS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   moonlight_enable_sdl(moonlight-obs-tests)
   if(WIN32)
     target_compile_definitions(moonlight-obs-tests PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -225,13 +302,15 @@ if(MOONLIGHT_OBS_BUILD_TESTS)
   endif()
 endif()
 
-# --- Gaming PC Native Pairing & Host Companion App (Zero-dependency Win32) ---
+# --- Gaming PC Native Pairing & Host Companion App ---
 if(WIN32 AND MOONLIGHT_OBS_BUILD_SENDER)
   add_executable(
     MoonlightOBS-Sender
     WIN32
     src/sender/sunshine-api.hpp
     src/sender/sunshine-api.cpp
+    src/sender/sender-i18n.hpp
+    src/sender/sender-i18n.cpp
     src/sender/sender-main.cpp
     src/sender/sender.rc
     src/update/update-checker.hpp
@@ -278,4 +357,43 @@ if(WIN32 AND MOONLIGHT_OBS_BUILD_SENDER)
     target_link_options(MoonlightOBS-Sender PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800)
   endif()
   moonlight_enable_sdl(MoonlightOBS-Sender)
+elseif(UNIX AND NOT APPLE AND MOONLIGHT_OBS_BUILD_SENDER AND ENABLE_QT)
+  add_executable(
+    moonlight-obs-sender
+    src/sender/sunshine-api.hpp
+    src/sender/sunshine-api-linux.cpp
+    src/sender/sender-i18n.hpp
+    src/sender/sender-i18n.cpp
+    src/sender/sender-qt-main.cpp
+    src/update/update-checker.hpp
+    src/update/update-checker.cpp
+  )
+  target_include_directories(
+    moonlight-obs-sender
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${NLOHMANN_JSON_INCLUDE_DIR}"
+  )
+  target_compile_definitions(
+    moonlight-obs-sender
+    PRIVATE
+      MOONLIGHT_WITH_CURL=1
+      MOONLIGHT_SENDER_VERSION="${CMAKE_PROJECT_VERSION}"
+  )
+  target_link_libraries(moonlight-obs-sender PRIVATE Qt6::Core Qt6::Widgets CURL::libcurl Threads::Threads)
+  set_target_properties(moonlight-obs-sender PROPERTIES AUTOMOC ON)
+  install(TARGETS moonlight-obs-sender RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/moonlight-obs-sender.desktop")
+    install(
+      FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/moonlight-obs-sender.desktop"
+      DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications"
+    )
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.png")
+    install(
+      FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.png"
+      DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256/apps"
+      RENAME "moonlight-obs-sender.png"
+    )
+  endif()
 endif()

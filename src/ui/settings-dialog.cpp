@@ -18,6 +18,8 @@
 #include "update-dialog.hpp"
 #include "update/update-checker.hpp"
 
+#include <obs-module.h>
+
 #include <QCheckBox>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -40,6 +42,11 @@
 namespace moonlight_obs {
 
 namespace {
+
+QString trObs(const char *key)
+{
+	return QString::fromUtf8(obs_module_text(key));
+}
 
 bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &outPort)
 {
@@ -93,7 +100,7 @@ bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &
 
 SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 {
-	setWindowTitle("Moonlight OBS Settings");
+	setWindowTitle(trObs("Settings.Title"));
 	setMinimumSize(720, 560);
 
 	auto *root = new QVBoxLayout(this);
@@ -116,11 +123,13 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	};
 
 	// 1. Paired Gaming PCs Group
-	auto *pairedGroup = new QGroupBox("Paired Gaming PCs", this);
+	auto *pairedGroup = new QGroupBox(trObs("Settings.PairedGroup"), this);
 	auto *pairedLayout = new QVBoxLayout(pairedGroup);
 
 	pairedTable_ = new QTableWidget(0, 4, pairedGroup);
-	pairedTable_->setHorizontalHeaderLabels({"Name", "Address", "Status", "MAC"});
+	pairedTable_->setHorizontalHeaderLabels(
+		{trObs("Settings.ColName"), trObs("Settings.ColAddress"), trObs("Settings.ColStatus"),
+		 trObs("Settings.ColMac")});
 	configureTable(pairedTable_);
 	pairedTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
 	pairedTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
@@ -134,18 +143,15 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	pairedLayout->addWidget(pairedTable_);
 
 	auto *pairedBtns = new QHBoxLayout();
-	testBtn_ = new QPushButton("Test Connection", pairedGroup);
-	wolBtn_ = new QPushButton("Wake-on-LAN", pairedGroup);
+	testBtn_ = new QPushButton(trObs("Settings.TestConnection"), pairedGroup);
+	wolBtn_ = new QPushButton(trObs("Settings.WakeOnLan"), pairedGroup);
 	testBtn_->setAutoDefault(false);
 	wolBtn_->setAutoDefault(false);
-	auto *unpairHint = new QLabel("How to unpair?", pairedGroup);
+	auto *unpairHint = new QLabel(trObs("Settings.HowToUnpair"), pairedGroup);
 	unpairHint->setCursor(Qt::WhatsThisCursor);
 	unpairHint->setStyleSheet("QLabel { color: #9aa0a6; text-decoration: underline; padding: 0 6px; } "
 				  "QLabel:hover { color: #e2e6ee; }");
-	unpairHint->setToolTip(
-		"Unpairing is done on your Gaming PC.\n\n"
-		"Open Moonlight OBS Sender on your Gaming PC, select this Streaming PC under "
-		"Paired Streaming PCs, and click Unpair. OBS will automatically move it out of this list.");
+	unpairHint->setToolTip(trObs("Settings.HowToUnpairTooltip"));
 	connect(testBtn_, &QPushButton::clicked, this, &SettingsDialog::onTestSelectedClicked);
 	connect(wolBtn_, &QPushButton::clicked, this, &SettingsDialog::onWolSelectedClicked);
 	connect(pairedTable_, &QTableWidget::itemSelectionChanged, this, &SettingsDialog::updateButtonStates);
@@ -157,21 +163,19 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	root->addWidget(pairedGroup);
 
 	// 2. Discovered LAN Gaming PCs + Manual Direct IP Pair
-	auto *discGroup = new QGroupBox("Discover && Pair New Gaming PC (Sunshine / Apollo)", this);
+	auto *discGroup = new QGroupBox(trObs("Settings.DiscoverGroup"), this);
 	auto *discLayout = new QVBoxLayout(discGroup);
 
 	auto *manualRow = new QHBoxLayout();
-	auto *manualLbl = new QLabel("Direct IP / Hostname:", discGroup);
+	auto *manualLbl = new QLabel(trObs("Settings.DirectIpLabel"), discGroup);
 	manualRow->addWidget(manualLbl);
 	manualHostEdit_ = new QLineEdit(discGroup);
-	manualHostEdit_->setPlaceholderText("e.g. 192.168.1.50 (works across different subnets)");
-	manualHostEdit_->setToolTip(
-		"Enter the Gaming PC's LAN IP (shown at the top of Moonlight OBS Sender). "
-		"Works even if your PCs are on different subnets or VLANs where automatic LAN discovery cannot reach.");
-	auto *pairManualBtn = new QPushButton("Pair by IP...", discGroup);
+	manualHostEdit_->setPlaceholderText(trObs("Settings.DirectIpPlaceholder"));
+	manualHostEdit_->setToolTip(trObs("Settings.DirectIpTooltip"));
+	auto *pairManualBtn = new QPushButton(trObs("Settings.PairByIp"), discGroup);
 	pairManualBtn->setAutoDefault(false);
 	pairManualBtn->setDefault(true);
-	pairManualBtn->setToolTip("Pair directly with a Gaming PC by IP address (works across subnets).");
+	pairManualBtn->setToolTip(trObs("Settings.PairByIpTooltip"));
 	connect(pairManualBtn, &QPushButton::clicked, this, &SettingsDialog::onPairManualClicked);
 	connect(manualHostEdit_, &QLineEdit::returnPressed, this, &SettingsDialog::onPairManualClicked);
 	manualRow->addWidget(manualHostEdit_, 1);
@@ -179,7 +183,8 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	discLayout->addLayout(manualRow);
 
 	discoveredTable_ = new QTableWidget(0, 3, discGroup);
-	discoveredTable_->setHorizontalHeaderLabels({"Discovered Gaming PC", "Address", "State"});
+	discoveredTable_->setHorizontalHeaderLabels(
+		{trObs("Settings.ColDiscoveredPc"), trObs("Settings.ColAddress"), trObs("Settings.ColState")});
 	configureTable(discoveredTable_);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
@@ -198,12 +203,12 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	const QString mutedCss = QStringLiteral("color: #9aa0a6;");
 
 	auto *discBtns = new QHBoxLayout();
-	auto *scanBtn = new QPushButton("Scan LAN Now", discGroup);
+	auto *scanBtn = new QPushButton(trObs("Settings.ScanLanNow"), discGroup);
 	scanBtn->setAutoDefault(false);
-	pairDiscBtn_ = new QPushButton("Pair Selected...", discGroup);
+	pairDiscBtn_ = new QPushButton(trObs("Settings.PairSelected"), discGroup);
 	pairDiscBtn_->setAutoDefault(false);
 	pairDiscBtn_->setMinimumWidth(148);
-	auto *autoReloadHint = new QLabel("Auto-reloads every few seconds", discGroup);
+	auto *autoReloadHint = new QLabel(trObs("Settings.AutoReloadHint"), discGroup);
 	autoReloadHint->setStyleSheet(mutedCss);
 	connect(scanBtn, &QPushButton::clicked, this, &SettingsDialog::onScanNowClicked);
 	connect(pairDiscBtn_, &QPushButton::clicked, this, &SettingsDialog::onPairDiscoveredClicked);
@@ -216,20 +221,20 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 
 	// 3. Client Identity & Updates
 	auto *idRow = new QHBoxLayout();
-	idRow->addWidget(new QLabel("Client Name:", this));
+	idRow->addWidget(new QLabel(trObs("Settings.ClientNameLabel"), this));
 	clientNameEdit_ = new QLineEdit(QString::fromStdString(PluginConfig::instance().clientName()), this);
 	connect(clientNameEdit_, &QLineEdit::editingFinished, this, &SettingsDialog::onClientNameEdited);
 	idRow->addWidget(clientNameEdit_, 1);
 	root->addLayout(idRow);
 
 	auto *updateRow = new QHBoxLayout();
-	autoUpdateCheck_ = new QCheckBox("Check for updates on OBS startup", this);
+	autoUpdateCheck_ = new QCheckBox(trObs("Settings.AutoCheckUpdates"), this);
 	autoUpdateCheck_->setChecked(PluginConfig::instance().autoCheckUpdates());
 	connect(autoUpdateCheck_, &QCheckBox::toggled, this,
 		[](bool checked) { PluginConfig::instance().setAutoCheckUpdates(checked); });
 	updateRow->addWidget(autoUpdateCheck_);
 	updateRow->addStretch();
-	checkUpdatesBtn_ = new QPushButton("Check for Updates", this);
+	checkUpdatesBtn_ = new QPushButton(trObs("Settings.CheckUpdates"), this);
 	checkUpdatesBtn_->setAutoDefault(false);
 	connect(checkUpdatesBtn_, &QPushButton::clicked, this, &SettingsDialog::onCheckUpdatesClicked);
 	updateRow->addWidget(checkUpdatesBtn_);
@@ -244,7 +249,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 
 	auto *footer = new QHBoxLayout();
 	auto *uidLabel = new QLabel(
-		QString("v%1  |  Paragon Tweaks  |  Client ID: %2")
+		trObs("Settings.ClientIdFooter")
 			.arg(QString::fromUtf8(PLUGIN_VERSION),
 			     QString::fromStdString(IdentityManager::instance().uniqueId())),
 		this);
@@ -252,7 +257,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	uidLabel->setStyleSheet(mutedCss);
 	footer->addWidget(uidLabel);
 	footer->addStretch();
-	auto *closeBtn = new QPushButton("Close", this);
+	auto *closeBtn = new QPushButton(trObs("Settings.Close"), this);
 	closeBtn->setAutoDefault(false);
 	connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
 	footer->addWidget(closeBtn);
@@ -343,8 +348,9 @@ void SettingsDialog::refreshTables(bool force)
 			auto *addrItem = new QTableWidgetItem(
 				QString("%1:%2").arg(QString::fromStdString(displayIp)).arg(h.httpPort));
 
-			QString statusStr = live ? (live->paired ? "Online (Paired)" : "Online (Needs Re-pair)")
-						 : "Offline / Waiting...";
+			QString statusStr = live ? (live->paired ? trObs("Settings.StatusOnlinePaired")
+								 : trObs("Settings.StatusOnlineNeedsRepair"))
+						 : trObs("Settings.StatusOfflineWaiting");
 			auto *statusItem = new QTableWidgetItem(statusStr);
 			auto *macItem = new QTableWidgetItem(QString::fromStdString(h.macAddress));
 
@@ -401,7 +407,7 @@ void SettingsDialog::refreshTables(bool force)
 
 			auto *addrItem = new QTableWidgetItem(
 				QString("%1:%2").arg(QString::fromStdString(d.address)).arg(d.httpPort));
-			QString st = alreadyPaired ? "Already Paired" : "Ready to Pair";
+			QString st = alreadyPaired ? trObs("Settings.AlreadyPaired") : trObs("Settings.ReadyToPair");
 			auto *stateItem = new QTableWidgetItem(st);
 
 			discoveredTable_->setItem(i, 0, nameItem);
@@ -435,13 +441,13 @@ void SettingsDialog::updateButtonStates()
 		int row = discoveredTable_->currentRow();
 		QTableWidgetItem *item = (row >= 0) ? discoveredTable_->item(row, 0) : nullptr;
 		if (!item) {
-			pairDiscBtn_->setText("Pair Selected...");
+			pairDiscBtn_->setText(trObs("Settings.PairSelected"));
 			pairDiscBtn_->setEnabled(false);
 		} else if (item->data(Qt::UserRole + 2).toBool()) {
-			pairDiscBtn_->setText("Already Paired");
+			pairDiscBtn_->setText(trObs("Settings.AlreadyPaired"));
 			pairDiscBtn_->setEnabled(false);
 		} else {
-			pairDiscBtn_->setText("Pair Selected...");
+			pairDiscBtn_->setText(trObs("Settings.PairSelected"));
 			pairDiscBtn_->setEnabled(true);
 		}
 	}
@@ -451,7 +457,7 @@ void SettingsDialog::runPairingFlow(const std::string &address, uint16_t httpPor
 {
 	PairDialog dlg(address, httpPort, manualAddress, this);
 	if (dlg.exec() == QDialog::Accepted && dlg.pairingSucceeded()) {
-		setStatusMessage(QString("Successfully paired with %1!")
+		setStatusMessage(trObs("Settings.MsgPairedSuccess")
 					 .arg(QString::fromStdString(dlg.pairResult().serverInfo.hostname.empty()
 									     ? address
 									     : dlg.pairResult().serverInfo.hostname)),
@@ -466,7 +472,7 @@ void SettingsDialog::onPairManualClicked()
 	std::string host;
 	uint16_t port = 47989;
 	if (!parseHostAndPort(manualHostEdit_->text().toStdString(), host, port)) {
-		setStatusMessage("Enter a valid Gaming PC IP or hostname (e.g. 192.168.1.50).", 2);
+		setStatusMessage(trObs("Settings.MsgInvalidHost"), 2);
 		return;
 	}
 	runPairingFlow(host, port, host);
@@ -476,7 +482,7 @@ void SettingsDialog::onPairDiscoveredClicked()
 {
 	int row = discoveredTable_->currentRow();
 	if (row < 0) {
-		setStatusMessage("Select a discovered Gaming PC first, or enter an IP address above.", 2);
+		setStatusMessage(trObs("Settings.MsgSelectDiscoveredFirst"), 2);
 		return;
 	}
 	auto *item = discoveredTable_->item(row, 0);
@@ -492,7 +498,7 @@ void SettingsDialog::onTestSelectedClicked()
 {
 	std::string uuid = selectedPairedUuid();
 	if (uuid.empty()) {
-		setStatusMessage("Select a paired Gaming PC first.", 2);
+		setStatusMessage(trObs("Settings.MsgSelectPairedFirst"), 2);
 		return;
 	}
 	auto hostOpt = PluginConfig::instance().findHostByUuid(uuid);
@@ -502,7 +508,8 @@ void SettingsDialog::onTestSelectedClicked()
 	PairedHost host = *hostOpt;
 	std::string targetIp = !host.manualAddress.empty() ? host.manualAddress : host.address;
 	setStatusMessage(
-		QString("Testing connection to %1 (%2)...").arg(QString::fromStdString(host.name), QString::fromStdString(targetIp)),
+		trObs("Settings.MsgTestingConnection")
+			.arg(QString::fromStdString(host.name), QString::fromStdString(targetIp)),
 		0);
 
 	QPointer<SettingsDialog> guard(this);
@@ -520,16 +527,15 @@ void SettingsDialog::onTestSelectedClicked()
 		QString msg;
 		int sev = 0;
 		if (!res.ok()) {
-			msg = QString("Connection failed to %1: %2")
+			msg = trObs("Settings.MsgConnectionFailed")
 				      .arg(QString::fromStdString(targetIp), QString::fromStdString(res.errorMessage));
 			sev = 2;
 		} else if (!info.paired) {
-			msg = QString("%1 is online, but needs to be re-paired. Select it below or click Pair by IP to pair again.")
-				      .arg(QString::fromStdString(info.hostname));
+			msg = trObs("Settings.MsgOnlineNeedsRepair").arg(QString::fromStdString(info.hostname));
 			sev = 2;
 			HostDiscovery::instance().triggerImmediateScan();
 		} else {
-			msg = QString("Connected to %1 (%2). Found %3 app(s) ready to stream.")
+			msg = trObs("Settings.MsgConnectedApps")
 				      .arg(QString::fromStdString(info.hostname))
 				      .arg(QString::fromStdString(targetIp))
 				      .arg(gotApps ? static_cast<int>(apps.size()) : 0);
@@ -553,19 +559,19 @@ void SettingsDialog::onWolSelectedClicked()
 {
 	std::string uuid = selectedPairedUuid();
 	if (uuid.empty()) {
-		setStatusMessage("Select a paired Gaming PC first.", 2);
+		setStatusMessage(trObs("Settings.MsgSelectPairedFirst"), 2);
 		return;
 	}
 	auto hostOpt = PluginConfig::instance().findHostByUuid(uuid);
 	if (!hostOpt || hostOpt->macAddress.empty()) {
-		setStatusMessage("No MAC address stored for this Gaming PC.", 2);
+		setStatusMessage(trObs("Settings.MsgNoMac"), 2);
 		return;
 	}
 	bool ok = HostDiscovery::sendWakeOnLan(hostOpt->macAddress, hostOpt->address, hostOpt->httpPort);
-	setStatusMessage(ok ? QString("Wake-on-LAN magic packet sent to %1 (%2).")
+	setStatusMessage(ok ? trObs("Settings.MsgWolSent")
 				      .arg(QString::fromStdString(hostOpt->name),
 					   QString::fromStdString(hostOpt->macAddress))
-			    : "Failed to send Wake-on-LAN packet.",
+			    : trObs("Settings.MsgWolFailed"),
 			 ok ? 1 : 2);
 }
 
@@ -586,34 +592,33 @@ void SettingsDialog::onPairedTableContextMenu(const QPoint &pos)
 	}
 
 	QMenu menu(this);
-	QAction *forgetAct = menu.addAction("Forget Offline PC...");
+	QAction *forgetAct = menu.addAction(trObs("Settings.ForgetOfflineAction"));
 	if (menu.exec(pairedTable_->viewport()->mapToGlobal(pos)) != forgetAct) {
 		return;
 	}
 
 	auto hostOpt = PluginConfig::instance().findHostByUuid(uuid);
 	QString name = hostOpt ? QString::fromStdString(hostOpt->name.empty() ? hostOpt->address : hostOpt->name)
-			       : "this Gaming PC";
+			       : trObs("Settings.ForgetOfflineDefaultName");
 	QMessageBox confirmBox(this);
 	confirmBox.setIcon(QMessageBox::Question);
-	confirmBox.setWindowTitle("Forget Offline Gaming PC");
+	confirmBox.setWindowTitle(trObs("Settings.ForgetOfflineTitle"));
 	confirmBox.setTextFormat(Qt::PlainText);
-	confirmBox.setText(QString("Forget offline PC \"%1\" from OBS? If it comes back online later, you can pair it again anytime.")
-				   .arg(name));
+	confirmBox.setText(trObs("Settings.ForgetOfflinePrompt").arg(name));
 	confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
 	confirmBox.setDefaultButton(QMessageBox::No);
 	if (confirmBox.exec() != QMessageBox::Yes) {
 		return;
 	}
 	PluginConfig::instance().removeHost(uuid);
-	setStatusMessage(QString("Forgot offline PC %1.").arg(name), 0);
+	setStatusMessage(trObs("Settings.MsgForgotOffline").arg(name), 0);
 	refreshTables(true);
 }
 
 void SettingsDialog::onScanNowClicked()
 {
 	HostDiscovery::instance().triggerImmediateScan();
-	setStatusMessage("Scanning your local network for Gaming PCs...", 0);
+	setStatusMessage(trObs("Settings.MsgScanning"), 0);
 }
 
 void SettingsDialog::onClientNameEdited()
@@ -627,8 +632,8 @@ void SettingsDialog::onCheckUpdatesClicked()
 		return;
 	}
 	checkUpdatesBtn_->setEnabled(false);
-	checkUpdatesBtn_->setText("Checking...");
-	setStatusMessage("Checking GitHub Releases for updates...", 0);
+	checkUpdatesBtn_->setText(trObs("Settings.CheckingUpdates"));
+	setStatusMessage(trObs("Settings.MsgCheckingUpdates"), 0);
 
 	QPointer<SettingsDialog> guard(this);
 	std::thread([guard]() {
@@ -644,11 +649,11 @@ void SettingsDialog::onCheckUpdatesClicked()
 				}
 				if (guard->checkUpdatesBtn_) {
 					guard->checkUpdatesBtn_->setEnabled(true);
-					guard->checkUpdatesBtn_->setText("Check for Updates");
+					guard->checkUpdatesBtn_->setText(trObs("Settings.CheckUpdates"));
 				}
 				if (res.status == UpdateCheckStatus::UpdateAvailable) {
 					guard->setStatusMessage(
-						QString("Update available: v%1 (installed: v%2).")
+						trObs("Settings.MsgUpdateAvailable")
 							.arg(QString::fromStdString(res.latest.version),
 							     QString::fromUtf8(PLUGIN_VERSION)),
 						1);
@@ -656,12 +661,11 @@ void SettingsDialog::onCheckUpdatesClicked()
 					dlg.exec();
 				} else if (res.status == UpdateCheckStatus::UpToDate) {
 					guard->setStatusMessage(
-						QString("You're up to date! Moonlight OBS v%1 is the latest release.")
-							.arg(QString::fromUtf8(PLUGIN_VERSION)),
+						trObs("Settings.MsgUpToDate").arg(QString::fromUtf8(PLUGIN_VERSION)),
 						1);
 				} else {
 					guard->setStatusMessage(
-						QString("Update check failed: %1")
+						trObs("Settings.MsgUpdateFailed")
 							.arg(QString::fromStdString(res.errorMessage)),
 						2);
 				}

@@ -9,6 +9,7 @@
 !/data
 !/deps
 !/installer
+!/packaging
 !/scripts
 !/src
 !/tests
