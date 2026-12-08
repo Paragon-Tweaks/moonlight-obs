@@ -121,7 +121,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
   ```
   This installs the OBS Studio plugin (`moonlight-obs.so` + all 14 locales) and the **Moonlight OBS Sender** Qt6 companion app (`moonlight-obs-sender`) for Linux Gaming PCs.
 - **Arch / Fedora / SteamOS / Other Distros (Portable `.tar.gz`):** Download `moonlight-obs-<version>-linux-x86_64.tar.gz`, extract it, and run `./install-user.sh` to install the plugin into `~/.config/obs-studio/plugins/moonlight-obs` and `moonlight-obs-sender` into `~/.local/bin`.
-- **Linux Gaming PC Note:** Install [Sunshine](https://github.com/LizardByte/Sunshine/releases), then run `moonlight-obs-sender --setup-sunshine` (or launch **Moonlight OBS Sender** from your application menu) to tune your GPU encoder and pair with OBS Studio without touching a browser.
+- **Linux Gaming PC Note:** Install [Sunshine](https://github.com/LizardByte/Sunshine/releases) via your distro package (`.deb` / `/usr/bin/sunshine`, `/usr/local/bin/sunshine`, `/opt/sunshine`, or `/snap/bin/sunshine`; `moonlight-obs-sender` verifies system-installed Sunshine binaries before authenticating), then run `moonlight-obs-sender --setup-sunshine` (or launch **Moonlight OBS Sender** from your application menu) to tune your GPU encoder and pair with OBS Studio without touching a browser.
 
 ### Quick Questions
 - **Do I need to open Moonlight OBS Sender every time I stream?** No. After pairing once, Sunshine starts automatically in the background whenever your Gaming PC boots. You only need to open **Moonlight OBS Sender** again if you want to pair another PC, tweak your hardware encoder preset (**Advanced...**), or click **Reset Password & Config**.

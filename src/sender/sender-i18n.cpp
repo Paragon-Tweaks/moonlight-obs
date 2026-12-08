@@ -2150,14 +2150,36 @@ void localizePresetOption(const std::string &presetId, bool isNvidia, bool isKno
 	} else if (presetId == "p1") {
 		outLabel = tr(StrId::PresetFastest);
 		outDetail = tr(StrId::PresetDescLowLatency);
-	} else if (presetId == "quality" || presetId == "slow") {
+		return;
+	}
+	auto stripNvencPrefix = [](const char *s) -> std::string {
+		std::string txt = s ? s : "";
+		size_t sep = txt.find(" - ");
+		return (sep != std::string::npos) ? txt.substr(sep + 3) : txt;
+	};
+	if (presetId == "quality") {
 		outLabel = tr(StrId::PresetQuality);
 		outDetail = tr(StrId::PresetDescHighQuality);
-	} else if (presetId == "balanced" || presetId == "medium") {
+	} else if (presetId == "balanced") {
 		outLabel = tr(StrId::PresetBalanced);
 		outDetail = tr(StrId::PresetDescBalanced);
-	} else if (presetId == "speed" || presetId == "fast" || presetId == "veryfast") {
+	} else if (presetId == "speed") {
 		outLabel = tr(StrId::PresetSpeed);
+		outDetail = tr(StrId::PresetDescLowLatency);
+	} else if (presetId == "slow") {
+		outLabel = stripNvencPrefix(tr(StrId::PresetSlow));
+		outDetail = tr(StrId::PresetDescHighQuality);
+	} else if (presetId == "medium") {
+		outLabel = stripNvencPrefix(tr(StrId::PresetMedium));
+		outDetail = tr(StrId::PresetDescBalanced);
+	} else if (presetId == "fast") {
+		outLabel = stripNvencPrefix(tr(StrId::PresetFast));
+		outDetail = tr(StrId::PresetDescLowLatency);
+	} else if (presetId == "faster") {
+		outLabel = stripNvencPrefix(tr(StrId::PresetFaster));
+		outDetail = tr(StrId::PresetDescLowLatency);
+	} else if (presetId == "veryfast") {
+		outLabel = stripNvencPrefix(tr(StrId::PresetFastest));
 		outDetail = tr(StrId::PresetDescLowLatency);
 	}
 }

@@ -78,6 +78,7 @@ static inline int testSelectNfds(test_socket_t s)
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1217,6 +1218,17 @@ bool testLocaleParityAndCleanStrings()
 			CHECK(checkPlaceholders(enVal, val, "%1") && checkPlaceholders(enVal, val, "%2"),
 			      std::string("Placeholder mismatch in Sender locale ") + code + " idx=" + std::to_string(i));
 		}
+		// Verify Intel QuickSync presets produce 5 distinct localized labels with no duplicates
+		std::set<std::string> qsvLabels;
+		for (const char *pid : {"slow", "medium", "fast", "faster", "veryfast"}) {
+			std::string lbl, det;
+			moonlight_sender::localizePresetOption(pid, false, true, lbl, det);
+			CHECK(!lbl.empty() && !det.empty(),
+			      std::string("Empty QuickSync preset localization for ") + pid + " in " + code);
+			qsvLabels.insert(lbl);
+		}
+		CHECK(qsvLabels.size() == 5,
+		      std::string("Duplicate QuickSync preset labels in Sender locale ") + code);
 	}
 	// Verify vue_ptu alias "ua" maps to Ukrainian and "zh-Hans"/"zh-Hant" map to zh-CN/zh-TW
 	moonlight_sender::initSenderLanguage("ua");
@@ -1319,8 +1331,10 @@ bool testLinuxSecurityAndConfigInvariants()
 	fs::create_directories(fakeXdg / "sunshine", ec);
 	setenv("HOME", fakeHome.c_str(), 1);
 	setenv("XDG_CONFIG_HOME", fakeXdg.c_str(), 1);
+	setenv("MOONLIGHT_OBS_TEST_NO_SERVICE_RESTART", "1", 1);
 
 	auto restoreEnv = [&]() {
+		unsetenv("MOONLIGHT_OBS_TEST_NO_SERVICE_RESTART");
 		if (origHome)
 			setenv("HOME", savedHome.c_str(), 1);
 		else

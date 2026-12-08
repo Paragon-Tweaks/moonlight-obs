@@ -1294,9 +1294,6 @@ std::vector<EncoderPresetOption> SunshineApi::availablePresetsForGpu(const GpuIn
 		return {
 			{"auto", "Auto (Recommended - VA-API Hardware)",
 			 "Uses Linux VA-API hardware encoder for low-latency dual-PC streaming"},
-			{"quality", "Quality", "Highest visual fidelity on VA-API hardware encoder"},
-			{"balanced", "Balanced", "Balanced quality and speed for high-refresh streams"},
-			{"speed", "Speed (Lowest Latency)", "Fastest VA-API encode latency"},
 		};
 	}
 	return {
@@ -1311,7 +1308,7 @@ std::string SunshineApi::describeOptimalPreset(const GpuInfo &gpu, const std::st
 		return "NVENC P" + resolveNvidiaPresetNumber(presetId);
 	}
 	if (gpu.vendor == GpuVendor::Amd || gpu.vendor == GpuVendor::Intel) {
-		return "VA-API (" + resolveVaapiQuality(presetId) + ")";
+		return "VA-API";
 	}
 	return "Auto";
 }
@@ -1359,7 +1356,8 @@ bool SunshineApi::startOrRestartService(bool restartIfRunning, std::string &outE
 		return false;
 	}
 
-	// Ensure loopback-only Web UI policy exists before first launch so /welcome is never exposed on the LAN.
+	// Ensure loopback-only Web UI policy is written before first launch so Sunshine enforces
+	// loopback-only Web UI access once configured.
 	fs::path confDir = getSunshineConfigDir();
 	if (!confDir.empty()) {
 		fs::path confPath = confDir / "sunshine.conf";
@@ -1615,8 +1613,11 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 			outError = "Could not write " + confPath.string();
 			return false;
 		}
-		std::string svcErr;
-		startOrRestartService(true, svcErr);
+		const char *skipRestart = std::getenv("MOONLIGHT_OBS_TEST_NO_SERVICE_RESTART");
+		if (!skipRestart || skipRestart[0] != '1') {
+			std::string svcErr;
+			startOrRestartService(true, svcErr);
+		}
 	}
 
 	SenderSettings s = loadSettings();
@@ -1647,7 +1648,8 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 	fs::path statePath = confDir / "sunshine_state.json";
 	bool hadExistingState = fs::exists(statePath, ec) && fs::file_size(statePath, ec) > 20;
 
-	// Write origin_web_ui_allowed = pc and GPU tuning BEFORE starting Sunshine so /welcome is never exposed on LAN.
+	// Write origin_web_ui_allowed = pc and GPU tuning BEFORE starting Sunshine so loopback-only Web UI policy
+	// is active immediately once Sunshine is configured.
 	auto cfgMap = buildOptimalSunshineConfigMap(gpu, "auto");
 	if (!writeConfigMapToSunshineConf(confDir / "sunshine.conf", cfgMap, !hadExistingState)) {
 		outLog = "Could not write Sunshine configuration.";
