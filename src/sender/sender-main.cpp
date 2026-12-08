@@ -745,7 +745,9 @@ void runOptimizeAsync(const std::string &presetId, const std::string &statusText
 	std::thread([bridge, credsCopy, gpuCopy, presetId]() {
 		std::string summary, err;
 		bool ok = SunshineApi::applyOptimalSettings(credsCopy, gpuCopy, presetId, true, summary, err);
-		auto *res = new ActionMessage{ok, ok ? summary : err, ok, false};
+		std::string localizedSummary =
+			trFmt(StrId::MsgOptimizedSummary, gpuCopy.name, SunshineApi::describeOptimalPreset(gpuCopy, presetId));
+		auto *res = new ActionMessage{ok, ok ? localizedSummary : err, ok, false};
 		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
@@ -1100,9 +1102,9 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_adv.btnPreset = mkOwner(L"", IDC_ADV_COMBO_PRESET, 0, pad, g_app.sc(92), w, g_app.sc(36));
 
 		g_adv.btnCancel = mkOwner(trW(StrId::BtnCancel).c_str(), IDC_ADV_BTN_CANCEL, WS_GROUP,
-					  pad + w - g_app.sc(322), rc.bottom - g_app.sc(46), g_app.sc(104), g_app.sc(30));
+					  pad + w - g_app.sc(380), rc.bottom - g_app.sc(46), g_app.sc(104), g_app.sc(30));
 		g_adv.btnApply = mkOwner(trW(StrId::AdvBtnApply).c_str(), IDC_ADV_BTN_APPLY, 0,
-					 pad + w - g_app.sc(210), rc.bottom - g_app.sc(46), g_app.sc(210), g_app.sc(30));
+					 pad + w - g_app.sc(268), rc.bottom - g_app.sc(46), g_app.sc(268), g_app.sc(30));
 		return 0;
 	}
 
@@ -1247,6 +1249,11 @@ void showAdvancedDialog()
 
 	g_adv = AdvDialogState{};
 	g_adv.options = SunshineApi::availablePresetsForGpu(g_app.gpu);
+	const bool isNvidia = (g_app.gpu.vendor == GpuVendor::Nvidia);
+	const bool isKnownHw = (g_app.gpu.vendor != GpuVendor::Unknown);
+	for (auto &opt : g_adv.options) {
+		localizePresetOption(opt.id, isNvidia, isKnownHw, opt.label, opt.detail);
+	}
 	g_adv.selectedIndex = 0;
 	for (size_t i = 0; i < g_adv.options.size(); ++i) {
 		if (g_adv.options[i].id == g_app.settings.encoderPreset) {
@@ -1262,7 +1269,7 @@ void showAdvancedDialog()
 		g_adv.noteBody = trW(StrId::AdvNoteBodyOther);
 	}
 
-	int w = g_app.sc(560);
+	int w = g_app.sc(620);
 	int pad = g_app.sc(20);
 	int innerW = w - pad * 2;
 
@@ -2160,7 +2167,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		recreateFonts();
 
 		// Size window accurately to this monitor's DPI and clamp to work area
-		int winW = g_app.sc(624);
+		int winW = g_app.sc(736);
 		int winH = g_app.sc(618);
 		DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
 		RECT adj = {0, 0, winW, winH};

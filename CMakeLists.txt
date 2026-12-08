@@ -60,6 +60,7 @@ if(NOT WIN32)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
   find_package(CURL REQUIRED)
+  find_package(OpenSSL REQUIRED)
   find_package(Threads REQUIRED)
 endif()
 
@@ -299,6 +300,9 @@ if(MOONLIGHT_OBS_BUILD_TESTS)
   if(WIN32)
     target_compile_definitions(moonlight-obs-tests PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
+  elseif(UNIX AND NOT APPLE)
+    target_sources(moonlight-obs-tests PRIVATE src/sender/sunshine-api.hpp src/sender/sunshine-api-linux.cpp)
+    target_link_libraries(moonlight-obs-tests PRIVATE OpenSSL::Crypto)
   endif()
 endif()
 
@@ -380,7 +384,7 @@ elseif(UNIX AND NOT APPLE AND MOONLIGHT_OBS_BUILD_SENDER AND ENABLE_QT)
       MOONLIGHT_WITH_CURL=1
       MOONLIGHT_SENDER_VERSION="${CMAKE_PROJECT_VERSION}"
   )
-  target_link_libraries(moonlight-obs-sender PRIVATE Qt6::Core Qt6::Widgets CURL::libcurl Threads::Threads)
+  target_link_libraries(moonlight-obs-sender PRIVATE Qt6::Core Qt6::Widgets CURL::libcurl OpenSSL::Crypto Threads::Threads)
   set_target_properties(moonlight-obs-sender PROPERTIES AUTOMOC ON)
   install(TARGETS moonlight-obs-sender RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/moonlight-obs-sender.desktop")
@@ -392,7 +396,7 @@ elseif(UNIX AND NOT APPLE AND MOONLIGHT_OBS_BUILD_SENDER AND ENABLE_QT)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.png")
     install(
       FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.png"
-      DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256/apps"
+      DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512/apps"
       RENAME "moonlight-obs-sender.png"
     )
   endif()

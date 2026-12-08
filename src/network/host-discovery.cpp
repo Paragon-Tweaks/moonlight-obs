@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -338,6 +339,7 @@ void HostDiscovery::queryOnce()
 	// Collect replies for up to 750ms across all sockets
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
 	while (running_.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
+#ifdef _WIN32
 		fd_set readfs;
 		FD_ZERO(&readfs);
 		int maxFd = 0;
@@ -359,6 +361,22 @@ void HostDiscovery::queryOnce()
 				}
 			}
 		}
+#else
+		struct pollfd pfds[16] = {};
+		for (int i = 0; i < numSockets; ++i) {
+			pfds[i].fd = sockets[i];
+			pfds[i].events = POLLIN;
+		}
+		int rc = poll(pfds, static_cast<nfds_t>(numSockets), 100);
+		if (rc > 0) {
+			for (int i = 0; i < numSockets; ++i) {
+				if (pfds[i].revents & POLLIN) {
+					mdns_query_recv(sockets[i], buffer.data(), buffer.size(), mdnsQueryCallback,
+							&state, 0);
+				}
+			}
+		}
+#endif
 	}
 
 	for (int i = 0; i < numSockets; ++i) {

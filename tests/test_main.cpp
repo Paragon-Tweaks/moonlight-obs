@@ -10,6 +10,9 @@
 #include "network/nv-http.hpp"
 #include "network/nv-pairing.hpp"
 #include "sender/sender-i18n.hpp"
+#if defined(__linux__)
+#include "sender/sunshine-api.hpp"
+#endif
 #include "stream/codec-proxy.hpp"
 #include "stream/d3d11-zerocopy.hpp"
 #include "stream/moonlight-session.hpp"
@@ -48,6 +51,7 @@ static inline int testSelectNfds(test_socket_t)
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1181,22 +1185,37 @@ bool testConnectRefusedFastFail()
 
 bool testLocaleParityAndCleanStrings()
 {
-	// 1. Verify all 14 Sender languages resolve cleanly with zero empty entries and zero em/en dashes
+	// 1. Verify all 14 Sender languages via rawTr() (no English fallback!) + placeholder parity + zero em/en dashes
 	static const char *kSenderCodes[] = {
 		"en-US", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-BR", "pl-PL",
 		"ru-RU", "uk-UA", "tr-TR", "ja-JP", "ko-KR", "zh-CN", "zh-TW",
 	};
 	const std::string kEmDash = "\xE2\x80\x94";
 	const std::string kEnDash = "\xE2\x80\x93";
-	for (const char *code : kSenderCodes) {
+	auto checkPlaceholders = [](const std::string &en, const std::string &loc, const char *token) -> bool {
+		bool enHas = (en.find(token) != std::string::npos);
+		bool locHas = (loc.find(token) != std::string::npos);
+		return enHas == locHas;
+	};
+
+	const size_t senderStrCount = static_cast<size_t>(moonlight_sender::StrId::Count);
+	for (size_t li = 0; li < static_cast<size_t>(moonlight_sender::SenderLang::Count); ++li) {
+		auto lang = static_cast<moonlight_sender::SenderLang>(li);
+		const char *code = kSenderCodes[li];
 		moonlight_sender::initSenderLanguage(code);
 		CHECK(std::string(moonlight_sender::currentSenderLanguageCode()) == code,
 		      std::string("Sender language code mismatch for ") + code);
-		for (size_t i = 0; i < static_cast<size_t>(moonlight_sender::StrId::Count); ++i) {
-			std::string val = moonlight_sender::tr(static_cast<moonlight_sender::StrId>(i));
-			CHECK(!val.empty(), std::string("Empty Sender string idx=") + std::to_string(i) + " in " + code);
+		for (size_t i = 0; i < senderStrCount; ++i) {
+			auto id = static_cast<moonlight_sender::StrId>(i);
+			const char *raw = moonlight_sender::rawTr(lang, id);
+			CHECK(raw != nullptr && raw[0] != '\0',
+			      std::string("Missing raw Sender string idx=") + std::to_string(i) + " in " + code);
+			std::string val(raw);
+			std::string enVal(moonlight_sender::rawTr(moonlight_sender::SenderLang::En, id));
 			CHECK(val.find(kEmDash) == std::string::npos && val.find(kEnDash) == std::string::npos,
 			      std::string("Em/en dash found in Sender locale ") + code);
+			CHECK(checkPlaceholders(enVal, val, "%1") && checkPlaceholders(enVal, val, "%2"),
+			      std::string("Placeholder mismatch in Sender locale ") + code + " idx=" + std::to_string(i));
 		}
 	}
 	// Verify vue_ptu alias "ua" maps to Ukrainian and "zh-Hans"/"zh-Hant" map to zh-CN/zh-TW
@@ -1209,10 +1228,10 @@ bool testLocaleParityAndCleanStrings()
 	moonlight_sender::initSenderLanguage("en");
 
 #ifdef MOONLIGHT_OBS_SOURCE_DIR
-	// 2. Verify all 14 OBS plugin data/locale/*.ini files exist, match 100% of en-US keys, and have zero em/en dashes
+	// 2. Verify all 14 OBS plugin data/locale/*.ini files exist, match 100% of en-US keys + placeholders, and zero em/en dashes
 	std::filesystem::path localeDir = std::filesystem::path(MOONLIGHT_OBS_SOURCE_DIR) / "data" / "locale";
-	auto parseIniKeys = [&](const std::filesystem::path &p, std::vector<std::string> &outKeys,
-				std::string &outErr) -> bool {
+	auto parseIniMap = [&](const std::filesystem::path &p, std::map<std::string, std::string> &outMap,
+			       std::string &outErr) -> bool {
 		std::ifstream in(p, std::ios::binary);
 		if (!in.is_open()) {
 			outErr = "Failed to open " + p.string();
@@ -1235,30 +1254,155 @@ bool testLocaleParityAndCleanStrings()
 				outErr = "Malformed INI line in " + p.filename().string() + ": " + line;
 				return false;
 			}
-			outKeys.push_back(line.substr(0, eq));
+			outMap[line.substr(0, eq)] = line.substr(eq + 1);
 		}
-		std::sort(outKeys.begin(), outKeys.end());
 		return true;
 	};
 
-	std::vector<std::string> enKeys;
+	std::map<std::string, std::string> enMap;
 	std::string err;
-	CHECK(parseIniKeys(localeDir / "en-US.ini", enKeys, err), err);
-	CHECK(enKeys.size() >= 120, "Expected at least 120 keys in en-US.ini, got " + std::to_string(enKeys.size()));
+	CHECK(parseIniMap(localeDir / "en-US.ini", enMap, err), err);
+	CHECK(enMap.size() >= 120, "Expected at least 120 keys in en-US.ini, got " + std::to_string(enMap.size()));
 
 	for (const char *code : kSenderCodes) {
-		std::vector<std::string> keys;
+		std::map<std::string, std::string> locMap;
 		std::filesystem::path f = localeDir / (std::string(code) + ".ini");
-		CHECK(parseIniKeys(f, keys, err), err);
-		CHECK(keys == enKeys, std::string("Locale key parity mismatch in ") + f.filename().string() +
-					      " (expected " + std::to_string(enKeys.size()) + ", got " +
-					      std::to_string(keys.size()) + ")");
+		CHECK(parseIniMap(f, locMap, err), err);
+		CHECK(locMap.size() == enMap.size(),
+		      std::string("Locale key count mismatch in ") + f.filename().string() + " (expected " +
+			      std::to_string(enMap.size()) + ", got " + std::to_string(locMap.size()) + ")");
+		for (const auto &kv : enMap) {
+			auto it = locMap.find(kv.first);
+			CHECK(it != locMap.end() && !it->second.empty(),
+			      std::string("Missing/empty key '") + kv.first + "' in " + f.filename().string());
+			for (const char *tok : {"%1", "%2", "%s", "{0}", "{1}"}) {
+				CHECK(checkPlaceholders(kv.second, it->second, tok),
+				      std::string("Placeholder '") + tok + "' mismatch for key '" + kv.first + "' in " +
+					      f.filename().string());
+			}
+		}
 	}
-	std::cout << "[PASS] testLocaleParityAndCleanStrings (14 OBS locales x " << enKeys.size()
-		  << " keys + 14 Sender locales)" << std::endl;
+	std::cout << "[PASS] testLocaleParityAndCleanStrings (14 OBS locales x " << enMap.size()
+		  << " keys + 14 Sender locales x " << senderStrCount << " raw keys + placeholder parity)" << std::endl;
 #endif
 	return true;
 }
+
+#if defined(__linux__)
+bool testLinuxSecurityAndConfigInvariants()
+{
+	namespace fs = std::filesystem;
+	fs::path tmpRoot = fs::temp_directory_path() / ("moonlight-obs-sec-test-" + std::to_string(getpid()));
+	std::error_code ec;
+	fs::remove_all(tmpRoot, ec);
+	fs::create_directories(tmpRoot, ec);
+
+	// 1. Verify PluginConfig writes 0700 dir and 0600 file on POSIX (M2)
+	fs::path cfgDir = tmpRoot / "obs-plugin-cfg";
+	fs::path cfgFile = cfgDir / "config.json";
+	CHECK(PluginConfig::instance().loadFromFile(cfgFile.string()), "loadFromFile failed");
+	CHECK(PluginConfig::instance().save(), "PluginConfig::save failed");
+	struct stat dirSt = {};
+	struct stat fileSt = {};
+	CHECK(stat(cfgDir.c_str(), &dirSt) == 0 && (dirSt.st_mode & 0777) == 0700,
+	      "PluginConfig dir must be mode 0700");
+	CHECK(stat(cfgFile.c_str(), &fileSt) == 0 && (fileSt.st_mode & 0777) == 0600,
+	      "PluginConfig config.json (containing clientKeyPem) must be mode 0600");
+
+	// 2. Verify Linux Sender credential/settings permissions & sunshine.conf key preservation
+	const char *origHome = std::getenv("HOME");
+	const char *origXdg = std::getenv("XDG_CONFIG_HOME");
+	std::string savedHome = origHome ? origHome : "";
+	std::string savedXdg = origXdg ? origXdg : "";
+	fs::path fakeHome = tmpRoot / "home";
+	fs::path fakeXdg = fakeHome / ".config";
+	fs::create_directories(fakeXdg / "sunshine", ec);
+	setenv("HOME", fakeHome.c_str(), 1);
+	setenv("XDG_CONFIG_HOME", fakeXdg.c_str(), 1);
+
+	auto restoreEnv = [&]() {
+		if (origHome)
+			setenv("HOME", savedHome.c_str(), 1);
+		else
+			unsetenv("HOME");
+		if (origXdg)
+			setenv("XDG_CONFIG_HOME", savedXdg.c_str(), 1);
+		else
+			unsetenv("XDG_CONFIG_HOME");
+		fs::remove_all(tmpRoot, ec);
+	};
+
+	moonlight_sender::SunshineCredentials creds{"moonlight", "SecretTestPass123!"};
+	std::string err;
+	if (!moonlight_sender::SunshineApi::saveCredentials(creds, false, err)) {
+		restoreEnv();
+		CHECK(false, "saveCredentials failed: " + err);
+	}
+	fs::path credsFile = fakeXdg / "moonlight-obs" / "sender-creds.json";
+	struct stat cDirSt = {}, cFileSt = {};
+	bool permsOk = (stat((fakeXdg / "moonlight-obs").c_str(), &cDirSt) == 0 && (cDirSt.st_mode & 0777) == 0700 &&
+			stat(credsFile.c_str(), &cFileSt) == 0 && (cFileSt.st_mode & 0777) == 0600);
+	if (!permsOk) {
+		restoreEnv();
+		CHECK(false, "Sender creds dir/file must be 0700/0600");
+	}
+
+	// Pre-populate sunshine.conf with custom user keys and confirm applyOptimalSettings preserves them (H2)
+	fs::path sunConf = fakeXdg / "sunshine" / "sunshine.conf";
+	{
+		std::ofstream out(sunConf);
+		out << "sunshine_name = MyCustomGamingRig\nmin_log_level = 1\nchannels = 2\n";
+	}
+	moonlight_sender::GpuInfo fakeGpu;
+	fakeGpu.vendor = moonlight_sender::GpuVendor::Unknown;
+	fakeGpu.name = "Test GPU";
+	fakeGpu.fingerprint = "0000:0000:TestGPU";
+	std::string summary;
+	bool optOk = moonlight_sender::SunshineApi::applyOptimalSettings(creds, fakeGpu, "auto", false, summary, err);
+	std::ifstream confIn(sunConf);
+	std::string confText((std::istreambuf_iterator<char>(confIn)), std::istreambuf_iterator<char>());
+	if (!optOk || confText.find("sunshine_name = MyCustomGamingRig") == std::string::npos ||
+	    confText.find("min_log_level = 1") == std::string::npos ||
+	    confText.find("channels = 2") == std::string::npos ||
+	    confText.find("origin_web_ui_allowed = pc") == std::string::npos ||
+	    confText.find("origin_pin_allowed") != std::string::npos) {
+		restoreEnv();
+		CHECK(false, "sunshine.conf did not preserve user keys or set origin_web_ui_allowed=pc:\n" + confText);
+	}
+
+	// 3. Verify loopback listener check rejects a non-Sunshine TCP listener bound by this test process (H1)
+	test_socket_t rogue = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	sockaddr_in sin = {};
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sin.sin_port = 0;
+	test_socklen_t slen = sizeof(sin);
+	bool rogueBound = (rogue != kTestInvalidSocket &&
+			   bind(rogue, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) == 0 &&
+			   listen(rogue, 2) == 0 &&
+			   getsockname(rogue, reinterpret_cast<sockaddr *>(&sin), &slen) == 0);
+	uint16_t roguePort = ntohs(sin.sin_port);
+	auto pollRes = moonlight_sender::SunshineApi::pollStatus(creds, roguePort);
+	testCloseSocket(rogue);
+	if (!rogueBound || pollRes.reachable || pollRes.errorMessage.find("Another program") == std::string::npos) {
+		restoreEnv();
+		CHECK(false, "Expected pollStatus to reject rogue non-Sunshine listener, got err=" +
+				     pollRes.errorMessage);
+	}
+
+	// 4. Verify autostart .desktop entry creation and cleanup
+	bool autoOk = moonlight_sender::SunshineApi::setAutoTuneStartupEntry(true);
+	fs::path desktopPath = fakeXdg / "autostart" / "moonlight-obs-autotune.desktop";
+	bool autoExists = fs::exists(desktopPath, ec);
+	moonlight_sender::SunshineApi::setAutoTuneStartupEntry(false);
+	restoreEnv();
+	CHECK(autoOk && autoExists, "setAutoTuneStartupEntry(true) failed");
+
+	std::cout << "[PASS] testLinuxSecurityAndConfigInvariants (0600/0700 perms + conf merge + rogue listener block)"
+		  << std::endl;
+	return true;
+}
+#endif
 
 } // namespace
 
@@ -1321,6 +1465,9 @@ int main()
 	ok = ok && testGpuDecodeCaps();
 	ok = ok && testConnectRefusedFastFail();
 	ok = ok && testLocaleParityAndCleanStrings();
+#if defined(__linux__)
+	ok = ok && testLinuxSecurityAndConfigInvariants();
+#endif
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
 		return 1;

@@ -22,7 +22,11 @@
 #endif
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 #endif
 
 namespace fs = std::filesystem;
@@ -190,6 +194,58 @@ bool PluginConfig::saveLocked() const
 	}
 	root["hosts"] = std::move(hostsArr);
 
+	std::string payload = root.dump(2);
+
+#ifndef _WIN32
+	if (p.has_parent_path()) {
+		struct stat dirSt = {};
+		if (lstat(p.parent_path().c_str(), &dirSt) != 0 || !S_ISDIR(dirSt.st_mode) || S_ISLNK(dirSt.st_mode)) {
+			return false;
+		}
+		chmod(p.parent_path().c_str(), 0700);
+	}
+	struct stat targetSt = {};
+	if (lstat(p.c_str(), &targetSt) == 0 && S_ISLNK(targetSt.st_mode)) {
+		return false;
+	}
+	std::string tmpl = p.string() + ".tmp.XXXXXX";
+	std::vector<char> tmplBuf(tmpl.begin(), tmpl.end());
+	tmplBuf.push_back('\0');
+	int fd = mkstemp(tmplBuf.data());
+	if (fd < 0) {
+		return false;
+	}
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	fchmod(fd, 0600);
+	size_t off = 0;
+	bool writeOk = true;
+	while (off < payload.size()) {
+		ssize_t w = write(fd, payload.data() + off, payload.size() - off);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
+		if (w <= 0) {
+			writeOk = false;
+			break;
+		}
+		off += static_cast<size_t>(w);
+	}
+	fsync(fd);
+	close(fd);
+	if (!writeOk) {
+		unlink(tmplBuf.data());
+		return false;
+	}
+	if (lstat(p.c_str(), &targetSt) == 0 && S_ISLNK(targetSt.st_mode)) {
+		unlink(tmplBuf.data());
+		return false;
+	}
+	if (rename(tmplBuf.data(), p.c_str()) != 0) {
+		unlink(tmplBuf.data());
+		return false;
+	}
+	return true;
+#else
 	fs::path tmpPath = p;
 	tmpPath += ".tmp";
 
@@ -198,7 +254,7 @@ bool PluginConfig::saveLocked() const
 		if (!out.is_open()) {
 			return false;
 		}
-		out << root.dump(2);
+		out << payload;
 		out.flush();
 		if (!out.good()) {
 			return false;
@@ -216,6 +272,7 @@ bool PluginConfig::saveLocked() const
 		}
 	}
 	return true;
+#endif
 }
 
 std::string PluginConfig::configPath() const

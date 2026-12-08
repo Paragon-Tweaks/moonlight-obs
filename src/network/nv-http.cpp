@@ -54,7 +54,7 @@ static inline bool isWouldBlock(int err)
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using socket_t = int;
@@ -131,16 +131,11 @@ int waitSocketReady(socket_t sock, bool forWrite, int remainingMs, const std::at
 			sliceMs = std::min(sliceMs, left);
 		}
 
+#ifdef _WIN32
 		timeval tv;
 		tv.tv_sec = sliceMs / 1000;
 		tv.tv_usec = (sliceMs % 1000) * 1000;
 
-		int nfds =
-#ifdef _WIN32
-			0;
-#else
-			sock + 1;
-#endif
 		int rc = 0;
 		if (forConnect) {
 			// On Windows Winsock2, failed non-blocking connect() (e.g. WSAECONNREFUSED) is signaled
@@ -152,13 +147,19 @@ int waitSocketReady(socket_t sock, bool forWrite, int remainingMs, const std::at
 			FD_ZERO(&exceptFds);
 			FD_SET(sock, &writeFds);
 			FD_SET(sock, &exceptFds);
-			rc = select(nfds, nullptr, &writeFds, &exceptFds, &tv);
+			rc = select(0, nullptr, &writeFds, &exceptFds, &tv);
 		} else {
 			fd_set fds;
 			FD_ZERO(&fds);
 			FD_SET(sock, &fds);
-			rc = select(nfds, forWrite ? nullptr : &fds, forWrite ? &fds : nullptr, nullptr, &tv);
+			rc = select(0, forWrite ? nullptr : &fds, forWrite ? &fds : nullptr, nullptr, &tv);
 		}
+#else
+		struct pollfd pfd = {};
+		pfd.fd = sock;
+		pfd.events = (forWrite || forConnect) ? POLLOUT : POLLIN;
+		int rc = poll(&pfd, 1, sliceMs);
+#endif
 		if (rc > 0) {
 			return 1;
 		}

@@ -1036,7 +1036,7 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 	cfg["mouse"] = "disabled";
 	cfg["upnp"] = "disabled";
 	cfg["system_tray"] = "disabled";
-	cfg["origin_pin_allowed"] = "pc"; // Lock down PIN UI to loopback even on upgraded older Sunshine installs
+	cfg["origin_web_ui_allowed"] = "pc"; // Lock down Web/PIN UI to loopback even on upgraded older Sunshine installs
 	cfg["fec_percentage"] = "20";
 	cfg["av1_mode"] = "0";
 	cfg["hevc_mode"] = "0";

@@ -789,7 +789,11 @@ public:
 		cfg.bitrateKbps = std::clamp(mbps, 5, 500) * 1000;
 
 		cfg.codec = static_cast<CodecPreference>(obs_data_get_int(settings, kPropCodec));
+#ifdef _WIN32
 		cfg.enableHdr = obs_data_get_bool(settings, kPropHdr);
+#else
+		cfg.enableHdr = false;
+#endif
 		cfg.enableYuv444 = obs_data_get_bool(settings, kPropYuv444);
 		cfg.fullColorRange = (obs_data_get_int(settings, kPropColorRange) == 1);
 		cfg.preferHardwareDecode = obs_data_get_bool(settings, kPropHwDecode);
@@ -1882,7 +1886,9 @@ obs_properties_t *moonlight_source_properties(void *data)
 	}
 	obs_property_list_add_int(codecProp, obs_module_text("Prop.CodecH264"), static_cast<int>(CodecPreference::H264));
 
+#ifdef _WIN32
 	obs_properties_add_bool(vidGroup, kPropHdr, obs_module_text("Prop.Hdr"));
+#endif
 	obs_properties_add_bool(vidGroup, kPropYuv444, obs_module_text("Prop.Yuv444"));
 
 	obs_property_t *rangeProp =

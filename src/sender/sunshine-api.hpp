@@ -74,6 +74,7 @@ struct SenderSettings {
 struct ApiPollResult {
 	bool reachable = false;
 	bool authRequired = false;
+	bool needsInitialSetup = false;
 	std::string errorMessage;
 	std::vector<PendingPairing> pendingPairings;
 	std::vector<PairedClient> pairedClients;

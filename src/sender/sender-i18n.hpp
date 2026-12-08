@@ -137,6 +137,28 @@ enum class StrId {
 	MsgUpdateAvailShort,
 	MsgUpToDate,
 	MsgUpdateFailed,
+	SvcConfiguring,
+	BtnYes,
+	BtnNo,
+	MsgOptimizedSummary,
+	PresetAutoRecommended,
+	PresetAutoGeneric,
+	PresetSlowest,
+	PresetSlower,
+	PresetSlow,
+	PresetMedium,
+	PresetFast,
+	PresetFaster,
+	PresetFastest,
+	PresetQuality,
+	PresetBalanced,
+	PresetSpeed,
+	PresetDescAutoNvenc,
+	PresetDescAutoHw,
+	PresetDescAutoGeneric,
+	PresetDescHighQuality,
+	PresetDescBalanced,
+	PresetDescLowLatency,
 	Count
 };
 
@@ -145,11 +167,18 @@ void initSenderLanguage(const std::string &overrideCode = {});
 SenderLang currentSenderLanguage();
 const char *currentSenderLanguageCode();
 
+// Returns raw table pointer for a specific language (nullptr if slot is empty; used by parity tests).
+const char *rawTr(SenderLang lang, StrId id);
+
 // Returns localized UTF-8 string (always non-null; falls back to English if missing).
 const char *tr(StrId id);
 
 // Replaces %1 and optionally %2 in the localized template string.
 std::string trFmt(StrId id, const std::string &arg1);
 std::string trFmt(StrId id, const std::string &arg1, const std::string &arg2);
+
+// Localizes a Sunshine encoder preset option label & detail for the active Sender language.
+void localizePresetOption(const std::string &presetId, bool isNvidia, bool isKnownHw, std::string &outLabel,
+			  std::string &outDetail);
 
 } // namespace moonlight_sender

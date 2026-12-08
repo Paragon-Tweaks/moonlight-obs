@@ -19,8 +19,10 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
@@ -29,10 +31,10 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QPen>
-#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QShowEvent>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTimer>
@@ -47,6 +49,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,6 +84,17 @@ QString qTrFmt(StrId id, const std::string &a1)
 QString qTrFmt(StrId id, const std::string &a1, const std::string &a2)
 {
 	return QString::fromUtf8(trFmt(id, a1, a2).c_str());
+}
+
+bool askYesNo(QWidget *parent, QMessageBox::Icon icon, const QString &title, const QString &text,
+	      bool defaultYes = false)
+{
+	QMessageBox box(icon, title, text, QMessageBox::NoButton, parent);
+	QPushButton *yesBtn = box.addButton(qTrBtn(StrId::BtnYes), QMessageBox::YesRole);
+	QPushButton *noBtn = box.addButton(qTrBtn(StrId::BtnNo), QMessageBox::NoRole);
+	box.setDefaultButton(defaultYes ? yesBtn : noBtn);
+	box.exec();
+	return box.clickedButton() == yesBtn;
 }
 
 const char *kDarkStyleSheet = R"(
@@ -270,8 +284,12 @@ public:
 		root->addWidget(presetLbl);
 
 		combo_ = new QComboBox(this);
+		const bool isNvidia = (gpu.vendor == GpuVendor::Nvidia);
+		const bool isKnownHw = (gpu.vendor != GpuVendor::Unknown);
 		int selectedIdx = 0;
 		for (size_t i = 0; i < options_.size(); ++i) {
+			localizePresetOption(options_[i].id, isNvidia, isKnownHw, options_[i].label,
+					     options_[i].detail);
 			combo_->addItem(QString::fromUtf8(options_[i].label.c_str()));
 			if (options_[i].id == currentPreset) {
 				selectedIdx = static_cast<int>(i);
@@ -343,6 +361,8 @@ private:
 struct SharedState {
 	std::mutex mutex;
 	SunshineCredentials creds;
+	std::atomic<bool> alive{true};
+	std::atomic<bool> windowVisible{true};
 };
 
 class SenderWindow : public QWidget {
@@ -365,14 +385,95 @@ public:
 
 	~SenderWindow() override
 	{
+		shared_->alive.store(false);
 		stopPolling_.store(true);
 		pollCv_.notify_all();
 		if (pollThread_.joinable()) {
 			pollThread_.join();
 		}
+		joinAllWorkers();
+	}
+
+protected:
+	void showEvent(QShowEvent *ev) override
+	{
+		QWidget::showEvent(ev);
+		shared_->windowVisible.store(!isMinimized());
+	}
+
+	void hideEvent(QHideEvent *ev) override
+	{
+		QWidget::hideEvent(ev);
+		shared_->windowVisible.store(false);
+	}
+
+	void changeEvent(QEvent *ev) override
+	{
+		QWidget::changeEvent(ev);
+		if (ev && ev->type() == QEvent::WindowStateChange) {
+			shared_->windowVisible.store(isVisible() && !isMinimized());
+		}
 	}
 
 private:
+	struct TrackedWorker {
+		std::thread thread;
+		std::shared_ptr<std::atomic<bool>> done;
+	};
+
+	void reapFinishedWorkers()
+	{
+		auto it = workers_.begin();
+		while (it != workers_.end()) {
+			if (it->done->load(std::memory_order_acquire)) {
+				if (it->thread.joinable()) {
+					it->thread.join();
+				}
+				it = workers_.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+
+	void joinAllWorkers()
+	{
+		for (auto &w : workers_) {
+			if (w.thread.joinable()) {
+				w.thread.join();
+			}
+		}
+		workers_.clear();
+	}
+
+	template <typename Fn> void launchWorker(Fn &&fn)
+	{
+		reapFinishedWorkers();
+		auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+		TrackedWorker tw;
+		tw.done = doneFlag;
+		tw.thread = std::thread([fn = std::forward<Fn>(fn), doneFlag]() mutable {
+			fn();
+			doneFlag->store(true, std::memory_order_release);
+		});
+		workers_.push_back(std::move(tw));
+	}
+
+	template <typename Fn> void postToGui(Fn &&fn)
+	{
+		auto shared = shared_;
+		if (!shared->alive.load(std::memory_order_acquire)) {
+			return;
+		}
+		QMetaObject::invokeMethod(
+			this,
+			[shared, fn = std::forward<Fn>(fn)]() mutable {
+				if (shared->alive.load(std::memory_order_acquire)) {
+					fn();
+				}
+			},
+			Qt::QueuedConnection);
+	}
 	enum PageIndex {
 		PageChecking = 0,
 		PageWaiting,
@@ -734,9 +835,8 @@ private:
 
 	void startPollThread()
 	{
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
-		pollThread_ = std::thread([this, guard, shared]() {
+		pollThread_ = std::thread([this, shared]() {
 			SunshineCredentials lastRejectedDiskCreds;
 			while (!stopPolling_.load()) {
 				SunshineCredentials credsCopy;
@@ -776,24 +876,51 @@ private:
 				bool pending = !poll.pendingPairings.empty();
 				bool authReq = poll.authRequired;
 
-				if (!stopPolling_.load() && guard) {
-					QMetaObject::invokeMethod(
-						guard.data(),
-						[guard, svc, poll = std::move(poll), ip = std::move(ip), isWifi]() mutable {
-							if (guard) {
-								guard->onPollResult(svc, std::move(poll), std::move(ip), isWifi);
-							}
-						},
-						Qt::QueuedConnection);
+				if (!stopPolling_.load() && shared->alive.load(std::memory_order_acquire)) {
+					postToGui([this, svc, poll = std::move(poll), ip = std::move(ip),
+						   isWifi]() mutable {
+						onPollResult(svc, std::move(poll), std::move(ip), isWifi);
+					});
 				}
 
-				bool visible = guard && guard->isVisible() && !guard->isMinimized();
+				bool visible = shared->windowVisible.load(std::memory_order_relaxed);
 				int intervalMs = (visible || pending || authReq) ? 1500 : 4000;
 				std::unique_lock<std::mutex> lk(pollCvMutex_);
 				pollCv_.wait_for(lk, std::chrono::milliseconds(intervalMs),
 						 [this]() { return stopPolling_.load() || pollNowRequested_; });
 				pollNowRequested_ = false;
 			}
+		});
+	}
+
+	void runInitialSetupAsync()
+	{
+		if (busyAction_)
+			return;
+		busyAction_ = true;
+		setFeedback(qTr(StrId::SvcConfiguring), false, false, false);
+		updateButtons();
+
+		auto shared = shared_;
+		launchWorker([this, shared]() {
+			std::string log;
+			bool ok = SunshineApi::setupSunshineForDualPc(log);
+			if (ok) {
+				SunshineCredentials reloaded;
+				if (SunshineApi::loadCredentials(reloaded)) {
+					std::lock_guard<std::mutex> lk(shared->mutex);
+					shared->creds = reloaded;
+				}
+			}
+			postToGui([this, ok, log]() {
+				busyAction_ = false;
+				if (ok) {
+					settings_ = SunshineApi::loadSettings();
+				}
+				setFeedback(ok ? qTr(StrId::SvcReady) : QString::fromUtf8(log.c_str()), !ok, ok);
+				applyVisualState();
+				triggerImmediatePoll();
+			});
 		});
 	}
 
@@ -805,8 +932,18 @@ private:
 		lanIp_ = std::move(ip);
 		gpu_.primaryIsWifi = isWifi;
 
+		// If Sunshine is running unclaimed (HTTP 307 -> /welcome), claim it over pinned loopback HTTPS
+		// automatically instead of ever reporting a false "Sunshine Ready".
+		if (lastPoll_.needsInitialSetup && !autoSetupAttemptedThisRun_ && !busyAction_) {
+			autoSetupAttemptedThisRun_ = true;
+			applyVisualState();
+			runInitialSetupAsync();
+			return;
+		}
+
 		if (settings_.autoOptimize && !autoOptimizedThisRun_ && !busyAction_ && lastPoll_.reachable &&
-		    !lastPoll_.authRequired && settings_.lastOptimizedGpuFingerprint != gpu_.fingerprint) {
+		    !lastPoll_.authRequired && !lastPoll_.needsInitialSetup &&
+		    settings_.lastOptimizedGpuFingerprint != gpu_.fingerprint) {
 			autoOptimizedThisRun_ = true;
 			runOptimizeAsync(settings_.encoderPreset, trFmt(StrId::MsgNewGpuOpt, gpu_.name));
 			return;
@@ -858,7 +995,11 @@ private:
 		PageIndex page = PageChecking;
 
 		if (hasPolled_) {
-			if (lastPoll_.reachable && !lastPoll_.authRequired) {
+			if (lastPoll_.needsInitialSetup) {
+				dotColor = "#eb9e34";
+				svcTxt = qTr(StrId::SvcConfiguring);
+				page = PageChecking;
+			} else if (lastPoll_.reachable && !lastPoll_.authRequired) {
 				dotColor = "#4ab274";
 				svcTxt = qTr(StrId::SvcReady);
 				page = lastPoll_.pendingPairings.empty() ? PageWaiting : PagePin;
@@ -979,31 +1120,23 @@ private:
 	{
 		if (busyAction_)
 			return;
+		autoSetupAttemptedThisRun_ = false;
 		busyAction_ = true;
 		setFeedback(qTr(StrId::MsgRestartingSvc), false, false, false);
 		updateButtons();
-		QPointer<SenderWindow> guard(this);
-		std::thread([guard]() {
+		launchWorker([this]() {
 			std::string err;
 			bool ok = SunshineApi::startOrRestartService(true, err);
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, err]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						guard->setFeedback(
-							ok ? qTr(StrId::MsgSvcRunning)
-							   : (err.empty() ? qTr(StrId::MsgSvcStartFailed)
-									  : QString::fromUtf8(err.c_str())),
-							!ok, ok);
-						guard->updateButtons();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, ok, err]() {
+				busyAction_ = false;
+				setFeedback(ok ? qTr(StrId::MsgSvcRunning)
+					       : (err.empty() ? qTr(StrId::MsgSvcStartFailed)
+							      : QString::fromUtf8(err.c_str())),
+					    !ok, ok);
+				updateButtons();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void runOptimizeAsync(const std::string &presetId, const std::string &statusText)
@@ -1014,10 +1147,9 @@ private:
 		setFeedback(QString::fromUtf8(statusText.c_str()), false, false, false);
 		updateButtons();
 
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
 		GpuInfo gpuCopy = gpu_;
-		std::thread([guard, shared, gpuCopy, presetId]() {
+		launchWorker([this, shared, gpuCopy, presetId]() {
 			SunshineCredentials creds;
 			{
 				std::lock_guard<std::mutex> lk(shared->mutex);
@@ -1025,23 +1157,19 @@ private:
 			}
 			std::string summary, err;
 			bool ok = SunshineApi::applyOptimalSettings(creds, gpuCopy, presetId, true, summary, err);
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, msg = ok ? summary : err]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						if (ok) {
-							guard->settings_ = SunshineApi::loadSettings();
-						}
-						guard->setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
-						guard->applyVisualState();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			std::string localizedSummary =
+				trFmt(StrId::MsgOptimizedSummary, gpuCopy.name,
+				      SunshineApi::describeOptimalPreset(gpuCopy, presetId));
+			postToGui([this, ok, msg = ok ? localizedSummary : err]() {
+				busyAction_ = false;
+				if (ok) {
+					settings_ = SunshineApi::loadSettings();
+				}
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				applyVisualState();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void onAdvancedClicked()
@@ -1074,12 +1202,11 @@ private:
 		setFeedback(qTr(StrId::MsgPairing), false, false, false);
 		updateButtons();
 
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
 		std::string activeId = activePairingId_;
 		std::string activeAddr = activePairingAddress_;
 
-		std::thread([guard, shared, activeId, activeAddr, pin, devName]() {
+		launchWorker([this, shared, activeId, activeAddr, pin, devName]() {
 			SunshineCredentials creds;
 			{
 				std::lock_guard<std::mutex> lk(shared->mutex);
@@ -1134,23 +1261,16 @@ private:
 				}
 			}
 
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, msg]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						if (ok) {
-							guard->editPin_->clear();
-						}
-						guard->setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
-						guard->updateButtons();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, ok, msg]() {
+				busyAction_ = false;
+				if (ok) {
+					editPin_->clear();
+				}
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				updateButtons();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void onCancelPairingClicked()
@@ -1161,11 +1281,10 @@ private:
 		setFeedback(qTr(StrId::MsgCancellingPair), false, false, false);
 		updateButtons();
 
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
 		std::string activeId = activePairingId_;
 		std::string activeAddr = activePairingAddress_;
-		std::thread([guard, shared, activeId, activeAddr]() {
+		launchWorker([this, shared, activeId, activeAddr]() {
 			SunshineCredentials creds;
 			{
 				std::lock_guard<std::mutex> lk(shared->mutex);
@@ -1187,20 +1306,13 @@ private:
 					}
 				}
 			}
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgPairCancelled)) : err]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						guard->setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
-						guard->updateButtons();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgPairCancelled)) : err]() {
+				busyAction_ = false;
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				updateButtons();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void onLoginClicked()
@@ -1218,9 +1330,8 @@ private:
 		setFeedback(qTr(StrId::MsgCheckingLogin), false, false, false);
 		updateButtons();
 
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
-		std::thread([guard, shared, creds]() {
+		launchWorker([this, shared, creds]() {
 			std::string err;
 			bool ok = SunshineApi::testCredentials(creds, err);
 			if (ok) {
@@ -1229,40 +1340,32 @@ private:
 				std::lock_guard<std::mutex> lk(shared->mutex);
 				shared->creds = creds;
 			}
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgSignedIn)) : err]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						if (ok) {
-							guard->editPass_->clear();
-						}
-						guard->setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
-						guard->updateButtons();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgSignedIn)) : err]() {
+				busyAction_ = false;
+				if (ok) {
+					editPass_->clear();
+				}
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				updateButtons();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void onResetLoginClicked()
 	{
 		if (busyAction_)
 			return;
-		if (QMessageBox::warning(this, qTr(StrId::MsgResetTitle), qTr(StrId::MsgResetConfirm),
-					 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+		if (!askYesNo(this, QMessageBox::Warning, qTr(StrId::MsgResetTitle), qTr(StrId::MsgResetConfirm),
+			      false)) {
 			return;
 		}
 		busyAction_ = true;
 		setFeedback(qTr(StrId::MsgResetting), false, false, false);
 		updateButtons();
 
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
-		std::thread([guard, shared]() {
+		launchWorker([this, shared]() {
 			std::string log;
 			bool ok = SunshineApi::resetSunshineLoginAndConfig(log);
 			if (ok) {
@@ -1272,29 +1375,21 @@ private:
 					shared->creds = reloaded;
 				}
 			}
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, log]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						if (ok) {
-							guard->editUser_->clear();
-							guard->editPass_->clear();
-							guard->settings_ = SunshineApi::loadSettings();
-						}
-						guard->setFeedback(
-							ok ? qTr(StrId::MsgResetDone)
-							   : (log.empty() ? qTr(StrId::MsgResetFailed)
-									  : QString::fromUtf8(log.c_str())),
-							!ok, ok);
-						guard->applyVisualState();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, ok, log]() {
+				busyAction_ = false;
+				if (ok) {
+					editUser_->clear();
+					editPass_->clear();
+					settings_ = SunshineApi::loadSettings();
+				}
+				setFeedback(ok ? qTr(StrId::MsgResetDone)
+					       : (log.empty() ? qTr(StrId::MsgResetFailed)
+							      : QString::fromUtf8(log.c_str())),
+					    !ok, ok);
+				applyVisualState();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void onUnpairClicked()
@@ -1308,8 +1403,8 @@ private:
 		}
 		std::string uuid = cachedClientUuids_[static_cast<size_t>(sel)];
 		std::string name = cachedClientLabels_[static_cast<size_t>(sel)];
-		if (QMessageBox::question(this, qTr(StrId::MsgUnpairTitle), qTrFmt(StrId::MsgUnpairConfirm, name),
-					  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+		if (!askYesNo(this, QMessageBox::Question, qTr(StrId::MsgUnpairTitle),
+			      qTrFmt(StrId::MsgUnpairConfirm, name), false)) {
 			return;
 		}
 
@@ -1317,9 +1412,8 @@ private:
 		setFeedback(qTrFmt(StrId::MsgUnpairing, name), false, false, false);
 		updateButtons();
 
-		QPointer<SenderWindow> guard(this);
 		auto shared = shared_;
-		std::thread([guard, shared, uuid]() {
+		launchWorker([this, shared, uuid]() {
 			SunshineCredentials creds;
 			{
 				std::lock_guard<std::mutex> lk(shared->mutex);
@@ -1327,20 +1421,13 @@ private:
 			}
 			std::string err;
 			bool ok = SunshineApi::unpairClient(creds, uuid, err);
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgUnpaired)) : err]() {
-						if (!guard)
-							return;
-						guard->busyAction_ = false;
-						guard->setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
-						guard->updateButtons();
-						guard->triggerImmediatePoll();
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgUnpaired)) : err]() {
+				busyAction_ = false;
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				updateButtons();
+				triggerImmediatePoll();
+			});
+		});
 	}
 
 	void onCheckUpdates()
@@ -1351,44 +1438,32 @@ private:
 		updateButtons();
 		setFeedback(qTr(StrId::MsgCheckingUpdates), false, false, false);
 
-		QPointer<SenderWindow> guard(this);
-		std::thread([guard]() {
+		launchWorker([this]() {
 			auto res = moonlight_obs::UpdateChecker::checkForUpdates(MOONLIGHT_SENDER_VERSION);
-			if (guard) {
-				QMetaObject::invokeMethod(
-					guard.data(),
-					[guard, res]() {
-						if (!guard)
-							return;
-						guard->checkingUpdates_ = false;
-						guard->updateButtons();
-						if (res.status == moonlight_obs::UpdateCheckStatus::UpdateAvailable) {
-							if (QMessageBox::information(
-								    guard.data(), qTr(StrId::MsgUpdateAvailTitle),
-								    qTrFmt(StrId::MsgUpdateAvailPrompt, res.latest.version,
-									   MOONLIGHT_SENDER_VERSION),
-								    QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
-								std::string url =
-									moonlight_obs::UpdateChecker::isTrustedReleasePageUrl(
-										res.latest.htmlUrl)
-										? res.latest.htmlUrl
-										: std::string(
-											  moonlight_obs::UpdateChecker::kReleasesPageUrl);
-								QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
-							}
-							guard->setFeedback(
-								qTrFmt(StrId::MsgUpdateAvailShort, res.latest.version), false, true);
-						} else if (res.status == moonlight_obs::UpdateCheckStatus::UpToDate) {
-							guard->setFeedback(
-								qTrFmt(StrId::MsgUpToDate, MOONLIGHT_SENDER_VERSION), false, true);
-						} else {
-							guard->setFeedback(
-								qTrFmt(StrId::MsgUpdateFailed, res.errorMessage), true, false);
-						}
-					},
-					Qt::QueuedConnection);
-			}
-		}).detach();
+			postToGui([this, res]() {
+				checkingUpdates_ = false;
+				updateButtons();
+				if (res.status == moonlight_obs::UpdateCheckStatus::UpdateAvailable) {
+					if (askYesNo(this, QMessageBox::Information, qTr(StrId::MsgUpdateAvailTitle),
+						     qTrFmt(StrId::MsgUpdateAvailPrompt, res.latest.version,
+							    MOONLIGHT_SENDER_VERSION),
+						     true)) {
+						std::string url =
+							moonlight_obs::UpdateChecker::isTrustedReleasePageUrl(
+								res.latest.htmlUrl)
+								? res.latest.htmlUrl
+								: std::string(
+									  moonlight_obs::UpdateChecker::kReleasesPageUrl);
+						QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
+					}
+					setFeedback(qTrFmt(StrId::MsgUpdateAvailShort, res.latest.version), false, true);
+				} else if (res.status == moonlight_obs::UpdateCheckStatus::UpToDate) {
+					setFeedback(qTrFmt(StrId::MsgUpToDate, MOONLIGHT_SENDER_VERSION), false, true);
+				} else {
+					setFeedback(qTrFmt(StrId::MsgUpdateFailed, res.errorMessage), true, false);
+				}
+			});
+		});
 	}
 
 	std::shared_ptr<SharedState> shared_ = std::make_shared<SharedState>();
@@ -1400,9 +1475,11 @@ private:
 	ApiPollResult lastPoll_;
 	bool hasPolled_ = false;
 	bool autoOptimizedThisRun_ = false;
+	bool autoSetupAttemptedThisRun_ = false;
 	bool busyAction_ = false;
 	bool checkingUpdates_ = false;
 	bool feedbackIsError_ = false;
+	std::vector<TrackedWorker> workers_;
 
 	std::vector<std::string> cachedClientLabels_;
 	std::vector<std::string> cachedClientUuids_;

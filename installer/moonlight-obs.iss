@@ -1,4 +1,4 @@
-; Moonlight OBS - Unified Gaming PC & Streaming PC Inno Setup 6 Installer
+﻿; Moonlight OBS - Unified Gaming PC & Streaming PC Inno Setup 6 Installer
 ; Copyright (c) 2026 Tulantro LLC (Paragon Tweaks) - @TheTulantro @ParagonTweaks
 ; Licensed under GPL-3.0-or-later
 

@@ -145,6 +145,28 @@ constexpr LangTable kEn = {{
 	"Update available: v%1",
 	"You're up to date (v%1).",
 	"Update check failed: %1",
+	"Configuring Sunshine...",
+	"Yes",
+	"No",
+	"Optimized for %1 (%2).",
+	"Auto (Recommended - %1)",
+	"Auto (Sunshine Hardware Default)",
+	"P7 - Slowest (Best Quality)",
+	"P6 - Slower",
+	"P5 - Slow",
+	"P4 - Medium",
+	"P3 - Fast",
+	"P2 - Faster",
+	"P1 - Fastest (Lowest Latency)",
+	"Quality",
+	"Balanced",
+	"Speed (Lowest Latency)",
+	"Uses NVENC P7 with Quarter-Res 2-Pass and Spatial AQ off (0% gaming FPS impact)",
+	"Uses dedicated hardware encoder for low-latency dual-PC streaming",
+	"Lets Sunshine automatically select the best available hardware encoder",
+	"Highest visual fidelity on the dedicated hardware encoder; minimal gaming impact",
+	"Balanced visual sharpness and encode speed for high-refresh streams",
+	"Fastest hardware encode latency for maximum frame rates",
 }};
 
 constexpr LangTable kDe = {{
@@ -256,6 +278,28 @@ constexpr LangTable kDe = {{
 	"Update verfügbar: v%1",
 	"Auf dem neuesten Stand (v%1).",
 	"Update-Prüfung fehlgeschlagen: %1",
+	"Sunshine wird eingerichtet...",
+	"Ja",
+	"Nein",
+	"Optimiert für %1 (%2).",
+	"Automatisch (Empfohlen - %1)",
+	"Automatisch (Sunshine Hardware-Standard)",
+	"P7 - Am langsamsten (Beste Qualität)",
+	"P6 - Langsamer",
+	"P5 - Langsam",
+	"P4 - Mittel",
+	"P3 - Schnell",
+	"P2 - Schneller",
+	"P1 - Am schnellsten (Niedrigste Latenz)",
+	"Qualität",
+	"Ausgewogen",
+	"Geschwindigkeit (Niedrigste Latenz)",
+	"Nutzt NVENC P7 mit Quarter-Res 2-Pass und Spatial AQ aus (0% Gaming-FPS-Verlust)",
+	"Nutzt den dedizierten Hardware-Encoder für Dual-PC-Streaming mit geringer Latenz",
+	"Lässt Sunshine automatisch den besten verfügbaren Hardware-Encoder wählen",
+	"Höchste Bildqualität auf dem dedizierten Hardware-Encoder bei minimaler Auslastung",
+	"Ausgewogene Bildschärfe und Kodiergeschwindigkeit für hohe Bildraten",
+	"Niedrigste Hardware-Kodierlatenz für maximale Bildraten",
 }};
 
 constexpr LangTable kEs = {{
@@ -367,6 +411,28 @@ constexpr LangTable kEs = {{
 	"Actualización disponible: v%1",
 	"Estás al día (v%1).",
 	"Error al buscar actualizaciones: %1",
+	"Configurando Sunshine...",
+	"Sí",
+	"No",
+	"Optimizado para %1 (%2).",
+	"Automático (Recomendado - %1)",
+	"Automático (Hardware predeterminado de Sunshine)",
+	"P7 - Más lento (Mejor calidad)",
+	"P6 - Muy lento",
+	"P5 - Lento",
+	"P4 - Medio",
+	"P3 - Rápido",
+	"P2 - Más rápido",
+	"P1 - Ultra rápido (Menor latencia)",
+	"Calidad",
+	"Equilibrado",
+	"Velocidad (Menor latencia)",
+	"Usa NVENC P7 con 2 pasadas a cuarto de resolución y Spatial AQ desactivado (0% impacto en FPS)",
+	"Usa el codificador de hardware dedicado para streaming dual-PC de baja latencia",
+	"Permite que Sunshine elija automáticamente el mejor codificador de hardware disponible",
+	"Máxima fidelidad visual en el codificador de hardware dedicado con mínimo impacto",
+	"Equilibrio entre nitidez y velocidad de codificación para altas frecuencias",
+	"Menor latencia de codificación por hardware para tasas de fotogramas máximas",
 }};
 
 constexpr LangTable kFr = {{
@@ -478,6 +544,28 @@ constexpr LangTable kFr = {{
 	"Mise à jour disponible : v%1",
 	"Vous êtes à jour (v%1).",
 	"Échec de la vérification des mises à jour : %1",
+	"Configuration de Sunshine...",
+	"Oui",
+	"Non",
+	"Optimisé pour %1 (%2).",
+	"Auto (Recommandé - %1)",
+	"Auto (Matériel par défaut Sunshine)",
+	"P7 - Plus lent (Meilleure qualité)",
+	"P6 - Très lent",
+	"P5 - Lent",
+	"P4 - Moyen",
+	"P3 - Rapide",
+	"P2 - Plus rapide",
+	"P1 - Ultra rapide (Latence minimale)",
+	"Qualité",
+	"Équilibré",
+	"Vitesse (Latence minimale)",
+	"Utilise NVENC P7 avec 2 passes quart de résolution et Spatial AQ désactivé (0% perte FPS)",
+	"Utilise l'encodeur matériel dédié pour le streaming double PC à faible latence",
+	"Laisse Sunshine sélectionner automatiquement le meilleur encodeur matériel disponible",
+	"Qualité visuelle maximale sur l'encodeur matériel dédié avec impact minimal",
+	"Équilibre netteté et vitesse d'encodage pour les flux à haute fréquence",
+	"Latence d'encodage matériel minimale pour des fréquences d'images maximales",
 }};
 
 constexpr LangTable kIt = {{
@@ -589,6 +677,28 @@ constexpr LangTable kIt = {{
 	"Aggiornamento disponibile: v%1",
 	"Sei aggiornato (v%1).",
 	"Controllo aggiornamenti fallito: %1",
+	"Configurazione di Sunshine...",
+	"Sì",
+	"No",
+	"Ottimizzato per %1 (%2).",
+	"Auto (Consigliato - %1)",
+	"Auto (Hardware predefinito Sunshine)",
+	"P7 - Più lento (Migliore qualità)",
+	"P6 - Molto lento",
+	"P5 - Lento",
+	"P4 - Medio",
+	"P3 - Veloce",
+	"P2 - Più veloce",
+	"P1 - Rapidissimo (Latenza minima)",
+	"Qualità",
+	"Bilanciato",
+	"Velocità (Latenza minima)",
+	"Usa NVENC P7 con 2 passaggi a quarto di risoluzione e Spatial AQ disattivato (0% impatto FPS)",
+	"Usa l'encoder hardware dedicato per streaming dual-PC a bassa latenza",
+	"Lascia che Sunshine selezioni automaticamente il miglior encoder hardware disponibile",
+	"Massima fedeltà visiva sull'encoder hardware dedicato con impatto minimo",
+	"Equilibrio tra nitidezza e velocità di codifica per streaming ad alto refresh",
+	"Minima latenza di codifica hardware per frame rate massimi",
 }};
 
 constexpr LangTable kPt = {{
@@ -700,6 +810,28 @@ constexpr LangTable kPt = {{
 	"Atualização disponível: v%1",
 	"Você está atualizado (v%1).",
 	"Falha ao verificar atualizações: %1",
+	"Configurando Sunshine...",
+	"Sim",
+	"Não",
+	"Otimizado para %1 (%2).",
+	"Auto (Recomendado - %1)",
+	"Auto (Hardware padrão do Sunshine)",
+	"P7 - Mais lento (Melhor qualidade)",
+	"P6 - Muito lento",
+	"P5 - Lento",
+	"P4 - Médio",
+	"P3 - Rápido",
+	"P2 - Mais rápido",
+	"P1 - Ultra rápido (Menor latência)",
+	"Qualidade",
+	"Equilibrado",
+	"Velocidade (Menor latência)",
+	"Usa NVENC P7 com 2 passagens em quarto de resolução e Spatial AQ desligado (0% impacto no FPS)",
+	"Usa o codificador de hardware dedicado para streaming dual-PC de baixa latência",
+	"Permite que o Sunshine escolha automaticamente o melhor codificador de hardware disponível",
+	"Máxima fidelidade visual no codificador de hardware dedicado com impacto mínimo",
+	"Equilíbrio entre nitidez e velocidade de codificação para altas taxas de atualização",
+	"Menor latência de codificação por hardware para taxas de quadros máximas",
 }};
 
 constexpr LangTable kPl = {{
@@ -811,6 +943,28 @@ constexpr LangTable kPl = {{
 	"Dostępna aktualizacja: v%1",
 	"Masz najnowszą wersję (v%1).",
 	"Błąd sprawdzania aktualizacji: %1",
+	"Konfigurowanie Sunshine...",
+	"Tak",
+	"Nie",
+	"Zoptymalizowano dla %1 (%2).",
+	"Auto (Zalecane - %1)",
+	"Auto (Domyślny sprzęt Sunshine)",
+	"P7 - Najwolniejszy (Najlepsza jakość)",
+	"P6 - Wolniejszy",
+	"P5 - Wolny",
+	"P4 - Średni",
+	"P3 - Szybki",
+	"P2 - Szybszy",
+	"P1 - Najszybszy (Najniższe opóźnienie)",
+	"Jakość",
+	"Zrównoważony",
+	"Szybkość (Najniższe opóźnienie)",
+	"Używa NVENC P7 z 2-przebiegowym kodowaniem ćwierć-rozdzielczości i bez Spatial AQ (0% wpływu na FPS)",
+	"Używa dedykowanego kodera sprzętowego do streamingu dual-PC o niskim opóźnieniu",
+	"Pozwala Sunshine automatycznie wybrać najlepszy dostępny koder sprzętowy",
+	"Najwyższa jakość obrazu na dedykowanym koderze sprzętowym przy minimalnym obciążeniu",
+	"Równowaga ostrości i szybkości kodowania dla wysokich częstotliwości odświeżania",
+	"Najniższe opóźnienie kodowania sprzętowego dla maksymalnej liczby klatek",
 }};
 
 constexpr LangTable kRu = {{
@@ -922,6 +1076,28 @@ constexpr LangTable kRu = {{
 	"Доступно обновление: v%1",
 	"У вас последняя версия (v%1).",
 	"Ошибка проверки обновлений: %1",
+	"Настройка Sunshine...",
+	"Да",
+	"Нет",
+	"Оптимизировано для %1 (%2).",
+	"Авто (Рекомендуется - %1)",
+	"Авто (Аппаратный по умолчанию Sunshine)",
+	"P7 - Самый медленный (Макс. качество)",
+	"P6 - Медленнее",
+	"P5 - Медленный",
+	"P4 - Средний",
+	"P3 - Быстрый",
+	"P2 - Быстрее",
+	"P1 - Самый быстрый (Мин. задержка)",
+	"Качество",
+	"Баланс",
+	"Скорость (Мин. задержка)",
+	"Использует NVENC P7 (2 прохода Quarter-Res, Spatial AQ выкл.) без влияния на FPS в играх",
+	"Использует выделенный аппаратный кодировщик для стриминга с низкой задержкой",
+	"Позволяет Sunshine автоматически выбрать лучший доступный аппаратный кодировщик",
+	"Максимальная четкость на выделенном аппаратном кодировщике с минимальной нагрузкой",
+	"Баланс четкости и скорости кодирования для стримов с высокой частотой кадров",
+	"Минимальная задержка аппаратного кодирования для максимального FPS",
 }};
 
 constexpr LangTable kUk = {{
@@ -1033,6 +1209,28 @@ constexpr LangTable kUk = {{
 	"Доступне оновлення: v%1",
 	"У вас остання версія (v%1).",
 	"Помилка перевірки оновлень: %1",
+	"Налаштування Sunshine...",
+	"Так",
+	"Ні",
+	"Оптимізовано для %1 (%2).",
+	"Авто (Рекомендовано - %1)",
+	"Авто (Апаратний за замовчуванням Sunshine)",
+	"P7 - Найповільніший (Макс. якість)",
+	"P6 - Повільніший",
+	"P5 - Повільний",
+	"P4 - Середній",
+	"P3 - Швидкий",
+	"P2 - Швидший",
+	"P1 - Найшвидший (Мін. затримка)",
+	"Якість",
+	"Збалансований",
+	"Швидкість (Мін. затримка)",
+	"Використовує NVENC P7 (2 проходи Quarter-Res, Spatial AQ вимк.) без впливу на FPS в іграх",
+	"Використовує виділений апаратний кодувальник для стрімінгу з низькою затримкою",
+	"Дозволяє Sunshine автоматично обрати найкращий доступний апаратний кодувальник",
+	"Найвища чіткість на виділеному апаратному кодувальнику з мінімальним навантаженням",
+	"Баланс чіткості та швидкості кодування для стрімів із високою частотою кадрів",
+	"Найнижча затримка апаратного кодування для максимального FPS",
 }};
 
 constexpr LangTable kTr = {{
@@ -1144,6 +1342,28 @@ constexpr LangTable kTr = {{
 	"Güncelleme mevcut: v%1",
 	"Güncelsiniz (v%1).",
 	"Güncelleme kontrolü başarısız: %1",
+	"Sunshine yapılandırılıyor...",
+	"Evet",
+	"Hayır",
+	"%1 için optimize edildi (%2).",
+	"Otomatik (Önerilen - %1)",
+	"Otomatik (Sunshine Donanım Varsayılanı)",
+	"P7 - En Yavaş (En Yüksek Kalite)",
+	"P6 - Daha Yavaş",
+	"P5 - Yavaş",
+	"P4 - Orta",
+	"P3 - Hızlı",
+	"P2 - Daha Hızlı",
+	"P1 - En Hızlı (En Düşük Gecikme)",
+	"Kalite",
+	"Dengeli",
+	"Hız (En Düşük Gecikme)",
+	"NVENC P7, Çeyrek Çözünürlük 2-Geçiş ve Spatial AQ kapalı kullanır (%0 oyun FPS etkisi)",
+	"Düşük gecikmeli çift PC yayını için ayrılmış donanım kodlayıcısını kullanır",
+	"Sunshine'ın mevcut en iyi donanım kodlayıcısını otomatik seçmesini sağlar",
+	"Ayrılmış donanım kodlayıcıda en yüksek görüntü kalitesi ve minimum oyun etkisi",
+	"Yüksek yenileme hızlı yayınlar için dengeli keskinlik ve kodlama hızı",
+	"Maksimum kare hızları için en düşük donanım kodlama gecikmesi",
 }};
 
 constexpr LangTable kJa = {{
@@ -1255,6 +1475,28 @@ constexpr LangTable kJa = {{
 	"アップデートあり: v%1",
 	"最新バージョンです (v%1)。",
 	"アップデートの確認に失敗: %1",
+	"Sunshine を設定中...",
+	"はい",
+	"いいえ",
+	"%1 向けに最適化しました (%2)。",
+	"自動 (推奨 - %1)",
+	"自動 (Sunshine ハードウェア標準)",
+	"P7 - 最低速 (最高画質)",
+	"P6 - より低速",
+	"P5 - 低速",
+	"P4 - 標準",
+	"P3 - 高速",
+	"P2 - より高速",
+	"P1 - 最高速 (最低遅延)",
+	"画質優先",
+	"バランス",
+	"速度優先 (最低遅延)",
+	"NVENC P7・1/4解像度2パス・Spatial AQオフを使用 (ゲームFPS影響0%)",
+	"低遅延デュアルPC配信向けに専用ハードウェアエンコーダを使用します",
+	"利用可能な最適なハードウェアエンコーダをSunshineが自動選択します",
+	"専用ハードウェアエンコーダで最高画質を実現しゲームへの影響を最小限にします",
+	"高リフレッシュ配信向けに画質とエンコード速度をバランスよく調整します",
+	"最大フレームレート向けにハードウェアエンコード遅延を最小限にします",
 }};
 
 constexpr LangTable kKo = {{
@@ -1366,6 +1608,28 @@ constexpr LangTable kKo = {{
 	"업데이트 사용 가능: v%1",
 	"최신 버전입니다 (v%1).",
 	"업데이트 확인 실패: %1",
+	"Sunshine 구성 중...",
+	"예",
+	"아니요",
+	"%1에 맞게 최적화되었습니다 (%2).",
+	"자동 (권장 - %1)",
+	"자동 (Sunshine 하드웨어 기본값)",
+	"P7 - 가장 느림 (최고 화질)",
+	"P6 - 더 느림",
+	"P5 - 느림",
+	"P4 - 보통",
+	"P3 - 빠름",
+	"P2 - 더 빠름",
+	"P1 - 가장 빠름 (최저 지연)",
+	"화질 우선",
+	"균형",
+	"속도 우선 (최저 지연)",
+	"NVENC P7, 1/4 해상도 2패스 및 Spatial AQ 끔 사용 (게임 FPS 영향 0%)",
+	"저지연 듀얼 PC 방송을 위해 전용 하드웨어 인코더를 사용합니다",
+	"Sunshine이 사용 가능한 최적의 하드웨어 인코더를 자동으로 선택합니다",
+	"전용 하드웨어 인코더에서 최고 화질과 최소 게임 성능 영향을 제공합니다",
+	"고주사율 방송을 위해 선명도와 인코딩 속도의 균형을 맞춥니다",
+	"최대 프레임 속도를 위해 하드웨어 인코딩 지연을 최소화합니다",
 }};
 
 constexpr LangTable kZhCn = {{
@@ -1477,6 +1741,28 @@ constexpr LangTable kZhCn = {{
 	"发现新版本: v%1",
 	"已是最新版本 (v%1)。",
 	"检查更新失败: %1",
+	"正在配置 Sunshine...",
+	"是",
+	"否",
+	"已为 %1 优化 (%2)。",
+	"自动 (推荐 - %1)",
+	"自动 (Sunshine 硬件默认)",
+	"P7 - 最慢 (最佳画质)",
+	"P6 - 较慢",
+	"P5 - 慢速",
+	"P4 - 平衡",
+	"P3 - 快速",
+	"P2 - 较快",
+	"P1 - 最快 (最低延迟)",
+	"画质优先",
+	"均衡",
+	"速度优先 (最低延迟)",
+	"使用 NVENC P7 + 四分之一分辨率二遍编码并关闭 Spatial AQ (对游戏帧率零影响)",
+	"使用独立硬件编码器实现低延迟双机推流",
+	"让 Sunshine 自动选择当前最佳的硬件编码器",
+	"在独立硬件编码器上提供最高画质，对游戏性能影响极小",
+	"在高刷新率推流中平衡画面清晰度与编码速度",
+	"提供最低硬件编码延迟以支持更高帧率",
 }};
 
 constexpr LangTable kZhTw = {{
@@ -1588,6 +1874,28 @@ constexpr LangTable kZhTw = {{
 	"有可用更新: v%1",
 	"已是最新版本 (v%1)。",
 	"檢查更新失敗: %1",
+	"正在設定 Sunshine...",
+	"是",
+	"否",
+	"已為 %1 最佳化 (%2)。",
+	"自動 (建議 - %1)",
+	"自動 (Sunshine 硬體預設)",
+	"P7 - 最慢 (最佳畫質)",
+	"P6 - 較慢",
+	"P5 - 慢速",
+	"P4 - 平衡",
+	"P3 - 快速",
+	"P2 - 較快",
+	"P1 - 最快 (最低延遲)",
+	"畫質優先",
+	"均衡",
+	"速度優先 (最低延遲)",
+	"使用 NVENC P7 + 四分之一解析度雙通道編碼並關閉 Spatial AQ (對遊戲幀率零影響)",
+	"使用獨立硬體編碼器實現低延遲雙機直播",
+	"讓 Sunshine 自動選擇目前最佳的硬體編碼器",
+	"在獨立硬體編碼器上提供最高畫質，對遊戲效能影響極小",
+	"在高更新率直播中平衡畫面清晰度與編碼速度",
+	"提供最低硬體編碼延遲以支援更高幀率",
 }};
 
 constexpr const LangTable *kAllTables[kLangCount] = {
@@ -1774,15 +2082,22 @@ const char *currentSenderLanguageCode()
 	return kLangCodes[static_cast<size_t>(g_currentLang)];
 }
 
+const char *rawTr(SenderLang lang, StrId id)
+{
+	size_t lIdx = static_cast<size_t>(lang);
+	size_t idx = static_cast<size_t>(id);
+	if (lIdx >= static_cast<size_t>(SenderLang::Count) || idx >= kStrCount) {
+		return nullptr;
+	}
+	const char *val = (*kAllTables[lIdx])[idx];
+	return (val && val[0] != '\0') ? val : nullptr;
+}
+
 const char *tr(StrId id)
 {
-	size_t idx = static_cast<size_t>(id);
-	if (idx >= kStrCount) {
-		return "";
-	}
-	const char *val = (*kAllTables[static_cast<size_t>(g_currentLang)])[idx];
-	if (!val || val[0] == '\0') {
-		val = kEn[idx];
+	const char *val = rawTr(g_currentLang, id);
+	if (!val) {
+		val = rawTr(SenderLang::En, id);
 	}
 	return val ? val : "";
 }
@@ -1796,6 +2111,55 @@ std::string trFmt(StrId id, const std::string &arg1, const std::string &arg2)
 {
 	std::string out = replaceToken(tr(id), "%1", arg1);
 	return replaceToken(std::move(out), "%2", arg2);
+}
+
+void localizePresetOption(const std::string &presetId, bool isNvidia, bool isKnownHw, std::string &outLabel,
+			  std::string &outDetail)
+{
+	if (presetId == "auto") {
+		if (isNvidia) {
+			outLabel = trFmt(StrId::PresetAutoRecommended, "NVENC P7");
+			outDetail = tr(StrId::PresetDescAutoNvenc);
+		} else if (isKnownHw) {
+			outLabel = trFmt(StrId::PresetAutoRecommended, tr(StrId::PresetQuality));
+			outDetail = tr(StrId::PresetDescAutoHw);
+		} else {
+			outLabel = tr(StrId::PresetAutoGeneric);
+			outDetail = tr(StrId::PresetDescAutoGeneric);
+		}
+		return;
+	}
+	if (presetId == "p7") {
+		outLabel = tr(StrId::PresetSlowest);
+		outDetail = tr(StrId::PresetDescHighQuality);
+	} else if (presetId == "p6") {
+		outLabel = tr(StrId::PresetSlower);
+		outDetail = tr(StrId::PresetDescHighQuality);
+	} else if (presetId == "p5") {
+		outLabel = tr(StrId::PresetSlow);
+		outDetail = tr(StrId::PresetDescBalanced);
+	} else if (presetId == "p4") {
+		outLabel = tr(StrId::PresetMedium);
+		outDetail = tr(StrId::PresetDescBalanced);
+	} else if (presetId == "p3") {
+		outLabel = tr(StrId::PresetFast);
+		outDetail = tr(StrId::PresetDescLowLatency);
+	} else if (presetId == "p2") {
+		outLabel = tr(StrId::PresetFaster);
+		outDetail = tr(StrId::PresetDescLowLatency);
+	} else if (presetId == "p1") {
+		outLabel = tr(StrId::PresetFastest);
+		outDetail = tr(StrId::PresetDescLowLatency);
+	} else if (presetId == "quality" || presetId == "slow") {
+		outLabel = tr(StrId::PresetQuality);
+		outDetail = tr(StrId::PresetDescHighQuality);
+	} else if (presetId == "balanced" || presetId == "medium") {
+		outLabel = tr(StrId::PresetBalanced);
+		outDetail = tr(StrId::PresetDescBalanced);
+	} else if (presetId == "speed" || presetId == "fast" || presetId == "veryfast") {
+		outLabel = tr(StrId::PresetSpeed);
+		outDetail = tr(StrId::PresetDescLowLatency);
+	}
 }
 
 } // namespace moonlight_sender

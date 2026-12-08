@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -57,6 +58,7 @@ rm -rf "${STAGE_ROOT}" "${ROOT_DIR}/release"
 mkdir -p "${DIST_DIR}" "${STAGE_ROOT}"
 
 echo "=== Building Debian package (.deb) via CPack ==="
+chmod -R go-w "${ROOT_DIR}/data"
 (
   cd "${BUILD_DIR}"
   cpack -G DEB -B "${ROOT_DIR}/release"
@@ -102,12 +104,13 @@ cp -f "${ROOT_DIR}/README.md" "${PORTABLE_DIR}/"
 cat > "${PORTABLE_DIR}/install-user.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 OBS_USER_DIR="${HOME}/.config/obs-studio/plugins/moonlight-obs"
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
-ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
+ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
 
 mkdir -p "${OBS_USER_DIR}" "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
 rm -rf "${OBS_USER_DIR}/bin" "${OBS_USER_DIR}/data"

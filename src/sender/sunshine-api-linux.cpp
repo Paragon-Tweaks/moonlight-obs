@@ -12,13 +12,20 @@
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pwd.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -64,31 +71,36 @@ std::string trimCopy(std::string s)
 	return s;
 }
 
-std::string base64Encode(const std::string &in)
+std::string base64EncodeBytes(const uint8_t *data, size_t len)
 {
 	static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	std::string out;
-	out.reserve(((in.size() + 2) / 3) * 4);
+	out.reserve(((len + 2) / 3) * 4);
 	size_t i = 0;
-	while (i + 2 < in.size()) {
-		uint32_t v = (static_cast<uint8_t>(in[i]) << 16) | (static_cast<uint8_t>(in[i + 1]) << 8) |
-			     static_cast<uint8_t>(in[i + 2]);
+	while (i + 2 < len) {
+		uint32_t v = (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1]) << 8) |
+			     static_cast<uint32_t>(data[i + 2]);
 		out.push_back(kTable[(v >> 18) & 63]);
 		out.push_back(kTable[(v >> 12) & 63]);
 		out.push_back(kTable[(v >> 6) & 63]);
 		out.push_back(kTable[v & 63]);
 		i += 3;
 	}
-	if (i < in.size()) {
-		uint32_t v = static_cast<uint8_t>(in[i]) << 16;
-		if (i + 1 < in.size())
-			v |= static_cast<uint8_t>(in[i + 1]) << 8;
+	if (i < len) {
+		uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+		if (i + 1 < len)
+			v |= static_cast<uint32_t>(data[i + 1]) << 8;
 		out.push_back(kTable[(v >> 18) & 63]);
 		out.push_back(kTable[(v >> 12) & 63]);
-		out.push_back((i + 1 < in.size()) ? kTable[(v >> 6) & 63] : '=');
+		out.push_back((i + 1 < len) ? kTable[(v >> 6) & 63] : '=');
 		out.push_back('=');
 	}
 	return out;
+}
+
+std::string base64Encode(const std::string &in)
+{
+	return base64EncodeBytes(reinterpret_cast<const uint8_t *>(in.data()), in.size());
 }
 
 std::string generateRandomPassword(size_t length)
@@ -124,62 +136,105 @@ std::string generateRandomPassword(size_t length)
 fs::path getHomeDir()
 {
 	const char *home = std::getenv("HOME");
-	if (home && home[0] != '\0') {
+	if (home && home[0] == '/') {
 		return fs::path(home);
 	}
-	return fs::path("/tmp");
+	struct passwd pwd = {};
+	struct passwd *res = nullptr;
+	char buf[4096] = {};
+	if (getpwuid_r(geteuid(), &pwd, buf, sizeof(buf), &res) == 0 && res && res->pw_dir && res->pw_dir[0] == '/') {
+		return fs::path(res->pw_dir);
+	}
+	return {};
 }
 
 fs::path getConfigBaseDir()
 {
 	const char *xdg = std::getenv("XDG_CONFIG_HOME");
-	if (xdg && xdg[0] != '\0') {
+	if (xdg && xdg[0] == '/') {
 		return fs::path(xdg);
 	}
-	return getHomeDir() / ".config";
+	fs::path home = getHomeDir();
+	if (home.empty()) {
+		return {};
+	}
+	return home / ".config";
 }
 
 fs::path getSenderConfigDir()
 {
-	return getConfigBaseDir() / "moonlight-obs";
+	fs::path base = getConfigBaseDir();
+	return base.empty() ? fs::path{} : (base / "moonlight-obs");
 }
 
 fs::path getSunshineConfigDir()
 {
-	return getConfigBaseDir() / "sunshine";
+	fs::path base = getConfigBaseDir();
+	return base.empty() ? fs::path{} : (base / "sunshine");
 }
 
 fs::path getSenderCredsPath()
 {
-	return getSenderConfigDir() / "sender-creds.json";
+	fs::path dir = getSenderConfigDir();
+	return dir.empty() ? fs::path{} : (dir / "sender-creds.json");
 }
 
 fs::path getSenderSettingsPath()
 {
-	return getSenderConfigDir() / "sender-settings.json";
+	fs::path dir = getSenderConfigDir();
+	return dir.empty() ? fs::path{} : (dir / "sender-settings.json");
 }
 
-bool writeSecureFile(const fs::path &path, const std::string &content, mode_t mode)
+bool ensureSecureDir(const fs::path &dir, mode_t dirMode)
 {
-	std::error_code ec;
-	if (path.has_parent_path()) {
-		fs::create_directories(path.parent_path(), ec);
+	if (dir.empty()) {
+		return false;
 	}
-	// Refuse to follow symlinks; write atomically via temp sibling in the same directory
-	fs::path tmpPath = path;
-	tmpPath += ".tmp";
-	unlink(tmpPath.c_str());
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	struct stat st = {};
+	if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+		return false;
+	}
+	if (st.st_uid != geteuid()) {
+		return false;
+	}
+	chmod(dir.c_str(), dirMode);
+	return true;
+}
 
-	int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+bool writeSecureFile(const fs::path &path, const std::string &content, mode_t mode, mode_t dirMode = 0700)
+{
+	if (path.empty()) {
+		return false;
+	}
+	if (path.has_parent_path() && !ensureSecureDir(path.parent_path(), dirMode)) {
+		return false;
+	}
+	struct stat targetSt = {};
+	if (lstat(path.c_str(), &targetSt) == 0 && S_ISLNK(targetSt.st_mode)) {
+		return false;
+	}
+
+	// Unique atomic temp file in same directory via mkstemp (0600, O_EXCL) so concurrent threads never collide
+	std::string tmpl = path.string() + ".tmp.XXXXXX";
+	std::vector<char> tmplBuf(tmpl.begin(), tmpl.end());
+	tmplBuf.push_back('\0');
+
+	int fd = mkstemp(tmplBuf.data());
 	if (fd < 0) {
 		return false;
 	}
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	fchmod(fd, mode);
 
 	size_t off = 0;
 	bool ok = true;
 	while (off < content.size()) {
 		ssize_t w = write(fd, content.data() + off, content.size() - off);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
 		if (w <= 0) {
 			ok = false;
 			break;
@@ -190,17 +245,16 @@ bool writeSecureFile(const fs::path &path, const std::string &content, mode_t mo
 	close(fd);
 
 	if (!ok) {
-		unlink(tmpPath.c_str());
+		unlink(tmplBuf.data());
 		return false;
 	}
 
-	struct stat st = {};
-	if (lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
-		unlink(tmpPath.c_str());
+	if (lstat(path.c_str(), &targetSt) == 0 && S_ISLNK(targetSt.st_mode)) {
+		unlink(tmplBuf.data());
 		return false;
 	}
-	if (rename(tmpPath.c_str(), path.c_str()) != 0) {
-		unlink(tmpPath.c_str());
+	if (rename(tmplBuf.data(), path.c_str()) != 0) {
+		unlink(tmplBuf.data());
 		return false;
 	}
 	return true;
@@ -208,6 +262,9 @@ bool writeSecureFile(const fs::path &path, const std::string &content, mode_t mo
 
 std::string readTextFile(const fs::path &path, size_t maxBytes = 1024 * 1024)
 {
+	if (path.empty()) {
+		return {};
+	}
 	int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		return {};
@@ -222,6 +279,9 @@ std::string readTextFile(const fs::path &path, size_t maxBytes = 1024 * 1024)
 	size_t off = 0;
 	while (off < out.size()) {
 		ssize_t n = read(fd, out.data() + off, out.size() - off);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
 		if (n <= 0) {
 			break;
 		}
@@ -232,31 +292,53 @@ std::string readTextFile(const fs::path &path, size_t maxBytes = 1024 * 1024)
 	return out;
 }
 
-std::string findExecutableInPath(const std::string &name)
+// Search only trusted system binary locations (never arbitrary user-writable PATH entries) for system tools/Sunshine.
+std::string findTrustedExecutable(const std::string &name)
 {
-	const std::vector<std::string> extraDirs = {"/usr/bin", "/usr/local/bin", "/bin", "/snap/bin"};
-	std::vector<std::string> dirs;
-	if (const char *pathEnv = std::getenv("PATH")) {
-		std::istringstream iss(pathEnv);
-		std::string d;
-		while (std::getline(iss, d, ':')) {
-			if (!d.empty()) {
-				dirs.push_back(d);
-			}
-		}
-	}
-	for (const auto &d : extraDirs) {
-		if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) {
-			dirs.push_back(d);
-		}
-	}
-	for (const auto &d : dirs) {
+	static const std::vector<std::string> kTrustedDirs = {
+		"/usr/bin",
+		"/usr/local/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+		"/opt/sunshine",
+		"/snap/bin",
+	};
+	for (const auto &d : kTrustedDirs) {
 		fs::path p = fs::path(d) / name;
-		if (access(p.c_str(), X_OK) == 0) {
-			return p.string();
+		struct stat st = {};
+		if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_uid == 0 || st.st_uid == geteuid()) &&
+		    access(p.c_str(), X_OK) == 0) {
+			std::error_code ec;
+			fs::path canon = fs::canonical(p, ec);
+			return ec ? p.string() : canon.string();
 		}
 	}
 	return {};
+}
+
+std::set<std::string> trustedSunshineCanonicalPaths()
+{
+	std::set<std::string> paths;
+	static const std::vector<std::string> kCandidates = {
+		"/usr/bin/sunshine",
+		"/usr/local/bin/sunshine",
+		"/opt/sunshine/sunshine",
+		"/snap/bin/sunshine",
+		"/var/lib/flatpak/exports/bin/dev.lizardbyte.app.Sunshine",
+	};
+	for (const auto &cand : kCandidates) {
+		struct stat st = {};
+		if (stat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0) {
+			std::error_code ec;
+			fs::path canon = fs::canonical(cand, ec);
+			if (!ec) {
+				paths.insert(canon.string());
+			}
+			paths.insert(cand);
+		}
+	}
+	return paths;
 }
 
 // Safely executes a binary with explicit argv (never invokes /bin/sh) and captures stdout.
@@ -362,6 +444,7 @@ int runProcessCapture(const std::vector<std::string> &argv, std::string *outStdo
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+// Double-fork so detached Sunshine is reparented to init/systemd and never leaves a zombie child.
 bool spawnDetached(const std::vector<std::string> &argv)
 {
 	if (argv.empty()) {
@@ -373,6 +456,13 @@ bool spawnDetached(const std::vector<std::string> &argv)
 	}
 	if (pid == 0) {
 		setsid();
+		pid_t grand = fork();
+		if (grand < 0) {
+			_exit(127);
+		}
+		if (grand > 0) {
+			_exit(0);
+		}
 		int devNull = open("/dev/null", O_RDWR);
 		if (devNull >= 0) {
 			dup2(devNull, STDIN_FILENO);
@@ -386,39 +476,89 @@ bool spawnDetached(const std::vector<std::string> &argv)
 			cargv.push_back(const_cast<char *>(a.c_str()));
 		}
 		cargv.push_back(nullptr);
-		execvp(cargv[0], cargv.data());
+		execv(cargv[0], cargv.data());
 		_exit(127);
 	}
-	return true;
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 // --- Process & Loopback Listener Verification (matches Windows Sender security invariant) ---
 
-bool isPidSunshine(pid_t pid)
+bool isPidZombieOrDead(pid_t pid)
 {
-	std::string pidStr = std::to_string(pid);
-	char exeBuf[512] = {};
-	ssize_t len = readlink(("/proc/" + pidStr + "/exe").c_str(), exeBuf, sizeof(exeBuf) - 1);
-	if (len > 0) {
-		exeBuf[len] = '\0';
-		std::string exePath(exeBuf);
-		// Handle "(deleted)" suffix after package upgrades
-		size_t sp = exePath.find(" (deleted)");
-		if (sp != std::string::npos) {
-			exePath.resize(sp);
-		}
-		std::string base = toLowerCopy(fs::path(exePath).filename().string());
-		if (base == "sunshine" || base.rfind("sunshine-", 0) == 0) {
-			return true;
+	std::ifstream statFile("/proc/" + std::to_string(pid) + "/stat");
+	std::string line;
+	if (!std::getline(statFile, line)) {
+		return true;
+	}
+	size_t rp = line.rfind(')');
+	if (rp == std::string::npos || rp + 2 >= line.size()) {
+		return true;
+	}
+	char state = line[rp + 2];
+	return state == 'Z' || state == 'X' || state == 'x';
+}
+
+bool getPidEffectiveUid(pid_t pid, uid_t &outUid)
+{
+	std::ifstream statusFile("/proc/" + std::to_string(pid) + "/status");
+	std::string line;
+	while (std::getline(statusFile, line)) {
+		if (line.rfind("Uid:", 0) == 0) {
+			std::istringstream iss(line.substr(4));
+			unsigned long realUid = 0, effUid = 0;
+			if (iss >> realUid >> effUid) {
+				outUid = static_cast<uid_t>(effUid);
+				return true;
+			}
+			return false;
 		}
 	}
-	std::ifstream commFile("/proc/" + pidStr + "/comm");
-	std::string comm;
-	if (std::getline(commFile, comm)) {
-		comm = toLowerCopy(trimCopy(comm));
-		if (comm == "sunshine") {
-			return true;
-		}
+	return false;
+}
+
+// Strict verification: non-zombie, owned by current user or root, and /proc/<pid>/exe matches a trusted
+// system-installed Sunshine binary path. Never trusts /proc/<pid>/comm (which any process can spoof via prctl).
+bool isPidSunshine(pid_t pid)
+{
+	if (pid <= 0 || isPidZombieOrDead(pid)) {
+		return false;
+	}
+	uid_t procUid = static_cast<uid_t>(-1);
+	if (!getPidEffectiveUid(pid, procUid)) {
+		return false;
+	}
+	uid_t myUid = geteuid();
+	if (procUid != myUid && procUid != 0) {
+		return false;
+	}
+
+	std::string pidStr = std::to_string(pid);
+	char exeBuf[1024] = {};
+	ssize_t len = readlink(("/proc/" + pidStr + "/exe").c_str(), exeBuf, sizeof(exeBuf) - 1);
+	if (len <= 0) {
+		return false;
+	}
+	exeBuf[len] = '\0';
+	std::string exePath(exeBuf);
+	// Strip kernel " (deleted)" suffix only if the underlying path was a trusted system Sunshine binary
+	const std::string deletedSuffix = " (deleted)";
+	if (exePath.size() > deletedSuffix.size() &&
+	    exePath.compare(exePath.size() - deletedSuffix.size(), deletedSuffix.size(), deletedSuffix) == 0) {
+		exePath.resize(exePath.size() - deletedSuffix.size());
+	}
+
+	auto trusted = trustedSunshineCanonicalPaths();
+	if (trusted.count(exePath) > 0) {
+		return true;
+	}
+	std::error_code ec;
+	fs::path canon = fs::canonical(exePath, ec);
+	if (!ec && trusted.count(canon.string()) > 0) {
+		return true;
 	}
 	return false;
 }
@@ -443,7 +583,13 @@ std::vector<pid_t> findRunningSunshinePids()
 	return pids;
 }
 
-void collectListeningInodesFromProcTcp(const char *procPath, uint16_t targetPort, std::set<std::string> &outInodes)
+struct ListeningSocketInfo {
+	std::string inode;
+	uid_t uid = static_cast<uid_t>(-1);
+};
+
+void collectListeningSocketsFromProcTcp(const char *procPath, uint16_t targetPort,
+					std::vector<ListeningSocketInfo> &outSockets)
 {
 	std::ifstream in(procPath);
 	if (!in.is_open()) {
@@ -453,8 +599,8 @@ void collectListeningInodesFromProcTcp(const char *procPath, uint16_t targetPort
 	std::getline(in, line); // skip header
 	while (std::getline(in, line)) {
 		std::istringstream iss(line);
-		std::string sl, localAddr, remAddr, st, txrx, trtm, retrnsmt, uid, timeout, inode;
-		if (!(iss >> sl >> localAddr >> remAddr >> st >> txrx >> trtm >> retrnsmt >> uid >> timeout >> inode)) {
+		std::string sl, localAddr, remAddr, st, txrx, trtm, retrnsmt, uidStr, timeout, inode;
+		if (!(iss >> sl >> localAddr >> remAddr >> st >> txrx >> trtm >> retrnsmt >> uidStr >> timeout >> inode)) {
 			continue;
 		}
 		// 0A = TCP_LISTEN
@@ -467,19 +613,42 @@ void collectListeningInodesFromProcTcp(const char *procPath, uint16_t targetPort
 		}
 		unsigned long portVal = std::strtoul(localAddr.substr(colon + 1).c_str(), nullptr, 16);
 		if (portVal == targetPort && !inode.empty() && inode != "0") {
-			outInodes.insert(inode);
+			char *endPtr = nullptr;
+			unsigned long uidVal = std::strtoul(uidStr.c_str(), &endPtr, 10);
+			if (endPtr && *endPtr == '\0') {
+				ListeningSocketInfo info;
+				info.inode = inode;
+				info.uid = static_cast<uid_t>(uidVal);
+				outSockets.push_back(std::move(info));
+			}
 		}
 	}
 }
 
 bool verifyLoopbackListenerIsSunshine(uint16_t port, std::string &outError)
 {
-	std::set<std::string> inodes;
-	collectListeningInodesFromProcTcp("/proc/net/tcp", port, inodes);
-	collectListeningInodesFromProcTcp("/proc/net/tcp6", port, inodes);
-	if (inodes.empty()) {
+	std::vector<ListeningSocketInfo> sockets;
+	collectListeningSocketsFromProcTcp("/proc/net/tcp", port, sockets);
+	collectListeningSocketsFromProcTcp("/proc/net/tcp6", port, sockets);
+	if (sockets.empty()) {
 		outError = "Local Sunshine is not listening yet.";
 		return false;
+	}
+
+	const uid_t myUid = geteuid();
+	std::set<std::string> myUidInodes;
+	std::set<std::string> allInodes;
+	for (const auto &s : sockets) {
+		// Reject immediately if ANY listener on Sunshine's web port belongs to another local user!
+		if (s.uid != myUid && s.uid != 0) {
+			outError = "Another program is listening on Sunshine's web port " + std::to_string(port) +
+				   "; refusing to send your Sunshine login to it.";
+			return false;
+		}
+		allInodes.insert(s.inode);
+		if (s.uid == myUid) {
+			myUidInodes.insert(s.inode);
+		}
 	}
 
 	std::set<std::string> matchedInodes;
@@ -517,7 +686,7 @@ bool verifyLoopbackListenerIsSunshine(uint16_t port, std::string &outError)
 				if (!ino.empty() && ino.back() == ']') {
 					ino.pop_back();
 				}
-				if (inodes.count(ino)) {
+				if (allInodes.count(ino)) {
 					matchedInodes.insert(ino);
 					pidOwnsTarget = true;
 				}
@@ -530,14 +699,22 @@ bool verifyLoopbackListenerIsSunshine(uint16_t port, std::string &outError)
 	}
 	closedir(procDir);
 
-	if (ownerPids.empty()) {
-		// If Sunshine runs as root (e.g. system systemd unit), our non-root user cannot read /proc/<root-pid>/fd,
-		// so verify that a real sunshine process is running and no other accessible user process owns the socket.
-		if (!findRunningSunshinePids().empty()) {
-			return true;
+	// Every socket owned by our own UID MUST be matched to an inspectable PID and verified as Sunshine.
+	for (const auto &ino : myUidInodes) {
+		if (matchedInodes.count(ino) == 0) {
+			outError = "Could not verify listener ownership on port " + std::to_string(port) + ".";
+			return false;
 		}
-		outError = "Could not verify listener ownership on port " + std::to_string(port) + ".";
-		return false;
+	}
+
+	if (ownerPids.empty()) {
+		// Only reachable if ALL listeners on port have socket uid == 0 (root) while we are non-root;
+		// caller STILL enforces SPKI TLS pinning to ~/.config/sunshine/credentials/cacert.pem!
+		if (!myUidInodes.empty()) {
+			outError = "Could not verify listener ownership on port " + std::to_string(port) + ".";
+			return false;
+		}
+		return true;
 	}
 
 	for (pid_t pid : ownerPids) {
@@ -547,6 +724,75 @@ bool verifyLoopbackListenerIsSunshine(uint16_t port, std::string &outError)
 			return false;
 		}
 	}
+	return true;
+}
+
+// Computes libcurl CURLOPT_PINNEDPUBLICKEY ("sha256//<base64>") directly from Sunshine's local cacert.pem.
+bool computeSunshineSpkiPin(std::string &outPin, std::string &outError)
+{
+	outPin.clear();
+	fs::path confDir = getSunshineConfigDir();
+	if (confDir.empty()) {
+		outError = "Could not locate Sunshine config directory.";
+		return false;
+	}
+	fs::path certPath = confDir / "credentials" / "cacert.pem";
+	int fd = open(certPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		outError = "Local Sunshine TLS certificate not found yet.";
+		return false;
+	}
+	struct stat st = {};
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+	    st.st_size <= 0 || st.st_size > 65536) {
+		close(fd);
+		outError = "Local Sunshine TLS certificate is unreadable or untrusted.";
+		return false;
+	}
+	std::string pem(static_cast<size_t>(st.st_size), '\0');
+	size_t off = 0;
+	while (off < pem.size()) {
+		ssize_t n = read(fd, pem.data() + off, pem.size() - off);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			break;
+		}
+		off += static_cast<size_t>(n);
+	}
+	close(fd);
+	pem.resize(off);
+
+	BIO *bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+	if (!bio) {
+		outError = "Failed to parse local Sunshine TLS certificate.";
+		return false;
+	}
+	X509 *cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+	BIO_free(bio);
+	if (!cert) {
+		outError = "Local Sunshine TLS certificate is invalid.";
+		return false;
+	}
+
+	X509_PUBKEY *pubkey = X509_get_X509_PUBKEY(cert);
+	unsigned char *der = nullptr;
+	int derLen = pubkey ? i2d_X509_PUBKEY(pubkey, &der) : -1;
+	X509_free(cert);
+	if (derLen <= 0 || !der) {
+		if (der) {
+			OPENSSL_free(der);
+		}
+		outError = "Failed to extract Sunshine TLS public key pin.";
+		return false;
+	}
+
+	unsigned char digest[SHA256_DIGEST_LENGTH] = {};
+	SHA256(der, static_cast<size_t>(derLen), digest);
+	OPENSSL_free(der);
+
+	outPin = "sha256//" + base64EncodeBytes(digest, sizeof(digest));
 	return true;
 }
 
@@ -572,17 +818,24 @@ size_t curlWriteBody(char *ptr, size_t size, size_t nmemb, void *userdata)
 }
 
 LoopbackHttpResp loopbackRequest(const char *method, const char *path, const SunshineCredentials &creds,
-				 const std::string &jsonBody, uint16_t port, int timeoutMs = 4000)
+				 const std::string &jsonBody, uint16_t port, int timeoutMs = 4000,
+				 bool requireStrictPinAndListener = true)
 {
 	static std::once_flag s_curlInit;
 	std::call_once(s_curlInit, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
 
 	LoopbackHttpResp resp;
-	if (creds.valid()) {
+	std::string spkiPin;
+	if (creds.valid() || requireStrictPinAndListener) {
 		std::string listenerErr;
 		if (!verifyLoopbackListenerIsSunshine(port, listenerErr)) {
 			resp.error = listenerErr;
 			resp.listenerRejected = (listenerErr.find("Another program") != std::string::npos);
+			return resp;
+		}
+		std::string pinErr;
+		if (!computeSunshineSpkiPin(spkiPin, pinErr)) {
+			resp.error = pinErr;
 			return resp;
 		}
 	}
@@ -611,12 +864,18 @@ LoopbackHttpResp loopbackRequest(const char *method, const char *path, const Sun
 	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(timeoutMs));
-	// Sunshine serves a local self-signed cert on 127.0.0.1:47990; listener PID was already verified above.
+	// Sunshine uses a self-signed v1 cert without SAN/CA extensions; pin the exact SPKI SHA-256 hash
+	// read from ~/.config/sunshine/credentials/cacert.pem so any rogue listener fails TLS handshake
+	// before HTTP headers or credentials are ever sent.
 	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
 	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+	if (!spkiPin.empty()) {
+		curl_easy_setopt(curl, CURLOPT_PINNEDPUBLICKEY, spkiPin.c_str());
+	}
 	curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteBody);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
@@ -632,6 +891,9 @@ LoopbackHttpResp loopbackRequest(const char *method, const char *path, const Sun
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
 		resp.connected = true;
 		resp.statusCode = static_cast<int>(code);
+	} else if (rc == CURLE_SSL_PINNEDPUBKEYNOTMATCH) {
+		resp.listenerRejected = true;
+		resp.error = "Local Sunshine TLS certificate mismatch; refusing to send credentials.";
 	} else {
 		resp.error = std::string("Local Sunshine not responding (") + curl_easy_strerror(rc) + ")";
 	}
@@ -716,7 +978,7 @@ std::map<std::string, std::string> buildOptimalSunshineConfigMap(const GpuInfo &
 	cfg["keyboard"] = "disabled";
 	cfg["mouse"] = "disabled";
 	cfg["upnp"] = "disabled";
-	cfg["origin_pin_allowed"] = "pc";
+	cfg["origin_web_ui_allowed"] = "pc";
 	cfg["fec_percentage"] = "20";
 	cfg["av1_mode"] = "0";
 	cfg["hevc_mode"] = "0";
@@ -804,7 +1066,7 @@ bool writeConfigMapToSunshineConf(const fs::path &confPath, const std::map<std::
 
 std::string queryLspciName(uint32_t vendorId, uint32_t deviceId)
 {
-	std::string lspci = findExecutableInPath("lspci");
+	std::string lspci = findTrustedExecutable("lspci");
 	if (lspci.empty()) {
 		return {};
 	}
@@ -852,15 +1114,96 @@ std::string queryLspciName(uint32_t vendorId, uint32_t deviceId)
 	return {};
 }
 
-bool isSystemdUserUnitAvailable()
+std::string findSystemdUserUnit()
 {
-	std::string systemctl = findExecutableInPath("systemctl");
+	// systemd --user runs under the login user's default HOME/XDG_CONFIG_HOME; if the caller explicitly
+	// overrode HOME or XDG_CONFIG_HOME to an isolated directory, manage Sunshine directly so config paths match.
+	struct passwd pwd = {};
+	struct passwd *res = nullptr;
+	char buf[4096] = {};
+	if (getpwuid_r(geteuid(), &pwd, buf, sizeof(buf), &res) == 0 && res && res->pw_dir) {
+		const char *envHome = std::getenv("HOME");
+		if (envHome && envHome[0] != '\0' && std::string(envHome) != res->pw_dir) {
+			return {};
+		}
+		const char *envXdg = std::getenv("XDG_CONFIG_HOME");
+		if (envXdg && envXdg[0] != '\0' && std::string(envXdg) != (std::string(res->pw_dir) + "/.config")) {
+			return {};
+		}
+	}
+	std::string systemctl = findTrustedExecutable("systemctl");
 	if (systemctl.empty()) {
+		return {};
+	}
+	static const std::vector<std::string> kUnits = {
+		"app-dev.lizardbyte.app.Sunshine.service",
+		"sunshine.service",
+	};
+	for (const auto &unit : kUnits) {
+		std::string out;
+		int rc = runProcessCapture({systemctl, "--user", "list-unit-files", unit}, &out, 3000);
+		if (rc == 0 && out.find(unit) != std::string::npos) {
+			return unit;
+		}
+	}
+	return {};
+}
+
+std::string escapeDesktopExecArg(const std::string &arg)
+{
+	// XDG Desktop Entry Spec Exec quoting: escape \, ", `, $ inside double quotes, and double backslashes for string
+	// unescaping.
+	std::string out = "\"";
+	for (char c : arg) {
+		if (c == '\\') {
+			out += "\\\\\\\\";
+		} else if (c == '"' || c == '`' || c == '$') {
+			out += "\\\\";
+			out.push_back(c);
+		} else if (c == '\n' || c == '\r') {
+			continue;
+		} else {
+			out.push_back(c);
+		}
+	}
+	out.push_back('"');
+	return out;
+}
+
+bool claimUnclaimedSunshineViaApi(SunshineCredentials &outCreds, uint16_t webPort, std::string &outError)
+{
+	SunshineCredentials fresh;
+	fresh.username = "moonlight";
+	fresh.password = generateRandomPassword(20);
+	if (!fresh.valid()) {
+		outError = "Secure random password generation failed.";
 		return false;
 	}
-	std::string out;
-	int rc = runProcessCapture({systemctl, "--user", "list-unit-files", "sunshine.service"}, &out, 3000);
-	return rc == 0 && out.find("sunshine.service") != std::string::npos;
+	json body = {
+		{"newUsername", fresh.username},
+		{"newPassword", fresh.password},
+		{"confirmNewPassword", fresh.password},
+	};
+	SunshineCredentials noAuth;
+	auto resp = loopbackRequest("POST", "/api/password", noAuth, body.dump(), webPort, 6000, true);
+	if (!resp.connected) {
+		outError = resp.error;
+		return false;
+	}
+	if (resp.statusCode == 200) {
+		try {
+			json j = json::parse(resp.body);
+			if (j.value("status", false)) {
+				outCreds = fresh;
+				return true;
+			}
+			outError = j.value("error", "Failed to initialize Sunshine password.");
+			return false;
+		} catch (...) {
+		}
+	}
+	outError = "Failed to initialize Sunshine login (HTTP " + std::to_string(resp.statusCode) + ").";
+	return false;
 }
 
 } // namespace
@@ -975,7 +1318,7 @@ std::string SunshineApi::describeOptimalPreset(const GpuInfo &gpu, const std::st
 
 std::wstring SunshineApi::findSunshineInstallDir()
 {
-	std::string bin = findExecutableInPath("sunshine");
+	std::string bin = findTrustedExecutable("sunshine");
 	if (bin.empty()) {
 		return {};
 	}
@@ -985,16 +1328,18 @@ std::wstring SunshineApi::findSunshineInstallDir()
 
 SunshineServiceState SunshineApi::queryServiceState()
 {
-	std::string bin = findExecutableInPath("sunshine");
+	std::string bin = findTrustedExecutable("sunshine");
 	if (bin.empty()) {
 		return SunshineServiceState::NotInstalled;
 	}
 	if (!findRunningSunshinePids().empty()) {
 		return SunshineServiceState::Running;
 	}
-	if (isSystemdUserUnitAvailable()) {
+	std::string unit = findSystemdUserUnit();
+	if (!unit.empty()) {
+		std::string systemctl = findTrustedExecutable("systemctl");
 		std::string out;
-		runProcessCapture({findExecutableInPath("systemctl"), "--user", "is-active", "sunshine"}, &out, 2000);
+		runProcessCapture({systemctl, "--user", "is-active", unit}, &out, 2000);
 		std::string st = trimCopy(out);
 		if (st == "active") {
 			return SunshineServiceState::Running;
@@ -1008,16 +1353,29 @@ SunshineServiceState SunshineApi::queryServiceState()
 
 bool SunshineApi::startOrRestartService(bool restartIfRunning, std::string &outError)
 {
-	std::string bin = findExecutableInPath("sunshine");
+	std::string bin = findTrustedExecutable("sunshine");
 	if (bin.empty()) {
 		outError = "Sunshine is not installed on this PC.";
 		return false;
 	}
 
-	if (isSystemdUserUnitAvailable()) {
-		std::string systemctl = findExecutableInPath("systemctl");
+	// Ensure loopback-only Web UI policy exists before first launch so /welcome is never exposed on the LAN.
+	fs::path confDir = getSunshineConfigDir();
+	if (!confDir.empty()) {
+		fs::path confPath = confDir / "sunshine.conf";
+		std::error_code ec;
+		if (!fs::exists(confPath, ec)) {
+			std::map<std::string, std::string> initCfg;
+			initCfg["origin_web_ui_allowed"] = "pc";
+			writeConfigMapToSunshineConf(confPath, initCfg, false);
+		}
+	}
+
+	std::string unit = findSystemdUserUnit();
+	if (!unit.empty()) {
+		std::string systemctl = findTrustedExecutable("systemctl");
 		const char *verb = restartIfRunning ? "restart" : "start";
-		int rc = runProcessCapture({systemctl, "--user", verb, "sunshine"}, nullptr, 10000);
+		int rc = runProcessCapture({systemctl, "--user", verb, unit}, nullptr, 15000);
 		if (rc == 0) {
 			return true;
 		}
@@ -1147,7 +1505,11 @@ bool SunshineApi::saveSettings(const SenderSettings &settings)
 
 bool SunshineApi::setAutoTuneStartupEntry(bool enable)
 {
-	fs::path autostartDir = getConfigBaseDir() / "autostart";
+	fs::path base = getConfigBaseDir();
+	if (base.empty()) {
+		return false;
+	}
+	fs::path autostartDir = base / "autostart";
 	fs::path desktopFile = autostartDir / "moonlight-obs-autotune.desktop";
 	std::error_code ec;
 	if (!enable) {
@@ -1156,16 +1518,16 @@ bool SunshineApi::setAutoTuneStartupEntry(bool enable)
 	}
 	char selfBuf[1024] = {};
 	ssize_t n = readlink("/proc/self/exe", selfBuf, sizeof(selfBuf) - 1);
-	std::string selfPath = (n > 0) ? std::string(selfBuf, static_cast<size_t>(n)) : "moonlight-obs-sender";
+	std::string selfPath = (n > 0) ? std::string(selfBuf, static_cast<size_t>(n)) : "/usr/bin/moonlight-obs-sender";
 	std::string content = "[Desktop Entry]\n"
 			      "Type=Application\n"
 			      "Name=Moonlight OBS Auto-Tune\n"
-			      "Exec=\"" +
-			      selfPath +
-			      "\" --auto-tune\n"
+			      "Exec=" +
+			      escapeDesktopExecArg(selfPath) +
+			      " --auto-tune\n"
 			      "X-GNOME-Autostart-enabled=true\n"
 			      "NoDisplay=true\n";
-	return writeSecureFile(desktopFile, content, 0644);
+	return writeSecureFile(desktopFile, content, 0644, 0755);
 }
 
 bool SunshineApi::loadCredentials(SunshineCredentials &outCreds)
@@ -1212,20 +1574,43 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 	auto cfgMap = buildOptimalSunshineConfigMap(gpu, presetId);
 	bool appliedLive = false;
 
+	// GET existing /api/config first and merge only our managed keys so user settings (sunshine_name,
+	// min_log_level, channels, port, etc.) are NEVER wiped (matches Windows sunshine-api.cpp).
 	if (preferLiveApi && creds.valid()) {
-		json payload = json::object();
-		for (const auto &kv : cfgMap) {
-			payload[kv.first] = kv.second;
-		}
-		auto resp = loopbackRequest("POST", "/api/config", creds, payload.dump(), webPort, 5000);
-		if (resp.connected && resp.statusCode == 200) {
-			appliedLive = true;
-			loopbackRequest("POST", "/api/restart", creds, "{}", webPort, 4000);
+		auto getResp = loopbackRequest("GET", "/api/config", creds, "", webPort, 4000, true);
+		if (getResp.connected && getResp.statusCode == 200) {
+			try {
+				json merged = json::parse(getResp.body);
+				if (merged.is_object()) {
+					merged.erase("status");
+					merged.erase("version");
+					merged.erase("platform");
+					for (const auto &kv : cfgMap) {
+						if (kv.second.empty()) {
+							merged.erase(kv.first);
+						} else {
+							merged[kv.first] = kv.second;
+						}
+					}
+					auto postResp =
+						loopbackRequest("POST", "/api/config", creds, merged.dump(), webPort, 5000, true);
+					if (postResp.connected && postResp.statusCode == 200) {
+						appliedLive = true;
+						loopbackRequest("POST", "/api/restart", creds, "{}", webPort, 4000, true);
+					}
+				}
+			} catch (...) {
+			}
 		}
 	}
 
 	if (!appliedLive) {
-		fs::path confPath = getSunshineConfigDir() / "sunshine.conf";
+		fs::path confDir = getSunshineConfigDir();
+		if (confDir.empty()) {
+			outError = "Could not locate Sunshine config directory.";
+			return false;
+		}
+		fs::path confPath = confDir / "sunshine.conf";
 		if (!writeConfigMapToSunshineConf(confPath, cfgMap, true)) {
 			outError = "Could not write " + confPath.string();
 			return false;
@@ -1245,7 +1630,7 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 
 bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 {
-	std::string bin = findExecutableInPath("sunshine");
+	std::string bin = findTrustedExecutable("sunshine");
 	if (bin.empty()) {
 		outLog = "Sunshine is not installed.";
 		return false;
@@ -1253,28 +1638,74 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 
 	GpuInfo gpu = detectHardware();
 	fs::path confDir = getSunshineConfigDir();
-	std::error_code ec;
-	fs::create_directories(confDir, ec);
+	if (confDir.empty() || !ensureSecureDir(confDir, 0700)) {
+		outLog = "Could not create secure Sunshine config directory.";
+		return false;
+	}
 
+	std::error_code ec;
 	fs::path statePath = confDir / "sunshine_state.json";
 	bool hadExistingState = fs::exists(statePath, ec) && fs::file_size(statePath, ec) > 20;
 
+	// Write origin_web_ui_allowed = pc and GPU tuning BEFORE starting Sunshine so /welcome is never exposed on LAN.
 	auto cfgMap = buildOptimalSunshineConfigMap(gpu, "auto");
-	writeConfigMapToSunshineConf(confDir / "sunshine.conf", cfgMap, !hadExistingState);
+	if (!writeConfigMapToSunshineConf(confDir / "sunshine.conf", cfgMap, !hadExistingState)) {
+		outLog = "Could not write Sunshine configuration.";
+		return false;
+	}
 
-	if (!hadExistingState) {
-		SunshineCredentials creds;
-		creds.username = "moonlight";
-		creds.password = generateRandomPassword(20);
-		if (!creds.valid()) {
-			outLog = "Secure random password generation failed.";
-			return false;
+	// Enable Sunshine's systemd user service so it auto-starts after reboot.
+	std::string unit = findSystemdUserUnit();
+	if (!unit.empty()) {
+		std::string systemctl = findTrustedExecutable("systemctl");
+		runProcessCapture({systemctl, "--user", "enable", unit}, nullptr, 5000);
+	}
+
+	std::string svcErr;
+	if (!startOrRestartService(true, svcErr)) {
+		outLog = svcErr.empty() ? "Failed to start Sunshine." : svcErr;
+		return false;
+	}
+
+	// Wait up to 12s for Sunshine to generate cacert.pem and bind 127.0.0.1:47990, then claim credentials
+	// via SPKI-pinned loopback HTTPS POST /api/password (never passing passwords on /proc/*/cmdline!).
+	bool needsClaim = !hadExistingState;
+	bool readyOrAuth = false;
+	std::string lastErr;
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+	while (std::chrono::steady_clock::now() < deadline) {
+		SunshineCredentials noAuth;
+		auto probe = loopbackRequest("GET", "/api/pin", noAuth, "", kDefaultWebPort, 2000, true);
+		if (probe.connected) {
+			if (probe.statusCode == 307 || probe.statusCode == 302 || probe.statusCode == 301) {
+				needsClaim = true;
+				SunshineCredentials newCreds;
+				std::string claimErr;
+				if (!claimUnclaimedSunshineViaApi(newCreds, kDefaultWebPort, claimErr)) {
+					outLog = claimErr;
+					return false;
+				}
+				std::string saveErr;
+				if (!saveCredentials(newCreds, false, saveErr)) {
+					outLog = saveErr;
+					return false;
+				}
+				readyOrAuth = true;
+				break;
+			}
+			if (probe.statusCode == 401 || probe.statusCode == 403) {
+				readyOrAuth = true;
+				break;
+			}
+		} else {
+			lastErr = probe.error;
 		}
-		int rc = runProcessCapture({bin, "--creds", creds.username, creds.password}, nullptr, 10000);
-		if (rc == 0) {
-			std::string saveErr;
-			saveCredentials(creds, false, saveErr);
-		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	}
+
+	if (!readyOrAuth && needsClaim) {
+		outLog = lastErr.empty() ? "Sunshine did not respond on loopback to finish setup." : lastErr;
+		return false;
 	}
 
 	SenderSettings s = loadSettings();
@@ -1282,30 +1713,38 @@ bool SunshineApi::setupSunshineForDualPc(std::string &outLog)
 	saveSettings(s);
 	setAutoTuneStartupEntry(s.autoOptimize);
 
-	std::string svcErr;
-	startOrRestartService(true, svcErr);
 	outLog = "Configured Sunshine for " + gpu.name + ".";
 	return true;
 }
 
 bool SunshineApi::resetSunshineLoginAndConfig(std::string &outLog)
 {
-	std::string bin = findExecutableInPath("sunshine");
+	std::string bin = findTrustedExecutable("sunshine");
 	if (bin.empty()) {
 		outLog = "Sunshine is not installed.";
 		return false;
 	}
 
 	// Stop Sunshine first so state files are not overwritten on shutdown
-	if (isSystemdUserUnitAvailable()) {
-		runProcessCapture({findExecutableInPath("systemctl"), "--user", "stop", "sunshine"}, nullptr, 8000);
+	std::string unit = findSystemdUserUnit();
+	if (!unit.empty()) {
+		runProcessCapture({findTrustedExecutable("systemctl"), "--user", "stop", unit}, nullptr, 8000);
 	}
 	for (pid_t pid : findRunningSunshinePids()) {
 		kill(pid, SIGTERM);
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	for (int i = 0; i < 20; ++i) {
+		if (findRunningSunshinePids().empty()) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	}
 
 	fs::path confDir = getSunshineConfigDir();
+	if (confDir.empty()) {
+		outLog = "Could not locate Sunshine config directory.";
+		return false;
+	}
 	std::error_code ec;
 	fs::remove(confDir / "sunshine_state.json", ec);
 	fs::remove(confDir / "sunshine.conf", ec);
@@ -1350,45 +1789,74 @@ bool SunshineApi::runSilentAutoTuneIfNeeded(std::string &outLog)
 ApiPollResult SunshineApi::pollStatus(const SunshineCredentials &creds, uint16_t webPort)
 {
 	ApiPollResult res;
-	auto clientsResp = loopbackRequest("GET", "/api/clients/list", creds, "", webPort, 3000);
+	auto pinResp = loopbackRequest("GET", "/api/pin", creds, "", webPort, 3000, true);
+	if (!pinResp.connected) {
+		res.reachable = false;
+		res.errorMessage = pinResp.error;
+		return res;
+	}
+	if (pinResp.statusCode == 307 || pinResp.statusCode == 302 || pinResp.statusCode == 301) {
+		// Unclaimed Sunshine redirecting to /welcome: NEVER report ready!
+		res.reachable = false;
+		res.needsInitialSetup = true;
+		res.errorMessage = "Sunshine initial setup required.";
+		return res;
+	}
+	if (pinResp.statusCode == 401 || pinResp.statusCode == 403) {
+		res.reachable = true;
+		res.authRequired = true;
+		return res;
+	}
+	if (pinResp.statusCode != 200) {
+		res.reachable = false;
+		res.errorMessage = "Unexpected response from Sunshine (HTTP " + std::to_string(pinResp.statusCode) + ").";
+		return res;
+	}
+	parsePendingPairingsJson(pinResp.body, res.pendingPairings);
+
+	auto clientsResp = loopbackRequest("GET", "/api/clients/list", creds, "", webPort, 3000, true);
 	if (!clientsResp.connected) {
 		res.reachable = false;
 		res.errorMessage = clientsResp.error;
 		return res;
 	}
-	res.reachable = true;
+	if (clientsResp.statusCode == 307 || clientsResp.statusCode == 302 || clientsResp.statusCode == 301) {
+		res.reachable = false;
+		res.needsInitialSetup = true;
+		res.errorMessage = "Sunshine initial setup required.";
+		return res;
+	}
 	if (clientsResp.statusCode == 401 || clientsResp.statusCode == 403) {
+		res.reachable = true;
 		res.authRequired = true;
 		return res;
 	}
-	if (clientsResp.statusCode == 200) {
-		try {
-			json j = json::parse(clientsResp.body);
-			const json *arr = nullptr;
-			if (j.contains("named_certs") && j["named_certs"].is_array()) {
-				arr = &j["named_certs"];
-			} else if (j.is_array()) {
-				arr = &j;
-			}
-			if (arr) {
-				for (const auto &c : *arr) {
-					PairedClient pc;
-					pc.uuid = c.value("uuid", "");
-					pc.name = c.value("name", "");
-					if (!pc.uuid.empty()) {
-						res.pairedClients.push_back(std::move(pc));
-					}
-				}
-			}
-		} catch (...) {
-		}
+	if (clientsResp.statusCode != 200) {
+		res.reachable = false;
+		res.errorMessage = "Unexpected response from Sunshine (HTTP " + std::to_string(clientsResp.statusCode) + ").";
+		return res;
 	}
 
-	auto pinResp = loopbackRequest("GET", "/api/pin", creds, "", webPort, 3000);
-	if (pinResp.connected && pinResp.statusCode == 200) {
-		parsePendingPairingsJson(pinResp.body, res.pendingPairings);
-	} else if (pinResp.connected && (pinResp.statusCode == 401 || pinResp.statusCode == 403)) {
-		res.authRequired = true;
+	res.reachable = true;
+	try {
+		json j = json::parse(clientsResp.body);
+		const json *arr = nullptr;
+		if (j.contains("named_certs") && j["named_certs"].is_array()) {
+			arr = &j["named_certs"];
+		} else if (j.is_array()) {
+			arr = &j;
+		}
+		if (arr) {
+			for (const auto &c : *arr) {
+				PairedClient pc;
+				pc.uuid = c.value("uuid", "");
+				pc.name = c.value("name", "");
+				if (!pc.uuid.empty()) {
+					res.pairedClients.push_back(std::move(pc));
+				}
+			}
+		}
+	} catch (...) {
 	}
 	return res;
 }
