@@ -1035,7 +1035,8 @@ bool writeConfigMapToSunshineConf(const std::filesystem::path &confPath, const s
 	}
 
 	std::vector<std::string> lines;
-	std::map<std::string, size_t> keyLineIndex;
+	std::vector<bool> keepLine;
+	std::map<std::string, std::vector<size_t>> keyLineIndices;
 	{
 		std::istringstream in(existing);
 		std::string line;
@@ -1044,6 +1045,7 @@ bool writeConfigMapToSunshineConf(const std::filesystem::path &confPath, const s
 				line.pop_back();
 			size_t idx = lines.size();
 			lines.push_back(line);
+			keepLine.push_back(true);
 			size_t eq = line.find('=');
 			if (eq != std::string::npos) {
 				std::string k = line.substr(0, eq);
@@ -1052,7 +1054,7 @@ bool writeConfigMapToSunshineConf(const std::filesystem::path &confPath, const s
 				while (!k.empty() && std::isspace(static_cast<unsigned char>(k.back())))
 					k.pop_back();
 				if (!k.empty() && k.front() != '#') {
-					keyLineIndex[toLowerCopy(k)] = idx;
+					keyLineIndices[toLowerCopy(k)].push_back(idx);
 				}
 			}
 		}
@@ -1060,20 +1062,36 @@ bool writeConfigMapToSunshineConf(const std::filesystem::path &confPath, const s
 
 	for (const auto &kv : updates) {
 		std::string keyLow = toLowerCopy(kv.first);
+		auto it = keyLineIndices.find(keyLow);
+		if (kv.second.empty()) {
+			// Empty value means "reset to Sunshine default": remove any stale line instead of
+			// writing "key = ", which Sunshine parses as a literal single-space string " "!
+			if (it != keyLineIndices.end() && overwriteExisting) {
+				for (size_t idx : it->second) {
+					keepLine[idx] = false;
+				}
+			}
+			continue;
+		}
 		std::string formatted = kv.first + " = " + kv.second;
-		auto it = keyLineIndex.find(keyLow);
-		if (it != keyLineIndex.end()) {
+		if (it != keyLineIndices.end()) {
 			if (overwriteExisting) {
-				lines[it->second] = formatted;
+				lines[it->second.back()] = formatted;
+				for (size_t i = 0; i + 1 < it->second.size(); ++i) {
+					keepLine[it->second[i]] = false;
+				}
 			}
 		} else {
 			lines.push_back(formatted);
+			keepLine.push_back(true);
 		}
 	}
 
 	std::string text;
-	for (const auto &l : lines) {
-		text += l;
+	for (size_t i = 0; i < lines.size(); ++i) {
+		if (!keepLine[i])
+			continue;
+		text += lines[i];
 		text += "\r\n";
 	}
 
@@ -1614,7 +1632,11 @@ bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const G
 					cfgJson.erase("platform");
 					cfgJson.erase("version");
 					for (const auto &kv : optimal) {
-						cfgJson[kv.first] = kv.second;
+						if (kv.second.empty()) {
+							cfgJson.erase(kv.first);
+						} else {
+							cfgJson[kv.first] = kv.second;
+						}
 					}
 					auto postResp =
 						loopbackRequest(L"POST", L"/api/config", creds, cfgJson.dump(), webPort, 5000);
