@@ -35,6 +35,12 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
 
 #ifndef MOONLIGHT_SENDER_VERSION
 #define MOONLIGHT_SENDER_VERSION "0.2.0"
@@ -711,11 +717,14 @@ void runOptimizeAsync(const std::string &presetId, const std::string &statusText
 
 struct AdvDialogState {
 	HWND hwnd = nullptr;
-	HWND comboPreset = nullptr;
+	HWND btnPreset = nullptr;
+	HWND popupList = nullptr;
 	HWND btnApply = nullptr;
 	HWND btnCancel = nullptr;
 	std::vector<EncoderPresetOption> options;
 	int selectedIndex = 0;
+	int popupHoverIndex = -1;
+	ULONGLONG popupClosedTick = 0;
 	std::wstring noteHeader;
 	std::wstring noteBody;
 	RECT rcNoteCard = {};
@@ -725,8 +734,300 @@ struct AdvDialogState {
 
 AdvDialogState g_adv;
 
+void closePresetPopup()
+{
+	if (g_adv.popupList && IsWindow(g_adv.popupList)) {
+		HWND pop = g_adv.popupList;
+		g_adv.popupList = nullptr;
+		g_adv.popupHoverIndex = -1;
+		g_adv.popupClosedTick = GetTickCount64();
+		DestroyWindow(pop);
+		if (g_adv.btnPreset) {
+			InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
+		}
+	}
+}
+
+void drawCustomDropdownButton(const DRAWITEMSTRUCT *dis)
+{
+	RECT rc = dis->rcItem;
+	bool isOpen = (g_adv.popupList != nullptr && IsWindow(g_adv.popupList));
+	bool hover = (g_app.hoveredBtn == dis->hwndItem);
+	bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+	bool focused = (dis->itemState & ODS_FOCUS) != 0;
+
+	HBRUSH outerBr = CreateSolidBrush(kColBg);
+	FillRect(dis->hDC, &rc, outerBr);
+	DeleteObject(outerBr);
+
+	COLORREF fill = isOpen ? RGB(24, 28, 36) : (pressed ? RGB(22, 26, 34) : (hover ? RGB(21, 24, 31) : kColInputBg));
+	COLORREF border = (isOpen || focused) ? kColFocusBorder : (hover ? RGB(74, 82, 102) : kColInputBorder);
+	drawRoundedRect(dis->hDC, rc, g_app.sc(7), fill, border, 1);
+
+	std::wstring label;
+	if (g_adv.selectedIndex >= 0 && static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
+		label = utf8ToWide(g_adv.options[g_adv.selectedIndex].label);
+	}
+
+	SetBkMode(dis->hDC, TRANSPARENT);
+	HGDIOBJ oldF = SelectObject(dis->hDC, g_app.fontBody);
+	SetTextColor(dis->hDC, kColText);
+	RECT tr = {rc.left + g_app.sc(12), rc.top, rc.right - g_app.sc(34), rc.bottom};
+	DrawTextW(dis->hDC, label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+	SelectObject(dis->hDC, oldF);
+
+	// Smooth anti-aliased chevron on the right (flips up when dropdown is open)
+	{
+		Gdiplus::Graphics g(dis->hDC);
+		g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+		float cx = static_cast<float>(rc.right - g_app.sc(18));
+		float cy = static_cast<float>(rc.top + (rc.bottom - rc.top) / 2);
+		float halfW = static_cast<float>(g_app.sc(4));
+		float halfH = static_cast<float>(g_app.sc(2));
+		Gdiplus::Pen pen(toGpColor((hover || isOpen) ? kColText : kColMuted),
+				 std::max(1.5f, static_cast<float>(g_app.sc(1)) * 1.4f));
+		pen.SetStartCap(Gdiplus::LineCapRound);
+		pen.SetEndCap(Gdiplus::LineCapRound);
+		pen.SetLineJoin(Gdiplus::LineJoinRound);
+		Gdiplus::PointF pts[3];
+		if (isOpen) {
+			pts[0] = {cx - halfW, cy + halfH};
+			pts[1] = {cx, cy - halfH};
+			pts[2] = {cx + halfW, cy + halfH};
+		} else {
+			pts[0] = {cx - halfW, cy - halfH};
+			pts[1] = {cx, cy + halfH};
+			pts[2] = {cx + halfW, cy - halfH};
+		}
+		g.DrawLines(&pen, pts, 3);
+	}
+}
+
+LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	const int pad = g_app.sc(5);
+	const int rowH = g_app.sc(30);
+
+	auto hitTest = [&](int y) -> int {
+		int idx = (y - pad) / rowH;
+		if (idx < 0 || static_cast<size_t>(idx) >= g_adv.options.size())
+			return -1;
+		return idx;
+	};
+
+	auto commitSelection = [&](int idx) {
+		if (idx >= 0 && static_cast<size_t>(idx) < g_adv.options.size()) {
+			g_adv.selectedIndex = idx;
+		}
+		closePresetPopup();
+		if (g_adv.hwnd) {
+			InvalidateRect(g_adv.hwnd, nullptr, FALSE);
+		}
+		if (g_adv.btnPreset) {
+			InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
+			SetFocus(g_adv.btnPreset);
+		}
+	};
+
+	switch (msg) {
+	case WM_ERASEBKGND:
+		return 1;
+
+	case WM_PAINT: {
+		PAINTSTRUCT ps = {};
+		HDC hdc = BeginPaint(hwnd, &ps);
+		RECT rc = {};
+		GetClientRect(hwnd, &rc);
+
+		HDC memDc = CreateCompatibleDC(hdc);
+		HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+		HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+
+		HBRUSH bgBr = CreateSolidBrush(kColCard);
+		FillRect(memDc, &rc, bgBr);
+		DeleteObject(bgBr);
+
+		// Crisp outer frame
+		drawRoundedRect(memDc, rc, g_app.sc(8), kColCard, kColInputBorder, 1);
+
+		SetBkMode(memDc, TRANSPARENT);
+		HGDIOBJ oldFont = SelectObject(memDc, g_app.fontBody);
+
+		for (size_t i = 0; i < g_adv.options.size(); ++i) {
+			int idx = static_cast<int>(i);
+			RECT rowRc = {pad, pad + idx * rowH, rc.right - pad, pad + (idx + 1) * rowH};
+			bool isSelected = (idx == g_adv.selectedIndex);
+			bool isHover = (idx == g_adv.popupHoverIndex);
+
+			if (isHover || isSelected) {
+				COLORREF pillCol = isHover ? RGB(44, 50, 64) : RGB(33, 38, 49);
+				drawRoundedRect(memDc, rowRc, g_app.sc(6), pillCol, pillCol, 0);
+			}
+
+			SetTextColor(memDc, (isHover || isSelected) ? kColText : RGB(204, 210, 222));
+			RECT tr = {rowRc.left + g_app.sc(10), rowRc.top, rowRc.right - g_app.sc(28), rowRc.bottom};
+			std::wstring wlbl = utf8ToWide(g_adv.options[i].label);
+			DrawTextW(memDc, wlbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+			if (isSelected) {
+				Gdiplus::Graphics g(memDc);
+				g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+				float cx = static_cast<float>(rowRc.right - g_app.sc(16));
+				float cy = static_cast<float>(rowRc.top + rowH / 2);
+				Gdiplus::Pen cp(toGpColor(kColGreen), std::max(1.6f, static_cast<float>(g_app.sc(2))));
+				cp.SetStartCap(Gdiplus::LineCapRound);
+				cp.SetEndCap(Gdiplus::LineCapRound);
+				cp.SetLineJoin(Gdiplus::LineJoinRound);
+				Gdiplus::PointF pts[3] = {
+					{cx - g_app.sc(4), cy},
+					{cx - g_app.sc(1), cy + g_app.sc(3)},
+					{cx + g_app.sc(5), cy - g_app.sc(4)},
+				};
+				g.DrawLines(&cp, pts, 3);
+			}
+		}
+
+		SelectObject(memDc, oldFont);
+		BitBlt(hdc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
+		SelectObject(memDc, oldBmp);
+		DeleteObject(bmp);
+		DeleteDC(memDc);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+
+	case WM_MOUSEMOVE: {
+		TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+		TrackMouseEvent(&tme);
+		int y = static_cast<short>(HIWORD(lp));
+		int hit = hitTest(y);
+		if (hit != g_adv.popupHoverIndex) {
+			g_adv.popupHoverIndex = hit;
+			InvalidateRect(hwnd, nullptr, FALSE);
+		}
+		return 0;
+	}
+
+	case WM_MOUSELEAVE:
+		if (g_adv.popupHoverIndex != -1) {
+			g_adv.popupHoverIndex = -1;
+			InvalidateRect(hwnd, nullptr, FALSE);
+		}
+		return 0;
+
+	case WM_LBUTTONUP: {
+		int y = static_cast<short>(HIWORD(lp));
+		int hit = hitTest(y);
+		if (hit >= 0) {
+			commitSelection(hit);
+		} else {
+			closePresetPopup();
+		}
+		return 0;
+	}
+
+	case WM_KEYDOWN: {
+		int count = static_cast<int>(g_adv.options.size());
+		if (wp == VK_ESCAPE) {
+			closePresetPopup();
+			if (g_adv.btnPreset)
+				SetFocus(g_adv.btnPreset);
+			return 0;
+		}
+		if (wp == VK_RETURN || wp == VK_SPACE) {
+			int pick = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : g_adv.selectedIndex;
+			commitSelection(pick);
+			return 0;
+		}
+		if (wp == VK_DOWN && count > 0) {
+			int cur = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : g_adv.selectedIndex;
+			g_adv.popupHoverIndex = (cur + 1) % count;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+		if (wp == VK_UP && count > 0) {
+			int cur = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : g_adv.selectedIndex;
+			g_adv.popupHoverIndex = (cur - 1 + count) % count;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+		break;
+	}
+
+	case WM_ACTIVATE:
+		if (LOWORD(wp) == WA_INACTIVE) {
+			closePresetPopup();
+		}
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void openPresetPopup()
+{
+	if (g_adv.popupList && IsWindow(g_adv.popupList)) {
+		closePresetPopup();
+		return;
+	}
+	// If clicking the dropdown button just closed the popup via WA_INACTIVE, don't immediately reopen it
+	if (GetTickCount64() - g_adv.popupClosedTick < 150) {
+		return;
+	}
+	if (!g_adv.btnPreset || g_adv.options.empty()) {
+		return;
+	}
+
+	static bool popRegDone = false;
+	if (!popRegDone) {
+		WNDCLASSEXW wc = {};
+		wc.cbSize = sizeof(wc);
+		wc.style = CS_DROPSHADOW;
+		wc.lpfnWndProc = PresetPopupProc;
+		wc.hInstance = g_app.hInst;
+		wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+		wc.lpszClassName = L"MoonlightOBSPresetPopup";
+		RegisterClassExW(&wc);
+		popRegDone = true;
+	}
+
+	RECT btnRc = {};
+	GetWindowRect(g_adv.btnPreset, &btnRc);
+	int popW = btnRc.right - btnRc.left;
+	int pad = g_app.sc(5);
+	int rowH = g_app.sc(30);
+	int popH = pad * 2 + static_cast<int>(g_adv.options.size()) * rowH;
+
+	int x = btnRc.left;
+	int y = btnRc.bottom + g_app.sc(4);
+
+	// Keep popup cleanly inside monitor work area
+	HMONITOR mon = MonitorFromRect(&btnRc, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi = {sizeof(mi)};
+	if (GetMonitorInfoW(mon, &mi)) {
+		if (y + popH > mi.rcWork.bottom) {
+			y = std::max(static_cast<int>(mi.rcWork.top), static_cast<int>(btnRc.top) - popH - g_app.sc(4));
+		}
+	}
+
+	g_adv.popupHoverIndex = g_adv.selectedIndex;
+	g_adv.popupList = CreateWindowExW(WS_EX_TOOLWINDOW, L"MoonlightOBSPresetPopup", nullptr,
+					  WS_POPUP | WS_CLIPCHILDREN, x, y, popW, popH, g_adv.hwnd, nullptr,
+					  g_app.hInst, nullptr);
+	if (g_adv.popupList) {
+		DWORD corner = 2; // DWMWCP_ROUND on Windows 11
+		DwmSetWindowAttribute(g_adv.popupList, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+		COLORREF borderCol = kColInputBorder;
+		DwmSetWindowAttribute(g_adv.popupList, DWMWA_BORDER_COLOR, &borderCol, sizeof(borderCol));
+		ShowWindow(g_adv.popupList, SW_SHOW);
+		UpdateWindow(g_adv.popupList);
+		SetFocus(g_adv.popupList);
+		InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
+	}
+}
+
 void closeAdvDialog(HWND hwnd, bool accepted)
 {
+	closePresetPopup();
 	g_adv.accepted = accepted;
 	// Re-enable owner BEFORE DestroyWindow so focus returns cleanly to Sender without another app jumping in front
 	if (g_app.hwnd) {
@@ -748,22 +1049,6 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		int pad = g_app.sc(20);
 		int w = rc.right - pad * 2;
 
-		g_adv.comboPreset = CreateWindowExW(
-			0, L"COMBOBOX", nullptr,
-			WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
-				CBS_HASSTRINGS,
-			pad, g_app.sc(92), w, g_app.sc(260), hwnd,
-			reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADV_COMBO_PRESET)), g_app.hInst, nullptr);
-		SendMessageW(g_adv.comboPreset, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontBody), TRUE);
-		SetWindowTheme(g_adv.comboPreset, L"DarkMode_CFD", nullptr);
-		SendMessageW(g_adv.comboPreset, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), g_app.sc(28));
-		SendMessageW(g_adv.comboPreset, CB_SETITEMHEIGHT, 0, g_app.sc(26));
-		for (const auto &opt : g_adv.options) {
-			std::wstring wlbl = utf8ToWide(opt.label);
-			SendMessageW(g_adv.comboPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wlbl.c_str()));
-		}
-		SendMessageW(g_adv.comboPreset, CB_SETCURSEL, static_cast<WPARAM>(g_adv.selectedIndex), 0);
-
 		auto mkOwner = [&](const wchar_t *txt, int id, DWORD extra, int x, int y, int bw, int bh) {
 			HWND b = CreateWindowExW(0, L"BUTTON", txt,
 						 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | extra, x, y, bw,
@@ -773,6 +1058,8 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return b;
 		};
 
+		g_adv.btnPreset = mkOwner(L"", IDC_ADV_COMBO_PRESET, 0, pad, g_app.sc(92), w, g_app.sc(36));
+
 		g_adv.btnCancel = mkOwner(L"Cancel", IDC_ADV_BTN_CANCEL, WS_GROUP, pad + w - g_app.sc(254),
 					  rc.bottom - g_app.sc(46), g_app.sc(90), g_app.sc(30));
 		g_adv.btnApply = mkOwner(L"Apply && Restart Sunshine", IDC_ADV_BTN_APPLY, 0, pad + w - g_app.sc(156),
@@ -780,46 +1067,13 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	}
 
-	case WM_MEASUREITEM: {
-		auto *mis = reinterpret_cast<MEASUREITEMSTRUCT *>(lp);
-		if (mis && mis->CtlType == ODT_COMBOBOX && mis->CtlID == IDC_ADV_COMBO_PRESET) {
-			mis->itemHeight = static_cast<UINT>(g_app.sc(26));
-			return TRUE;
-		}
-		break;
-	}
-
-	case WM_CTLCOLORLISTBOX: {
-		HDC hdc = reinterpret_cast<HDC>(wp);
-		SetTextColor(hdc, kColText);
-		SetBkColor(hdc, kColInputBg);
-		return reinterpret_cast<LRESULT>(g_app.brushInput);
-	}
-
 	case WM_DRAWITEM: {
 		auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
-		if (dis && dis->CtlType == ODT_COMBOBOX && dis->CtlID == IDC_ADV_COMBO_PRESET) {
-			bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
-			bool isComboEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
-			COLORREF bg = isComboEdit ? RGB(34, 38, 47) : (isSelected ? RGB(48, 56, 74) : kColInputBg);
-			HBRUSH br = CreateSolidBrush(bg);
-			FillRect(dis->hDC, &dis->rcItem, br);
-			DeleteObject(br);
-			if (dis->itemID != static_cast<UINT>(-1) && dis->itemID < g_adv.options.size()) {
-				std::wstring label = utf8ToWide(g_adv.options[dis->itemID].label);
-				HGDIOBJ oldF = SelectObject(dis->hDC, g_app.fontBody);
-				SetBkMode(dis->hDC, TRANSPARENT);
-				SetTextColor(dis->hDC, kColText);
-				RECT tr = dis->rcItem;
-				tr.left += g_app.sc(8);
-				tr.right -= g_app.sc(8);
-				DrawTextW(dis->hDC, label.c_str(), -1, &tr,
-					  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-				SelectObject(dis->hDC, oldF);
-			}
-			return TRUE;
-		}
 		if (dis && dis->CtlType == ODT_BUTTON) {
+			if (static_cast<int>(dis->CtlID) == IDC_ADV_COMBO_PRESET) {
+				drawCustomDropdownButton(dis);
+				return TRUE;
+			}
 			drawOwnerButton(dis, kColBg);
 			return TRUE;
 		}
@@ -868,7 +1122,7 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		if (g_adv.selectedIndex >= 0 && static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
 			detailTxt = utf8ToWide(g_adv.options[g_adv.selectedIndex].detail);
 		}
-		RECT detRc = {pad, g_app.sc(132), pad + w, g_app.sc(152)};
+		RECT detRc = {pad, g_app.sc(134), pad + w, g_app.sc(154)};
 		DrawTextW(memDc, detailTxt.c_str(), -1, &detRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 		// Honest Gaming Performance Note Card (dynamically measured height)
@@ -905,19 +1159,17 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		}
 		if (id == IDCANCEL) {
+			if (g_adv.popupList) {
+				closePresetPopup();
+				return 0;
+			}
 			closeAdvDialog(hwnd, false);
 			return 0;
 		}
-		if (id == IDC_ADV_COMBO_PRESET && HIWORD(wp) == CBN_SELCHANGE) {
-			LRESULT sel = SendMessageW(g_adv.comboPreset, CB_GETCURSEL, 0, 0);
-			if (sel >= 0 && static_cast<size_t>(sel) < g_adv.options.size()) {
-				g_adv.selectedIndex = static_cast<int>(sel);
-				InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return 0;
-		}
 		if (HIWORD(wp) == BN_CLICKED) {
-			if (id == IDC_ADV_BTN_APPLY) {
+			if (id == IDC_ADV_COMBO_PRESET) {
+				openPresetPopup();
+			} else if (id == IDC_ADV_BTN_APPLY) {
 				closeAdvDialog(hwnd, true);
 			} else if (id == IDC_ADV_BTN_CANCEL) {
 				closeAdvDialog(hwnd, false);
@@ -931,6 +1183,7 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 
 	case WM_DESTROY:
+		closePresetPopup();
 		g_adv.done = true;
 		g_adv.hwnd = nullptr;
 		return 0;
@@ -988,7 +1241,7 @@ void showAdvancedDialog()
 		ReleaseDC(g_app.hwnd, hdc);
 	}
 
-	int noteTop = g_app.sc(164);
+	int noteTop = g_app.sc(168);
 	int noteHeight = g_app.sc(34) + noteBodyH + g_app.sc(14);
 	g_adv.rcNoteCard = {pad, noteTop, pad + innerW, noteTop + noteHeight};
 	int h = noteTop + noteHeight + g_app.sc(62);
