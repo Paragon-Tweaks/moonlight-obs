@@ -127,12 +127,11 @@ UpdateDialog::UpdateDialog(const std::string &currentVersion, const ReleaseInfo 
 	progressBar_->setVisible(false);
 	root->addWidget(progressBar_);
 
-	QColor mutedCol = palette().color(QPalette::PlaceholderText);
 	statusLabel_ = new QLabel(
 		fromStartupPopup_ ? "Dismissing hides notifications for this version until the next release." : "",
 		this);
 	statusLabel_->setWordWrap(true);
-	statusLabel_->setStyleSheet(QString("color: %1;").arg(mutedCol.name()));
+	statusLabel_->setStyleSheet("color: #9aa0a6;");
 	statusLabel_->setVisible(!statusLabel_->text().isEmpty());
 	root->addWidget(statusLabel_);
 

@@ -2276,7 +2276,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 					      g_app.lastPoll.reachable != p->poll.reachable ||
 					      g_app.lastPoll.authRequired != p->poll.authRequired ||
 					      g_app.lanIp != p->ip || g_app.gpu.primaryIsWifi != p->isWifi ||
-					      g_app.lastPoll.pendingPairings.size() != p->poll.pendingPairings.size());
+					      g_app.lastPoll.pendingPairings.size() != p->poll.pendingPairings.size() ||
+					      g_app.lastPoll.pairedClients.size() != p->poll.pairedClients.size());
 			if (!visualChanged && !p->poll.pendingPairings.empty() && !g_app.lastPoll.pendingPairings.empty()) {
 				if (p->poll.pendingPairings.front().id != g_app.lastPoll.pendingPairings.front().id) {
 					visualChanged = true;

@@ -31,7 +31,7 @@ public:
 	~SettingsDialog() override;
 
 private:
-	void refreshTables();
+	void refreshTables(bool force = false);
 	void updateButtonStates();
 	void onPairManualClicked();
 	void onPairDiscoveredClicked();

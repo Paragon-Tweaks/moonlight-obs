@@ -171,12 +171,12 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	discLayout->addLayout(manualRow);
 
 	discoveredTable_ = new QTableWidget(0, 3, discGroup);
-	discoveredTable_->setHorizontalHeaderLabels({"Discovered Gaming PC (Local Network)", "Address", "State"});
+	discoveredTable_->setHorizontalHeaderLabels({"Discovered Gaming PC", "Address", "State"});
 	configureTable(discoveredTable_);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
 	discoveredTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-	discoveredTable_->setColumnWidth(0, 220);
+	discoveredTable_->setColumnWidth(0, 230);
 	discoveredTable_->setColumnWidth(1, 180);
 	connect(discoveredTable_, &QTableWidget::cellDoubleClicked, this, [this](int, int) {
 		if (pairDiscBtn_ && pairDiscBtn_->isEnabled()) {
@@ -186,8 +186,8 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	connect(discoveredTable_, &QTableWidget::itemSelectionChanged, this, &SettingsDialog::updateButtonStates);
 	discLayout->addWidget(discoveredTable_);
 
-	QColor mutedCol = palette().color(QPalette::PlaceholderText);
-	QString mutedCss = QString("color: %1;").arg(mutedCol.name());
+	// Use explicit readable muted gray (OBS QSS dark themes often leave QPalette::PlaceholderText black)
+	const QString mutedCss = QStringLiteral("color: #9aa0a6;");
 
 	auto *discBtns = new QHBoxLayout();
 	auto *scanBtn = new QPushButton("Scan LAN Now", discGroup);
@@ -251,7 +251,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	root->addLayout(footer);
 
 	HostDiscovery::instance().triggerImmediateScan();
-	refreshTables();
+	refreshTables(true);
 
 	refreshTimer_ = new QTimer(this);
 	connect(refreshTimer_, &QTimer::timeout, this, [this]() {
@@ -293,7 +293,7 @@ void SettingsDialog::setStatusMessage(const QString &msg, int severity)
 	statusBanner_->setText(msg.isEmpty() ? " " : msg);
 }
 
-void SettingsDialog::refreshTables()
+void SettingsDialog::refreshTables(bool force)
 {
 	auto pairedHosts = PluginConfig::instance().hosts();
 	auto discovered = HostDiscovery::instance().discoveredHosts();
@@ -307,7 +307,7 @@ void SettingsDialog::refreshTables()
 			     h.macAddress + "|" + (live ? (live->paired ? "1" : "2") : "0") + ";";
 	}
 
-	if (pairedKey != lastPairedKey_) {
+	if (force || pairedKey != lastPairedKey_ || pairedTable_->rowCount() != static_cast<int>(pairedHosts.size())) {
 		lastPairedKey_ = pairedKey;
 		std::string prevSelectedUuid = selectedPairedUuid();
 
@@ -341,6 +341,9 @@ void SettingsDialog::refreshTables()
 		}
 		if (restoreRow >= 0) {
 			pairedTable_->selectRow(restoreRow);
+		} else {
+			pairedTable_->clearSelection();
+			pairedTable_->setCurrentCell(-1, -1);
 		}
 		pairedTable_->blockSignals(false);
 	}
@@ -354,7 +357,8 @@ void SettingsDialog::refreshTables()
 			   (alreadyPaired ? "1" : (needsRepair ? "2" : "0")) + ";";
 	}
 
-	if (discKey != lastDiscoveredKey_) {
+	if (force || discKey != lastDiscoveredKey_ ||
+	    discoveredTable_->rowCount() != static_cast<int>(discovered.size())) {
 		lastDiscoveredKey_ = discKey;
 		std::string prevDiscAddr;
 		int prevDiscRow = discoveredTable_->currentRow();
@@ -396,6 +400,9 @@ void SettingsDialog::refreshTables()
 		}
 		if (restoreDiscRow >= 0) {
 			discoveredTable_->selectRow(restoreDiscRow);
+		} else {
+			discoveredTable_->clearSelection();
+			discoveredTable_->setCurrentCell(-1, -1);
 		}
 		discoveredTable_->blockSignals(false);
 	}
@@ -441,9 +448,7 @@ void SettingsDialog::runPairingFlow(const std::string &address, uint16_t httpPor
 									     : dlg.pairResult().serverInfo.hostname)),
 				 1);
 		HostDiscovery::instance().triggerImmediateScan();
-		lastPairedKey_.clear();
-		lastDiscoveredKey_.clear();
-		refreshTables();
+		refreshTables(true);
 	}
 }
 
@@ -568,17 +573,31 @@ void SettingsDialog::onRemoveSelectedClicked()
 	confirmBox.setWindowTitle("Remove Gaming PC");
 	confirmBox.setTextFormat(Qt::PlainText);
 	confirmBox.setText(
-		QString("Remove \"%1\" from your paired list in OBS? You can pair it again anytime.").arg(name));
+		QString("Remove \"%1\" from your paired list in OBS?\n\nYou can pair it again anytime. (To also remove OBS from Sunshine on your Gaming PC, click Unpair in Moonlight OBS Sender.)")
+			.arg(name));
 	confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
 	confirmBox.setDefaultButton(QMessageBox::No);
 	if (confirmBox.exec() != QMessageBox::Yes) {
 		return;
 	}
 	PluginConfig::instance().removeHost(uuid);
-	setStatusMessage(QString("Removed %1 from paired list.").arg(name), 0);
-	lastPairedKey_.clear();
-	lastDiscoveredKey_.clear();
-	refreshTables();
+	// Best-effort remote /unpair for host servers that support it (Sunshine ignores remote /unpair for security)
+	if (hostOpt) {
+		PairedHost removed = *hostOpt;
+		std::string addr = !removed.manualAddress.empty() ? removed.manualAddress : removed.address;
+		if (!addr.empty()) {
+			std::thread([removed, addr]() {
+				NvHttp http(addr, removed.httpPort, removed.httpsPort, removed.serverCertPem,
+					    !removed.isNvidiaServerSoftware);
+				http.unpair();
+			}).detach();
+		}
+	}
+	setStatusMessage(
+		QString("Removed %1 from OBS. (To also remove it on your Gaming PC, click Unpair in Moonlight OBS Sender.)")
+			.arg(name),
+		0);
+	refreshTables(true);
 }
 
 void SettingsDialog::onScanNowClicked()
