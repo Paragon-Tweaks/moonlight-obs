@@ -15,7 +15,7 @@
 #define SunshineReleasesUrl "https://github.com/SunshineStream/Sunshine/releases"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 
 #ifndef StageDir

@@ -12,7 +12,7 @@
 
 Stream your Gaming PC straight into OBS Studio on your Streaming PC over your local network with **~3 ms delay**, **no capture card**, **no NDI lag**, and **no extra windows to capture**. One installer sets up both your **Gaming PC** and your **Streaming PC** in under 2 minutes.
 
-**[Download Latest Release (`MoonlightOBS-Setup-<version>.exe`)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)**
+**[Download Latest Release (`MoonlightOBS-Setup-<version>.exe`)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)** | **[Changelog](CHANGELOG.md)**
 
 One signed Windows installer for both PCs: pick **Gaming PC** to auto-install/tune Sunshine + the native **Moonlight OBS Sender** pairing app (no browser or SSL warnings needed), or **Streaming PC** to install the universal **OBS Studio 31.1 / 32 / 33** plugin.
 
@@ -25,6 +25,16 @@ One signed Windows installer for both PCs: pick **Gaming PC** to auto-install/tu
     <td align="center" valign="top" width="48%">
       <img src="assets/screenshots/host-settings.png" alt="Moonlight OBS Settings for LAN discovery, pairing, and updates" width="100%" /><br />
       <sub><strong>One-Time LAN Discovery, Pairing &amp; Update Settings</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="52%">
+      <img src="assets/screenshots/sender-main.png" alt="Moonlight OBS Sender Gaming PC companion app with native PIN pairing and GPU auto-optimizer" width="100%" /><br />
+      <sub><strong>Moonlight OBS Sender (Gaming PC Companion App)</strong></sub>
+    </td>
+    <td align="center" valign="top" width="48%">
+      <img src="assets/screenshots/sender-advanced.png" alt="Moonlight OBS Sender Advanced Encoder Tuning preset dropdown" width="100%" /><br />
+      <sub><strong>Zero-FPS-Impact GPU Encoder Preset Selector</strong></sub>
     </td>
   </tr>
 </table>

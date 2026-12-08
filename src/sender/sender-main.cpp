@@ -44,7 +44,7 @@
 #endif
 
 #ifndef MOONLIGHT_SENDER_VERSION
-#define MOONLIGHT_SENDER_VERSION "0.2.0"
+#define MOONLIGHT_SENDER_VERSION "0.2.1"
 #endif
 
 using namespace moonlight_sender;

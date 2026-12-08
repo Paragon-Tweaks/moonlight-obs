@@ -393,9 +393,31 @@ try {
         $ghArgs = @(
             "release", "create", $TagName,
             "--repo", $repoSlug,
-            "--title", "Moonlight OBS $TagName",
-            "--generate-notes"
+            "--title", "Moonlight OBS $TagName"
         )
+
+        # Prefer matching section from CHANGELOG.md when present so published releases get clean notes automatically
+        $notesFilePath = $null
+        $changelogPath = Join-Path $RepoRoot "CHANGELOG.md"
+        if (Test-Path -LiteralPath $changelogPath) {
+            $clText = Get-Content -LiteralPath $changelogPath -Raw -Encoding UTF8
+            $escapedVer = [regex]::Escape($Version)
+            $m = [regex]::Match($clText, "(?ms)^## \[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)")
+            if ($m.Success -and $m.Groups[1].Value.Trim().Length -gt 0) {
+                $sectionText = ($m.Groups[1].Value.Trim() -replace '(\r?\n)+---\s*$', '').Trim()
+                $body = "## What's New in Moonlight OBS $TagName`n`n" + $sectionText + "`n`n### Downloads`n" +
+                    "- **``MoonlightOBS-Setup-$Version.exe``** (Recommended): Signed Windows installer for both your **Gaming PC** and **Streaming PC**.`n" +
+                    "- **``moonlight-obs-$Version-windows-x64.zip``**: Portable Streaming PC OBS plugin archive (extract into ``C:\ProgramData\obs-studio\plugins\``).`n" +
+                    "- **``SHA256SUMS.txt``**: SHA-256 checksums for both release files.`n"
+                $notesFilePath = Join-Path $DistDir "release-notes-$TagName.md"
+                [System.IO.File]::WriteAllText($notesFilePath, $body, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+        if ($notesFilePath) {
+            $ghArgs += @("--notes-file", $notesFilePath)
+        } else {
+            $ghArgs += "--generate-notes"
+        }
         if ($Draft) { $ghArgs += "--draft" }
         $ghArgs += @($InstallerPath, $PortableZip, $ChecksumsPath)
 
