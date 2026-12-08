@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -94,6 +95,31 @@ constexpr const char *kRes1080p = "1920x1080";
 constexpr const char *kRes1440p = "2560x1440";
 constexpr const char *kRes4k = "3840x2160";
 constexpr const char *kResCustom = "custom";
+
+uint64_t steadyNowNs()
+{
+	return static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+			.count());
+}
+
+std::string pickDefaultPairedHostUuid()
+{
+	auto hosts = PluginConfig::instance().hosts();
+	if (hosts.empty()) {
+		return {};
+	}
+	// Prefer a host that is not known to have been unpaired on the Gaming PC
+	for (const auto &h : hosts) {
+		auto live = HostDiscovery::instance().findByUuid(h.uuid);
+		std::string displayIp = !h.manualAddress.empty() ? h.manualAddress : h.address;
+		if (live && !live->paired && live->address == displayIp) {
+			continue;
+		}
+		return h.uuid;
+	}
+	return hosts.front().uuid;
+}
 
 speaker_layout toObsSpeakerLayout(int channelCount)
 {
@@ -208,6 +234,7 @@ public:
 		}
 		cbs.onAudioFrame = [this](const DecodedAudioFrame &daf) { handleAudioFrame(daf); };
 		cbs.onClearVideoFrame = [this]() { clearVideoFrame(); };
+		cbs.onFlushVideoQueue = [this]() { flushVideoQueue(); };
 		cbs.onStatusChanged = [this](const StatusSnapshot &snap) {
 			if (snap.state == ConnectionState::Streaming) {
 				maybeAutoRefreshAppsAsync();
@@ -242,6 +269,9 @@ public:
 		StreamSettings cfg = parseSettings(settings);
 		cfg.preferredAdapterIndex = obsAdapterIndex_;
 		lowestLatencyUnbuffered_.store(cfg.lowestLatencyUnbuffered, std::memory_order_relaxed);
+		if (cfg.obsFrameIntervalNs > 0) {
+			obsFrameIntervalNs_.store(cfg.obsFrameIntervalNs, std::memory_order_relaxed);
+		}
 		int bbMode = static_cast<int>(obs_data_get_int(settings, kPropBlackBarMode));
 		if (bbMode < 0 || bbMode > static_cast<int>(BlackBarMode::Stretch16x10)) {
 			bbMode = 0;
@@ -349,10 +379,12 @@ public:
 			constexpr uint64_t kMinSmoothDelayNs = 2000000ULL;  // 2 ms
 			constexpr uint64_t kMaxSmoothDelayNs = 20000000ULL; // 20 ms
 			constexpr uint64_t kMaxUnbufferedDelayNs = 2000000ULL;
-			uint64_t targetDelayNs = unbuffered
-							 ? std::min<uint64_t>(p95JitterNs, kMaxUnbufferedDelayNs)
-							 : std::clamp<uint64_t>(p95JitterNs, kMinSmoothDelayNs,
-										kMaxSmoothDelayNs);
+			uint64_t targetDelayNs = 0;
+			if (renderMode_ != RenderMode::CpuBgra) {
+				targetDelayNs = unbuffered ? std::min<uint64_t>(p95JitterNs, kMaxUnbufferedDelayNs)
+							   : std::clamp<uint64_t>(p95JitterNs, kMinSmoothDelayNs,
+										  kMaxSmoothDelayNs);
+			}
 
 			// Slew smoothly so audio presentation timestamps remain monotonic and glitch-free
 			constexpr uint64_t kMaxStepUpNs = 500000ULL;   // +0.5 ms/tick
@@ -378,7 +410,22 @@ public:
 				}
 
 				if (bestOffset < gpuFifoCount_) {
-					// Latch newest eligible frame and drop older superseded FIFO frames
+					// When host FPS matches OBS FPS (within ~18%) in buffered mode, avoid
+					// duplicate+drop micro-judder at the cutoff boundary by advancing one frame
+					// when the second eligible frame barely crossed cutoffNs.
+					const uint64_t obsIntervalNs =
+						obsFrameIntervalNs_.load(std::memory_order_relaxed);
+					if (!unbuffered && obsIntervalNs > 0 && emaIntervalNs_ > 0 &&
+					    emaIntervalNs_ >= (obsIntervalNs * 85ULL) / 100ULL && gpuFifoCount_ <= 2 &&
+					    bestOffset == 1) {
+						const auto &newestEligible =
+							gpuFifo_[(gpuFifoHead_ + bestOffset) % kGpuFifoCapacity];
+						if (cutoffNs >= newestEligible.arrivalNs &&
+						    (cutoffNs - newestEligible.arrivalNs) < (obsIntervalNs / 2ULL)) {
+							bestOffset = 0;
+						}
+					}
+					// Latch chosen eligible frame and drop any older superseded FIFO frames
 					latchedGpuFrame_ = gpuFifo_[(gpuFifoHead_ + bestOffset) % kGpuFifoCapacity];
 					hasLatchedGpuFrame_ = true;
 					gpuFifoHead_ = (gpuFifoHead_ + bestOffset + 1) % kGpuFifoCapacity;
@@ -1188,6 +1235,8 @@ private:
 
 	void clearVideoFrame()
 	{
+		const uint64_t baseDelayNs =
+			lowestLatencyUnbuffered_.load(std::memory_order_relaxed) ? 0ULL : 2000000ULL;
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
 			hasFrame_ = false;
@@ -1200,14 +1249,50 @@ private:
 			emaIntervalNs_ = 0;
 			jitterWriteIdx_ = 0;
 			jitterCount_ = 0;
+			currentAdaptiveDelayNs_ = baseDelayNs;
 		}
+		adaptiveDelayNs_.store(baseDelayNs, std::memory_order_relaxed);
 		resetZeroCopyFallback_.store(true, std::memory_order_relaxed);
 		publishReservedSlotMask(0);
 	}
 
+	void flushVideoQueue()
+	{
+		const uint64_t baseDelayNs =
+			lowestLatencyUnbuffered_.load(std::memory_order_relaxed) ? 0ULL : 2000000ULL;
+		uint32_t maskToPublish = 0;
+		{
+			std::lock_guard<std::mutex> lock(frameMutex_);
+			gpuFifoHead_ = 0;
+			gpuFifoCount_ = 0;
+			lastGpuArrivalNs_ = 0;
+			emaIntervalNs_ = 0;
+			jitterWriteIdx_ = 0;
+			jitterCount_ = 0;
+			currentAdaptiveDelayNs_ = baseDelayNs;
+			maskToPublish = computeReservedSlotMaskLocked();
+		}
+		adaptiveDelayNs_.store(baseDelayNs, std::memory_order_relaxed);
+		publishReservedSlotMask(maskToPublish);
+	}
+
 	void handleGpuVideoFrame(const GpuSharedFrame &gf)
 	{
-		const uint64_t arrivalNs = os_gettime_ns();
+		// Map the decoder's steady_clock blt-submit timestamp onto OBS's clock via bounded age subtraction
+		// so deferred D3D11 zero-copy frames preserve their true arrival time instead of getting stamped
+		// back-to-back with the next frame.
+		const uint64_t nowObsNs = os_gettime_ns();
+		uint64_t arrivalNs = nowObsNs;
+		if (gf.timestampNs > 0) {
+			const uint64_t nowSteadyNs = steadyNowNs();
+			if (nowSteadyNs >= gf.timestampNs) {
+				const uint64_t ageNs = nowSteadyNs - gf.timestampNs;
+				constexpr uint64_t kMaxFrameAgeNs = 200000000ULL; // 200 ms safety clamp
+				if (ageNs <= kMaxFrameAgeNs && nowObsNs > ageNs) {
+					arrivalNs = nowObsNs - ageNs;
+				}
+			}
+		}
 		bool firstGpuFrame = false;
 		uint32_t maskToPublish = 0;
 		{
@@ -1240,7 +1325,9 @@ private:
 					}
 				}
 			}
-			lastGpuArrivalNs_ = arrivalNs;
+			if (arrivalNs > lastGpuArrivalNs_) {
+				lastGpuArrivalNs_ = arrivalNs;
+			}
 
 			QueuedGpuFrame qf;
 			qf.slot = gf.slotIndex % kGpuSlots;
@@ -1306,6 +1393,10 @@ private:
 				gpuFifoHead_ = 0;
 				gpuFifoCount_ = 0;
 				hasLatchedGpuFrame_ = false;
+				lastGpuArrivalNs_ = 0;
+				emaIntervalNs_ = 0;
+				jitterWriteIdx_ = 0;
+				jitterCount_ = 0;
 				clearGpuMask = true;
 			}
 			renderMode_ = RenderMode::CpuBgra;
@@ -1370,6 +1461,7 @@ private:
 	uint64_t emaIntervalNs_ = 0;
 	uint64_t currentAdaptiveDelayNs_ = 2000000ULL;
 	std::atomic<uint64_t> adaptiveDelayNs_{2000000ULL};
+	std::atomic<uint64_t> obsFrameIntervalNs_{16666667ULL};
 	std::atomic<bool> lowestLatencyUnbuffered_{false};
 	std::atomic<uint32_t> lastPublishedSlotMask_{0};
 	uint64_t lastAudioTimestampNs_ = 0;
@@ -1489,9 +1581,8 @@ bool onManageHostsClicked(obs_properties_t *props, obs_property_t * /*prop*/, vo
 	}
 	// If no host was selected yet and the user just paired one, auto-select it immediately!
 	if (ctx && ctx->selectedHostUuid().empty() && ctx->source()) {
-		auto hosts = PluginConfig::instance().hosts();
-		if (!hosts.empty()) {
-			const std::string &newUuid = hosts.front().uuid;
+		const std::string newUuid = pickDefaultPairedHostUuid();
+		if (!newUuid.empty()) {
 			obs_data_t *s = obs_source_get_settings(ctx->source());
 			if (s) {
 				obs_data_set_string(s, kPropHostUuid, newUuid.c_str());
@@ -1518,10 +1609,7 @@ bool onRefreshAppsClicked(obs_properties_t *props, obs_property_t * /*prop*/, vo
 	}
 	std::string targetUuid = ctx->selectedHostUuid();
 	if (targetUuid.empty()) {
-		auto hosts = PluginConfig::instance().hosts();
-		if (!hosts.empty()) {
-			targetUuid = hosts.front().uuid;
-		}
+		targetUuid = pickDefaultPairedHostUuid();
 	}
 	if (!targetUuid.empty()) {
 		ctx->refreshAppsForHost(targetUuid);
@@ -1668,8 +1756,8 @@ enum gs_color_space moonlight_source_get_color_space(void *data, size_t count,
 
 void moonlight_source_defaults(obs_data_t *settings)
 {
-	auto hosts = PluginConfig::instance().hosts();
-	obs_data_set_default_string(settings, kPropHostUuid, hosts.empty() ? "" : hosts.front().uuid.c_str());
+	const std::string defaultUuid = pickDefaultPairedHostUuid();
+	obs_data_set_default_string(settings, kPropHostUuid, defaultUuid.c_str());
 	obs_data_set_default_int(settings, kPropAppId, 0);
 
 	obs_data_set_default_string(settings, kPropResolution, kResMatchObs);
@@ -1718,10 +1806,7 @@ obs_properties_t *moonlight_source_properties(void *data)
 					OBS_COMBO_FORMAT_INT);
 	std::string activeUuid = ctx ? ctx->selectedHostUuid() : "";
 	if (activeUuid.empty()) {
-		auto hosts = PluginConfig::instance().hosts();
-		if (!hosts.empty()) {
-			activeUuid = hosts.front().uuid;
-		}
+		activeUuid = pickDefaultPairedHostUuid();
 	}
 	populateAppList(appProp, ctx, activeUuid);
 	obs_properties_add_button2(props, kPropRefreshApps, obs_module_text("Prop.RefreshApps"), onRefreshAppsClicked,

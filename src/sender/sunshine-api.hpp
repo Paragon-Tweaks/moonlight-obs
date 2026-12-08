@@ -83,6 +83,8 @@ struct SunshineCredentials {
 	std::string username;
 	std::string password;
 	bool valid() const { return !username.empty() && !password.empty(); }
+	bool operator==(const SunshineCredentials &o) const { return username == o.username && password == o.password; }
+	bool operator!=(const SunshineCredentials &o) const { return !(*this == o); }
 };
 
 class SunshineApi {
@@ -136,6 +138,9 @@ public:
 
 	// Loopback HTTPS REST API calls to https://127.0.0.1:47990
 	static ApiPollResult pollStatus(const SunshineCredentials &creds, uint16_t webPort = kDefaultWebPort);
+	static bool getPendingPairings(const SunshineCredentials &creds, std::vector<PendingPairing> &outPairings,
+				       bool &outAuthRequired, std::string &outError,
+				       uint16_t webPort = kDefaultWebPort);
 	static bool submitPin(const SunshineCredentials &creds, const std::string &pairingId, const std::string &pin,
 			      const std::string &clientName, std::string &outError, uint16_t webPort = kDefaultWebPort);
 	static bool cancelPairing(const SunshineCredentials &creds, const std::string &pairingId, std::string &outError,

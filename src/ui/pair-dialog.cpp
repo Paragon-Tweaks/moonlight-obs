@@ -230,7 +230,9 @@ void PairDialog::finishPairingOnUiThread(PairResult res)
 		errText = "Incorrect PIN entered on Gaming PC. Click Try Again for a fresh PIN.";
 		break;
 	case PairState::AlreadyInProgress:
-		errText = "Another pairing attempt is already in progress on the Gaming PC.";
+		errText = "A previous pairing request is still open on your Gaming PC. "
+			  "Click Cancel on the PIN prompt in Moonlight OBS Sender (on your Gaming PC), "
+			  "then click Try Again here.";
 		break;
 	default:
 		errText = QString::fromStdString(result_.errorMessage.empty() ? "Pairing failed." : result_.errorMessage);

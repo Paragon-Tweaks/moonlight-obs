@@ -17,6 +17,7 @@
 class QCheckBox;
 class QLabel;
 class QLineEdit;
+class QPoint;
 class QPushButton;
 class QTableWidget;
 class QTimer;
@@ -37,7 +38,7 @@ private:
 	void onPairDiscoveredClicked();
 	void onTestSelectedClicked();
 	void onWolSelectedClicked();
-	void onRemoveSelectedClicked();
+	void onPairedTableContextMenu(const QPoint &pos);
 	void onScanNowClicked();
 	void onClientNameEdited();
 	void onCheckUpdatesClicked();
@@ -50,7 +51,6 @@ private:
 	QTableWidget *discoveredTable_ = nullptr;
 	QPushButton *testBtn_ = nullptr;
 	QPushButton *wolBtn_ = nullptr;
-	QPushButton *removeBtn_ = nullptr;
 	QPushButton *pairDiscBtn_ = nullptr;
 	QPushButton *checkUpdatesBtn_ = nullptr;
 	QCheckBox *autoUpdateCheck_ = nullptr;

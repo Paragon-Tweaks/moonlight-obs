@@ -24,6 +24,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QPalette>
@@ -128,32 +129,30 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 	pairedTable_->setColumnWidth(0, 180);
 	pairedTable_->setColumnWidth(1, 165);
 	pairedTable_->setColumnWidth(3, 145);
+	pairedTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+	connect(pairedTable_, &QWidget::customContextMenuRequested, this, &SettingsDialog::onPairedTableContextMenu);
 	pairedLayout->addWidget(pairedTable_);
 
 	auto *pairedBtns = new QHBoxLayout();
 	testBtn_ = new QPushButton("Test Connection", pairedGroup);
 	wolBtn_ = new QPushButton("Wake-on-LAN", pairedGroup);
-	removeBtn_ = new QPushButton("Remove", pairedGroup);
 	testBtn_->setAutoDefault(false);
 	wolBtn_->setAutoDefault(false);
-	removeBtn_->setAutoDefault(false);
 	auto *unpairHint = new QLabel("How to unpair?", pairedGroup);
 	unpairHint->setCursor(Qt::WhatsThisCursor);
 	unpairHint->setStyleSheet("QLabel { color: #9aa0a6; text-decoration: underline; padding: 0 6px; } "
 				  "QLabel:hover { color: #e2e6ee; }");
 	unpairHint->setToolTip(
-		"Removing a PC here only clears it from OBS.\n\n"
-		"To fully unpair so OBS cannot reconnect without a new PIN, open Moonlight OBS Sender "
-		"on your Gaming PC and click Unpair.");
+		"Unpairing is done on your Gaming PC.\n\n"
+		"Open Moonlight OBS Sender on your Gaming PC, select this Streaming PC under "
+		"Paired Streaming PCs, and click Unpair. OBS will automatically move it out of this list.");
 	connect(testBtn_, &QPushButton::clicked, this, &SettingsDialog::onTestSelectedClicked);
 	connect(wolBtn_, &QPushButton::clicked, this, &SettingsDialog::onWolSelectedClicked);
-	connect(removeBtn_, &QPushButton::clicked, this, &SettingsDialog::onRemoveSelectedClicked);
 	connect(pairedTable_, &QTableWidget::itemSelectionChanged, this, &SettingsDialog::updateButtonStates);
 	pairedBtns->addWidget(testBtn_);
 	pairedBtns->addWidget(wolBtn_);
 	pairedBtns->addStretch();
 	pairedBtns->addWidget(unpairHint);
-	pairedBtns->addWidget(removeBtn_);
 	pairedLayout->addLayout(pairedBtns);
 	root->addWidget(pairedGroup);
 
@@ -307,28 +306,38 @@ void SettingsDialog::refreshTables(bool force)
 	auto pairedHosts = PluginConfig::instance().hosts();
 	auto discovered = HostDiscovery::instance().discoveredHosts();
 
-	// Build stable snapshot keys so we never rebuild / scroll-jump tables when nothing changed
+	// Display-only filter: hide a saved host from "Paired Gaming PCs" when the Gaming PC at its
+	// expected IP explicitly reports unpaired (after clicking Unpair in Moonlight OBS Sender).
+	// PluginConfig on disk stays untouched (preserves scene host_uuid on re-pair and Mythos M2).
+	std::vector<PairedHost> visiblePaired;
+	visiblePaired.reserve(pairedHosts.size());
 	std::string pairedKey;
 	for (const auto &h : pairedHosts) {
 		auto live = HostDiscovery::instance().findByUuid(h.uuid);
 		std::string displayIp = !h.manualAddress.empty() ? h.manualAddress : h.address;
+		if (live && !live->paired && live->address == displayIp) {
+			continue;
+		}
+		visiblePaired.push_back(h);
 		pairedKey += h.uuid + "|" + h.name + "|" + displayIp + ":" + std::to_string(h.httpPort) + "|" +
 			     h.macAddress + "|" + (live ? (live->paired ? "1" : "2") : "0") + ";";
 	}
 
-	if (force || pairedKey != lastPairedKey_ || pairedTable_->rowCount() != static_cast<int>(pairedHosts.size())) {
+	if (force || pairedKey != lastPairedKey_ ||
+	    pairedTable_->rowCount() != static_cast<int>(visiblePaired.size())) {
 		lastPairedKey_ = pairedKey;
 		std::string prevSelectedUuid = selectedPairedUuid();
 
 		pairedTable_->blockSignals(true);
-		pairedTable_->setRowCount(static_cast<int>(pairedHosts.size()));
+		pairedTable_->setRowCount(static_cast<int>(visiblePaired.size()));
 		int restoreRow = -1;
-		for (int i = 0; i < static_cast<int>(pairedHosts.size()); ++i) {
-			const auto &h = pairedHosts[i];
+		for (int i = 0; i < static_cast<int>(visiblePaired.size()); ++i) {
+			const auto &h = visiblePaired[i];
 			auto live = HostDiscovery::instance().findByUuid(h.uuid);
 
 			auto *nameItem = new QTableWidgetItem(QString::fromStdString(h.name.empty() ? h.address : h.name));
 			nameItem->setData(Qt::UserRole, QString::fromStdString(h.uuid));
+			nameItem->setData(Qt::UserRole + 1, !live.has_value()); // true only when Offline / Waiting...
 
 			std::string displayIp = !h.manualAddress.empty() ? h.manualAddress : h.address;
 			auto *addrItem = new QTableWidgetItem(
@@ -361,9 +370,8 @@ void SettingsDialog::refreshTables(bool force)
 	for (const auto &d : discovered) {
 		auto existing = PluginConfig::instance().findHostByUuid(d.uuid);
 		bool alreadyPaired = (existing && existing->isPaired() && d.paired);
-		bool needsRepair = (existing && existing->isPaired() && !d.paired);
 		discKey += d.uuid + "|" + d.name + "|" + d.address + ":" + std::to_string(d.httpPort) + "|" +
-			   (alreadyPaired ? "1" : (needsRepair ? "2" : "0")) + ";";
+			   (alreadyPaired ? "1" : "0") + ";";
 	}
 
 	if (force || discKey != lastDiscoveredKey_ ||
@@ -389,14 +397,11 @@ void SettingsDialog::refreshTables(bool force)
 			nameItem->setData(Qt::UserRole + 1, static_cast<int>(d.httpPort));
 
 			bool alreadyPaired = (existing && existing->isPaired() && d.paired);
-			bool needsRepair = (existing && existing->isPaired() && !d.paired);
 			nameItem->setData(Qt::UserRole + 2, alreadyPaired);
-			nameItem->setData(Qt::UserRole + 3, needsRepair);
 
 			auto *addrItem = new QTableWidgetItem(
 				QString("%1:%2").arg(QString::fromStdString(d.address)).arg(d.httpPort));
-			QString st = alreadyPaired ? "Already Paired"
-						   : (needsRepair ? "Needs Re-pair" : "Ready to Pair");
+			QString st = alreadyPaired ? "Already Paired" : "Ready to Pair";
 			auto *stateItem = new QTableWidgetItem(st);
 
 			discoveredTable_->setItem(i, 0, nameItem);
@@ -425,8 +430,6 @@ void SettingsDialog::updateButtonStates()
 		testBtn_->setEnabled(hasPairedSel);
 	if (wolBtn_)
 		wolBtn_->setEnabled(hasPairedSel);
-	if (removeBtn_)
-		removeBtn_->setEnabled(hasPairedSel);
 
 	if (pairDiscBtn_) {
 		int row = discoveredTable_->currentRow();
@@ -437,9 +440,6 @@ void SettingsDialog::updateButtonStates()
 		} else if (item->data(Qt::UserRole + 2).toBool()) {
 			pairDiscBtn_->setText("Already Paired");
 			pairDiscBtn_->setEnabled(false);
-		} else if (item->data(Qt::UserRole + 3).toBool()) {
-			pairDiscBtn_->setText("Re-pair Selected...");
-			pairDiscBtn_->setEnabled(true);
 		} else {
 			pairDiscBtn_->setText("Pair Selected...");
 			pairDiscBtn_->setEnabled(true);
@@ -524,9 +524,10 @@ void SettingsDialog::onTestSelectedClicked()
 				      .arg(QString::fromStdString(targetIp), QString::fromStdString(res.errorMessage));
 			sev = 2;
 		} else if (!info.paired) {
-			msg = QString("%1 is online, but needs to be re-paired. Click Pair by IP to pair again.")
+			msg = QString("%1 is online, but needs to be re-paired. Select it below or click Pair by IP to pair again.")
 				      .arg(QString::fromStdString(info.hostname));
 			sev = 2;
+			HostDiscovery::instance().triggerImmediateScan();
 		} else {
 			msg = QString("Connected to %1 (%2). Found %3 app(s) ready to stream.")
 				      .arg(QString::fromStdString(info.hostname))
@@ -568,40 +569,44 @@ void SettingsDialog::onWolSelectedClicked()
 			 ok ? 1 : 2);
 }
 
-void SettingsDialog::onRemoveSelectedClicked()
+void SettingsDialog::onPairedTableContextMenu(const QPoint &pos)
 {
-	std::string uuid = selectedPairedUuid();
+	auto *item = pairedTable_->itemAt(pos);
+	if (!item) {
+		return;
+	}
+	int row = item->row();
+	auto *nameItem = pairedTable_->item(row, 0);
+	if (!nameItem || !nameItem->data(Qt::UserRole + 1).toBool()) {
+		return; // Only offer Forget on permanently offline / retired PCs; online unpairing lives on the Gaming PC
+	}
+	std::string uuid = nameItem->data(Qt::UserRole).toString().toStdString();
 	if (uuid.empty()) {
 		return;
 	}
+
+	QMenu menu(this);
+	QAction *forgetAct = menu.addAction("Forget Offline PC...");
+	if (menu.exec(pairedTable_->viewport()->mapToGlobal(pos)) != forgetAct) {
+		return;
+	}
+
 	auto hostOpt = PluginConfig::instance().findHostByUuid(uuid);
 	QString name = hostOpt ? QString::fromStdString(hostOpt->name.empty() ? hostOpt->address : hostOpt->name)
 			       : "this Gaming PC";
 	QMessageBox confirmBox(this);
 	confirmBox.setIcon(QMessageBox::Question);
-	confirmBox.setWindowTitle("Remove Gaming PC");
+	confirmBox.setWindowTitle("Forget Offline Gaming PC");
 	confirmBox.setTextFormat(Qt::PlainText);
-	confirmBox.setText(
-		QString("Remove \"%1\" from your paired list in OBS? You can pair it again anytime.").arg(name));
+	confirmBox.setText(QString("Forget offline PC \"%1\" from OBS? If it comes back online later, you can pair it again anytime.")
+				   .arg(name));
 	confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
 	confirmBox.setDefaultButton(QMessageBox::No);
 	if (confirmBox.exec() != QMessageBox::Yes) {
 		return;
 	}
 	PluginConfig::instance().removeHost(uuid);
-	// Best-effort remote /unpair for host servers that support it (Sunshine ignores remote /unpair for security)
-	if (hostOpt) {
-		PairedHost removed = *hostOpt;
-		std::string addr = !removed.manualAddress.empty() ? removed.manualAddress : removed.address;
-		if (!addr.empty()) {
-			std::thread([removed, addr]() {
-				NvHttp http(addr, removed.httpPort, removed.httpsPort, removed.serverCertPem,
-					    !removed.isNvidiaServerSoftware);
-				http.unpair();
-			}).detach();
-		}
-	}
-	setStatusMessage(QString("Removed %1 from paired list.").arg(name), 0);
+	setStatusMessage(QString("Forgot offline PC %1.").arg(name), 0);
 	refreshTables(true);
 }
 

@@ -29,6 +29,13 @@ uint64_t steadyNowSec()
 			.count());
 }
 
+uint64_t steadyNowMs()
+{
+	return static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+			.count());
+}
+
 } // namespace
 
 std::mutex MoonlightSession::s_globalMutex;
@@ -224,6 +231,7 @@ bool MoonlightSession::start(const ServerInfo &serverInfo, const std::string &ho
 	logWindowSec_.store(0, std::memory_order_relaxed);
 	logWindowCount_.store(0, std::memory_order_relaxed);
 	logSuppressedCount_.store(0, std::memory_order_relaxed);
+	lastAudioFrameTimeMs_.store(0, std::memory_order_relaxed);
 
 	callbacks_ = std::move(callbacks);
 	if (settings.enableYuv444 && callbacks_.onLog) {
@@ -374,6 +382,11 @@ uint64_t MoonlightSession::lastVideoFrameTimeMs() const
 	return videoDecoder_.lastFrameTimeMs();
 }
 
+uint64_t MoonlightSession::lastAudioFrameTimeMs() const
+{
+	return lastAudioFrameTimeMs_.load(std::memory_order_relaxed);
+}
+
 // --- Static moonlight-common-c callbacks ---
 
 int MoonlightSession::cbDrSetup(int videoFormat, int width, int height, int redrawRate, void * /*context*/,
@@ -432,6 +445,9 @@ void MoonlightSession::cbArDecodeAndPlaySample(char *sampleData, int sampleLengt
 	MoonlightSession *self = s_activeInstance;
 	if (!self || self->stopping_.load(std::memory_order_relaxed)) {
 		return;
+	}
+	if (sampleData != nullptr && sampleLength > 0) {
+		self->lastAudioFrameTimeMs_.store(steadyNowMs(), std::memory_order_relaxed);
 	}
 	self->audioDecoder_.decodeAndPlaySample(sampleData, sampleLength);
 }

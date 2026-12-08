@@ -585,16 +585,20 @@ int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint,
 			}
 
 			if (!skippedRedundantBlt) {
+				// Capture blt-submission steady timestamp AFTER avcodec_receive_frame() so
+				// normal FFmpeg decode time does not eat into OBS's 2 ms pacing buffer while
+				// deferred frames preserve their true arrival time on the next frame's callback.
+				const uint64_t bltSubmitNs = (timestampNs > 0) ? steadyNowNs() : 0;
 				GpuSharedFrame gpuFrame;
 				GpuSharedFrame completedPending;
 				bool hasCompletedPending = false;
 				ZeroCopyStatus zcStatus = d3d11ZeroCopy_.processFrame(
-					hwDeviceCtx_, frame_, hdrHint, csHint, timestampNs, frameIntervalUs_, gpuFrame,
+					hwDeviceCtx_, frame_, hdrHint, csHint, bltSubmitNs, frameIntervalUs_, gpuFrame,
 					&completedPending, &hasCompletedPending);
 				if (zcStatus == ZeroCopyStatus::Ready) {
 					usingZeroCopy_ = true;
 					deliveredZeroCopy = true;
-					lastGpuBltNs_ = timestampNs > 0 ? timestampNs : steadyNowNs();
+					lastGpuBltNs_ = bltSubmitNs > 0 ? bltSubmitNs : steadyNowNs();
 					lastBltW_ = frame_->width;
 					lastBltH_ = frame_->height;
 					lastBltHdrHint_ = hdrHint;

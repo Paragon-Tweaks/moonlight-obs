@@ -31,6 +31,7 @@ public:
 		GpuVideoFrameCallback onGpuVideoFrame;
 		AudioFrameCallback onAudioFrame;
 		std::function<void()> onClearVideoFrame;
+		std::function<void()> onFlushVideoQueue;
 		std::function<void(const StatusSnapshot &)> onStatusChanged;
 		std::function<void(const std::string &)> onLog;
 	};

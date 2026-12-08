@@ -27,6 +27,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -235,6 +236,24 @@ enum class Card2Mode {
 	Checking,
 };
 
+// Shared across detached worker threads so closing Sender while a WinHTTP request is in flight
+// can never touch destroyed globals or post to a destroyed HWND.
+struct WorkerBridge {
+	std::mutex mutex;
+	HWND hwnd = nullptr;
+	bool alive = true;
+	SunshineCredentials creds;
+
+	bool post(UINT msg, WPARAM wp, LPARAM lp)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (!alive || !hwnd) {
+			return false;
+		}
+		return PostMessageW(hwnd, msg, wp, lp) != FALSE;
+	}
+};
+
 struct AppState {
 	HINSTANCE hInst = nullptr;
 	HWND hwnd = nullptr;
@@ -268,7 +287,6 @@ struct AppState {
 	HWND btnRefresh = nullptr;
 	HWND btnWebUi = nullptr;
 	HWND btnUpdates = nullptr;
-	HWND tooltipWnd = nullptr;
 
 	// Frame rectangles for custom-bordered edits & listbox (updated in layoutControls)
 	RECT rcFramePin = {};
@@ -276,12 +294,10 @@ struct AppState {
 	RECT rcFrameUser = {};
 	RECT rcFramePass = {};
 	RECT rcFrameList = {};
-	RECT rcUnpairHelp = {};
 	RECT rcFeedback = {};
 
 	HWND hoveredBtn = nullptr;
 	HWND focusedEdit = nullptr;
-	bool hoverUnpairHelp = false;
 
 	// Live data
 	std::string pcName;
@@ -295,16 +311,17 @@ struct AppState {
 	ApiPollResult lastPoll;
 	Card2Mode lastCard2Mode = Card2Mode::Checking;
 	std::vector<std::string> cachedClientLabels;
+	std::vector<std::string> cachedClientUuids;
 	std::string lastAnnouncedPairingId;
 	std::string activePairingId;
+	std::string activePairingAddress;
 	std::string feedbackText;
 	bool feedbackIsError = false;
 	bool feedbackIsSuccess = false;
 	bool busyAction = false;
 	bool checkingUpdates = false;
 
-	std::mutex credsMutex;
-	SunshineCredentials creds;
+	std::shared_ptr<WorkerBridge> bridge = std::make_shared<WorkerBridge>();
 
 	std::atomic<bool> stopPolling{false};
 	std::mutex pollCvMutex;
@@ -588,7 +605,7 @@ void drawOwnerListItem(const DRAWITEMSTRUCT *dis)
 void updateUnpairButtonState()
 {
 	int sel = static_cast<int>(SendMessageW(g_app.listClients, LB_GETCURSEL, 0, 0));
-	bool hasSel = (sel != LB_ERR && sel >= 0 && sel < static_cast<int>(g_app.lastPoll.pairedClients.size()));
+	bool hasSel = (sel != LB_ERR && sel >= 0 && sel < static_cast<int>(g_app.cachedClientUuids.size()));
 	EnableWindow(g_app.btnUnpair, hasSel && !g_app.busyAction);
 }
 
@@ -639,19 +656,22 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 	EnableWindow(g_app.btnRestartSvc, !g_app.busyAction);
 	EnableWindow(g_app.btnUpdates, !g_app.checkingUpdates);
 
-	// Build expected paired client labels safely (no fixed buffer overflow!)
+	// Build expected paired client labels & UUIDs safely (preserve selection by cached UUID, never by new index!)
 	std::vector<std::string> nextLabels;
+	std::vector<std::string> nextUuids;
 	nextLabels.reserve(g_app.lastPoll.pairedClients.size());
+	nextUuids.reserve(g_app.lastPoll.pairedClients.size());
 	for (const auto &c : g_app.lastPoll.pairedClients) {
 		std::string label = c.name.empty() ? ("OBS Studio (" + c.uuid.substr(0, 8) + ")") : c.name;
 		nextLabels.push_back(std::move(label));
+		nextUuids.push_back(c.uuid);
 	}
 
-	if (nextLabels != g_app.cachedClientLabels) {
+	if (nextLabels != g_app.cachedClientLabels || nextUuids != g_app.cachedClientUuids) {
 		int selIdx = static_cast<int>(SendMessageW(g_app.listClients, LB_GETCURSEL, 0, 0));
 		std::string selUuid;
-		if (selIdx >= 0 && selIdx < static_cast<int>(g_app.lastPoll.pairedClients.size())) {
-			selUuid = g_app.lastPoll.pairedClients[static_cast<size_t>(selIdx)].uuid;
+		if (selIdx >= 0 && selIdx < static_cast<int>(g_app.cachedClientUuids.size())) {
+			selUuid = g_app.cachedClientUuids[static_cast<size_t>(selIdx)];
 		}
 
 		SendMessageW(g_app.listClients, LB_RESETCONTENT, 0, 0);
@@ -659,8 +679,7 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 		for (size_t i = 0; i < nextLabels.size(); ++i) {
 			SendMessageW(g_app.listClients, LB_ADDSTRING, 0,
 				     reinterpret_cast<LPARAM>(utf8ToWide(nextLabels[i]).c_str()));
-			if (!selUuid.empty() && i < g_app.lastPoll.pairedClients.size() &&
-			    g_app.lastPoll.pairedClients[i].uuid == selUuid) {
+			if (!selUuid.empty() && nextUuids[i] == selUuid) {
 				restoreIdx = static_cast<int>(i);
 			}
 		}
@@ -668,6 +687,7 @@ void updateControlsVisibility(bool forceFullRepaint = false)
 			SendMessageW(g_app.listClients, LB_SETCURSEL, static_cast<WPARAM>(restoreIdx), 0);
 		}
 		g_app.cachedClientLabels = std::move(nextLabels);
+		g_app.cachedClientUuids = std::move(nextUuids);
 		forceFullRepaint = true;
 	}
 
@@ -697,20 +717,19 @@ void runOptimizeAsync(const std::string &presetId, const std::string &statusText
 	setFeedback(statusText, false, false, false);
 	updateControlsVisibility();
 
+	auto bridge = g_app.bridge;
 	SunshineCredentials credsCopy;
 	{
-		std::lock_guard<std::mutex> lock(g_app.credsMutex);
-		credsCopy = g_app.creds;
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		credsCopy = bridge->creds;
 	}
 	GpuInfo gpuCopy = g_app.gpu;
 
-	std::thread([credsCopy, gpuCopy, presetId]() {
+	std::thread([bridge, credsCopy, gpuCopy, presetId]() {
 		std::string summary, err;
 		bool ok = SunshineApi::applyOptimalSettings(credsCopy, gpuCopy, presetId, true, summary, err);
 		auto *res = new ActionMessage{ok, ok ? summary : err, ok, false};
-		if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-		} else {
+		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
 	}).detach();
@@ -1381,15 +1400,6 @@ void layoutControls()
 
 	mv(g_app.btnUnpair, col2X, lTop + g_app.sc(38), col2W, g_app.sc(30));
 	mv(g_app.btnRefresh, col2X, lTop + g_app.sc(76), col2W, g_app.sc(30));
-	g_app.rcUnpairHelp = {col2X, lTop + g_app.sc(12), pad + w - g_app.sc(16), lTop + g_app.sc(34)};
-	if (g_app.tooltipWnd) {
-		TOOLINFOW ti = {};
-		ti.cbSize = sizeof(ti);
-		ti.hwnd = g_app.hwnd;
-		ti.uId = 1;
-		ti.rect = g_app.rcUnpairHelp;
-		SendMessageW(g_app.tooltipWnd, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
-	}
 
 	// Footer: y = 574 .. 604 (Feedback on left, uniform 30px buttons on right)
 	g_app.rcFeedback = {pad, g_app.sc(574), pad + w - g_app.sc(234), g_app.sc(604)};
@@ -1513,7 +1523,7 @@ void paintWindow(HWND hwnd, HDC hdc)
 	};
 
 	if (c2Mode == Card2Mode::Pin) {
-		const auto &p = g_app.lastPoll.pendingPairings.front();
+		const auto &p = g_app.lastPoll.pendingPairings.back();
 		std::wstring reqTitle = L"OBS Studio wants to pair (" +
 					utf8ToWide(p.address.empty() ? "LAN Device" : p.address) + L")";
 		DrawTextW(memDc, reqTitle.c_str(), -1, &pHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1627,28 +1637,10 @@ void paintWindow(HWND hwnd, HDC hdc)
 
 	SelectObject(memDc, g_app.fontSection);
 	SetTextColor(memDc, kColText);
-	RECT lHeadRc = {listCard.left + g_app.sc(16), listCard.top + g_app.sc(12), g_app.rcUnpairHelp.left - g_app.sc(8),
+	RECT lHeadRc = {listCard.left + g_app.sc(16), listCard.top + g_app.sc(12), listCard.right - g_app.sc(16),
 			listCard.top + g_app.sc(34)};
 	std::wstring pairedHdr = L"Paired Streaming PCs (" + std::to_wstring(g_app.lastPoll.pairedClients.size()) + L")";
 	DrawTextW(memDc, pairedHdr.c_str(), -1, &lHeadRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-	// Subtle "How to unpair?" hover hint in top-right of Card 3
-	{
-		SelectObject(memDc, g_app.fontSmall);
-		COLORREF hintCol = g_app.hoverUnpairHelp ? kColText : kColMuted;
-		SetTextColor(memDc, hintCol);
-		const wchar_t *hintTxt = L"How to unpair?";
-		DrawTextW(memDc, hintTxt, -1, &g_app.rcUnpairHelp, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-		SIZE txtSz = {};
-		GetTextExtentPoint32W(memDc, hintTxt, static_cast<int>(wcslen(hintTxt)), &txtSz);
-		int uy = (g_app.rcUnpairHelp.top + g_app.rcUnpairHelp.bottom + txtSz.cy) / 2;
-		HPEN uPen = CreatePen(PS_DOT, 1, hintCol);
-		HGDIOBJ oldPen = SelectObject(memDc, uPen);
-		MoveToEx(memDc, g_app.rcUnpairHelp.right - txtSz.cx, uy, nullptr);
-		LineTo(memDc, g_app.rcUnpairHelp.right, uy);
-		SelectObject(memDc, oldPen);
-		DeleteObject(uPen);
-	}
 
 	// Custom dark frame for paired list (and empty-state placeholder when 0 clients)
 	drawRoundedRect(memDc, g_app.rcFrameList, g_app.sc(6), kColInputBg, kColInputBorder, 1);
@@ -1679,18 +1671,42 @@ void paintWindow(HWND hwnd, HDC hdc)
 
 void startPollThread()
 {
-	g_app.pollThread = std::thread([]() {
+	auto bridge = g_app.bridge;
+	g_app.pollThread = std::thread([bridge]() {
+		SunshineCredentials lastRejectedDiskCreds;
 		while (!g_app.stopPolling.load()) {
 			SunshineCredentials credsCopy;
 			{
-				std::lock_guard<std::mutex> lock(g_app.credsMutex);
-				credsCopy = g_app.creds;
+				std::lock_guard<std::mutex> lock(bridge->mutex);
+				credsCopy = bridge->creds;
 			}
 			auto svc = SunshineApi::queryServiceState();
 			// Never send the Sunshine login (Basic Auth) to port 47990 unless SunshineService is actually running
 			ApiPollResult poll;
 			if (svc == SunshineServiceState::Running) {
 				poll = SunshineApi::pollStatus(credsCopy);
+				// If Sunshine rejected our in-memory creds (e.g., --setup-sunshine or --reset-sunshine
+				// refreshed sender.dat while Sender was open), try reloading from disk once per distinct
+				// on-disk credential pair without clobbering manual Sign In changes.
+				if (poll.reachable && poll.authRequired) {
+					SunshineCredentials diskCreds;
+					if (SunshineApi::loadCredentials(diskCreds) && diskCreds.valid() &&
+					    diskCreds != credsCopy && diskCreds != lastRejectedDiskCreds) {
+						ApiPollResult retryPoll = SunshineApi::pollStatus(diskCreds);
+						if (retryPoll.reachable && !retryPoll.authRequired) {
+							{
+								std::lock_guard<std::mutex> lock(bridge->mutex);
+								if (bridge->creds == credsCopy) {
+									bridge->creds = diskCreds;
+								}
+							}
+							lastRejectedDiskCreds = SunshineCredentials{};
+							poll = std::move(retryPoll);
+						} else if (retryPoll.reachable && retryPoll.authRequired) {
+							lastRejectedDiskCreds = diskCreds;
+						}
+					}
+				}
 			} else {
 				poll.reachable = false;
 				poll.errorMessage = "Sunshine service is not running.";
@@ -1702,15 +1718,14 @@ void startPollThread()
 			bool authRequired = poll.authRequired;
 
 			auto *payload = new PollPayload{svc, std::move(poll), std::move(ip), isWifi};
-			if (g_app.hwnd && !g_app.stopPolling.load()) {
-				PostMessageW(g_app.hwnd, WM_APP_POLL_RESULT, 0, reinterpret_cast<LPARAM>(payload));
-			} else {
+			if (g_app.stopPolling.load() ||
+			    !bridge->post(WM_APP_POLL_RESULT, 0, reinterpret_cast<LPARAM>(payload))) {
 				delete payload;
 			}
 
 			HWND hwnd = g_app.hwnd;
-			bool isForeground = (hwnd != nullptr && !IsIconic(hwnd) && GetForegroundWindow() == hwnd);
-			int pollIntervalMs = (isForeground || pairingPending || authRequired) ? 1500 : 15000;
+			bool isVisible = (hwnd != nullptr && IsWindowVisible(hwnd) && !IsIconic(hwnd));
+			int pollIntervalMs = (isVisible || pairingPending || authRequired) ? 1500 : 4000;
 
 			std::unique_lock<std::mutex> lk(g_app.pollCvMutex);
 			g_app.pollCv.wait_for(lk, std::chrono::milliseconds(pollIntervalMs), []() {
@@ -1742,21 +1757,96 @@ void onPairClicked()
 	setFeedback("Pairing with OBS Studio...", false, false, false);
 	updateControlsVisibility();
 
-	std::string pairingId = g_app.activePairingId;
+	std::string activeId = g_app.activePairingId;
+	std::string activeAddr = g_app.activePairingAddress;
+	auto bridge = g_app.bridge;
 	SunshineCredentials credsCopy;
 	{
-		std::lock_guard<std::mutex> lock(g_app.credsMutex);
-		credsCopy = g_app.creds;
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		credsCopy = bridge->creds;
 	}
 
-	std::thread([credsCopy, pairingId, pin, devName]() {
+	std::thread([bridge, credsCopy, activeId, activeAddr, pin, devName]() {
+		std::vector<PendingPairing> fresh;
+		bool authReq = false;
 		std::string err;
-		bool ok = SunshineApi::submitPin(credsCopy, pairingId, pin, devName, err);
+		if (!SunshineApi::getPendingPairings(credsCopy, fresh, authReq, err)) {
+			auto *res = new ActionMessage{false, err.empty() ? "Could not reach local Sunshine." : err,
+						      false, false};
+			if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
+				delete res;
+			}
+			return;
+		}
+		if (fresh.empty()) {
+			auto *res = new ActionMessage{
+				false, "Pairing request expired or was cancelled in OBS. Click Pair in OBS to try again.",
+				false, false};
+			if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
+				delete res;
+			}
+			return;
+		}
+
+		// Pick the newest pending request matching the same IP address so OBS retries succeed cleanly
+		// without ever cross-submitting a PIN to a different device on the LAN.
+		std::string targetId;
+		std::string targetAddr;
+		if (!activeAddr.empty()) {
+			for (auto it = fresh.rbegin(); it != fresh.rend(); ++it) {
+				if (it->address == activeAddr) {
+					targetId = it->id;
+					targetAddr = it->address;
+					break;
+				}
+			}
+			if (targetId.empty()) {
+				for (const auto &e : fresh) {
+					if (e.id == activeId) {
+						targetId = e.id;
+						targetAddr = e.address;
+						break;
+					}
+				}
+			}
+			if (targetId.empty()) {
+				auto *res = new ActionMessage{
+					false, "Pairing request expired. Check the new request shown above.", false,
+					false};
+				if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
+					delete res;
+				}
+				return;
+			}
+		} else {
+			for (const auto &e : fresh) {
+				if (e.id == activeId) {
+					targetId = e.id;
+					targetAddr = e.address;
+					break;
+				}
+			}
+			if (targetId.empty()) {
+				targetId = fresh.back().id;
+				targetAddr = fresh.back().address;
+			}
+		}
+
+		bool ok = SunshineApi::submitPin(credsCopy, targetId, pin, devName, err);
+		if (ok && !targetAddr.empty()) {
+			// Best-effort cleanup of older stale pairing entries from the exact same IP so zombie
+			// PIN prompts do not immediately reappear after a successful pair.
+			for (const auto &e : fresh) {
+				if (e.id != targetId && e.address == targetAddr) {
+					std::string ignoreErr;
+					SunshineApi::cancelPairing(credsCopy, e.id, ignoreErr);
+				}
+			}
+		}
+
 		auto *res = new ActionMessage{
 			ok, ok ? "Paired! Add 'Moonlight Source' in OBS on your Streaming PC." : err, false, false};
-		if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res));
-		} else {
+		if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
 	}).detach();
@@ -1770,19 +1860,34 @@ void onCancelPairingClicked()
 	setFeedback("Cancelling pairing request...", false, false, false);
 	updateControlsVisibility();
 
-	std::string pairingId = g_app.activePairingId;
+	std::string activeId = g_app.activePairingId;
+	std::string activeAddr = g_app.activePairingAddress;
+	auto bridge = g_app.bridge;
 	SunshineCredentials credsCopy;
 	{
-		std::lock_guard<std::mutex> lock(g_app.credsMutex);
-		credsCopy = g_app.creds;
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		credsCopy = bridge->creds;
 	}
-	std::thread([credsCopy, pairingId]() {
+	std::thread([bridge, credsCopy, activeId, activeAddr]() {
+		std::vector<PendingPairing> fresh;
+		bool authReq = false;
+		std::string fetchErr;
+		bool gotFresh = SunshineApi::getPendingPairings(credsCopy, fresh, authReq, fetchErr);
+
 		std::string err;
-		bool ok = SunshineApi::cancelPairing(credsCopy, pairingId, err);
+		bool ok = SunshineApi::cancelPairing(credsCopy, activeId, err);
+		if (gotFresh && !activeAddr.empty()) {
+			for (const auto &e : fresh) {
+				if (e.id != activeId && e.address == activeAddr) {
+					std::string ignoreErr;
+					if (SunshineApi::cancelPairing(credsCopy, e.id, ignoreErr)) {
+						ok = true;
+					}
+				}
+			}
+		}
 		auto *res = new ActionMessage{ok, ok ? "Pairing request cancelled." : err, false, false};
-		if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res));
-		} else {
+		if (!bridge->post(WM_APP_ACTION_RESULT, 1, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
 	}).detach();
@@ -1804,21 +1909,21 @@ void onLoginClicked()
 	setFeedback("Checking Sunshine login...", false, false, false);
 	updateControlsVisibility();
 
-	std::thread([newCreds]() {
+	auto bridge = g_app.bridge;
+	std::thread([bridge, newCreds]() {
 		std::string err;
 		bool ok = SunshineApi::testCredentials(newCreds, err);
 		if (ok) {
 			std::string saveErr;
 			SunshineApi::saveCredentials(newCreds, false, saveErr);
 			{
-				std::lock_guard<std::mutex> lock(g_app.credsMutex);
-				g_app.creds = newCreds;
+				std::lock_guard<std::mutex> lock(bridge->mutex);
+				bridge->creds = newCreds;
 			}
 		}
-		auto *res = new ActionMessage{ok, ok ? "Signed in to Sunshine (saved for future launches)." : err, false, ok, false};
-		if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-		} else {
+		auto *res = new ActionMessage{ok, ok ? "Signed in to Sunshine (saved for future launches)." : err, false,
+					      ok, false};
+		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
 	}).detach();
@@ -1841,26 +1946,25 @@ void onResetSunshineLoginClicked()
 
 	// Clear current non-elevated user's cached DPAPI credentials first so we never load stale creds after reset
 	SunshineApi::clearLocalSenderData();
+	auto bridge = g_app.bridge;
 	{
-		std::lock_guard<std::mutex> lock(g_app.credsMutex);
-		g_app.creds = SunshineCredentials{};
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		bridge->creds = SunshineCredentials{};
 	}
 
 	g_app.busyAction = true;
 	setFeedback("Resetting Sunshine login and config...", false, false, false);
 	updateControlsVisibility();
 
-	std::thread([]() {
+	std::thread([bridge]() {
 		std::string log;
 		if (SunshineApi::resetSunshineLoginAndConfig(log)) {
 			auto *res = new ActionMessage{true, log, true, true, true};
-			if (g_app.hwnd) {
-				PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-			} else {
+			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
-		} else if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_RESET_NEED_UAC, 0, 0);
+		} else {
+			bridge->post(WM_APP_RESET_NEED_UAC, 0, 0);
 		}
 	}).detach();
 }
@@ -1877,8 +1981,9 @@ void launchElevatedResetSunshine()
 	sei.lpFile = selfPath;
 	sei.lpParameters = L"--reset-sunshine";
 	sei.nShow = SW_HIDE;
+	auto bridge = g_app.bridge;
 	if (ShellExecuteExW(&sei) && sei.hProcess) {
-		std::thread([hProc = sei.hProcess]() {
+		std::thread([bridge, hProc = sei.hProcess]() {
 			WaitForSingleObject(hProc, 30000);
 			DWORD code = 1;
 			GetExitCodeProcess(hProc, &code);
@@ -1888,9 +1993,7 @@ void launchElevatedResetSunshine()
 				code == 0 ? "Sunshine reset complete. Ready to pair with OBS."
 					  : "Could not reset Sunshine config. Make sure Sunshine is installed.",
 				code == 0, code == 0, code == 0};
-			if (g_app.hwnd) {
-				PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-			} else {
+			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
 		}).detach();
@@ -1906,12 +2009,14 @@ void onUnpairClicked()
 	if (g_app.busyAction)
 		return;
 	int sel = static_cast<int>(SendMessageW(g_app.listClients, LB_GETCURSEL, 0, 0));
-	if (sel < 0 || sel >= static_cast<int>(g_app.lastPoll.pairedClients.size())) {
+	if (sel < 0 || sel >= static_cast<int>(g_app.cachedClientUuids.size())) {
 		setFeedback("Select a paired Streaming PC first.", true, false);
 		return;
 	}
-	std::string uuid = g_app.lastPoll.pairedClients[static_cast<size_t>(sel)].uuid;
-	std::string name = g_app.lastPoll.pairedClients[static_cast<size_t>(sel)].name;
+	std::string uuid = g_app.cachedClientUuids[static_cast<size_t>(sel)];
+	std::string name = (sel < static_cast<int>(g_app.cachedClientLabels.size()))
+				   ? g_app.cachedClientLabels[static_cast<size_t>(sel)]
+				   : uuid;
 	std::wstring displayName = utf8ToWide(name.empty() ? uuid : name);
 	std::wstring prompt = L"Unpair \"" + displayName + L"\"? It will need to enter a new PIN before streaming again.";
 	if (MessageBoxW(g_app.hwnd, prompt.c_str(), L"Unpair Streaming PC", MB_YESNO | MB_ICONQUESTION) != IDYES) {
@@ -1922,18 +2027,17 @@ void onUnpairClicked()
 	setFeedback("Unpairing " + (name.empty() ? uuid : name) + "...", false, false, false);
 	updateControlsVisibility();
 
+	auto bridge = g_app.bridge;
 	SunshineCredentials credsCopy;
 	{
-		std::lock_guard<std::mutex> lock(g_app.credsMutex);
-		credsCopy = g_app.creds;
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		credsCopy = bridge->creds;
 	}
-	std::thread([credsCopy, uuid]() {
+	std::thread([bridge, credsCopy, uuid]() {
 		std::string err;
 		bool ok = SunshineApi::unpairClient(credsCopy, uuid, err);
 		auto *res = new ActionMessage{ok, ok ? "Streaming PC unpaired." : err, false, false};
-		if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-		} else {
+		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
 	}).detach();
@@ -1947,17 +2051,16 @@ void onRestartServiceClicked()
 	setFeedback("Restarting Sunshine service...", false, false, false);
 	updateControlsVisibility();
 
-	std::thread([]() {
+	auto bridge = g_app.bridge;
+	std::thread([bridge]() {
 		std::string err;
 		if (SunshineApi::startOrRestartService(true, err)) {
 			auto *res = new ActionMessage{true, "Sunshine service is running.", false, false};
-			if (g_app.hwnd) {
-				PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-			} else {
+			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
-		} else if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_RESTART_NEED_UAC, 0, 0);
+		} else {
+			bridge->post(WM_APP_RESTART_NEED_UAC, 0, 0);
 		}
 	}).detach();
 }
@@ -1974,8 +2077,9 @@ void launchElevatedServiceRestart()
 	sei.lpFile = selfPath;
 	sei.lpParameters = L"--restart-service";
 	sei.nShow = SW_HIDE;
+	auto bridge = g_app.bridge;
 	if (ShellExecuteExW(&sei) && sei.hProcess) {
-		std::thread([hProc = sei.hProcess]() {
+		std::thread([bridge, hProc = sei.hProcess]() {
 			WaitForSingleObject(hProc, 15000);
 			DWORD code = 1;
 			GetExitCodeProcess(hProc, &code);
@@ -1985,9 +2089,7 @@ void launchElevatedServiceRestart()
 				code == 0 ? "Sunshine service restarted."
 					  : "Could not start Sunshine service. Make sure Sunshine is installed.",
 				false, false};
-			if (g_app.hwnd) {
-				PostMessageW(g_app.hwnd, WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res));
-			} else {
+			if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 				delete res;
 			}
 		}).detach();
@@ -2006,12 +2108,11 @@ void onCheckUpdatesClicked()
 	EnableWindow(g_app.btnUpdates, FALSE);
 	setFeedback("Checking GitHub Releases for updates...", false, false, false);
 
-	std::thread([]() {
+	auto bridge = g_app.bridge;
+	std::thread([bridge]() {
 		auto *res = new moonlight_obs::UpdateCheckResult(
 			moonlight_obs::UpdateChecker::checkForUpdates(MOONLIGHT_SENDER_VERSION));
-		if (g_app.hwnd) {
-			PostMessageW(g_app.hwnd, WM_APP_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(res));
-		} else {
+		if (!bridge->post(WM_APP_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
 			delete res;
 		}
 	}).detach();
@@ -2048,6 +2149,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	switch (msg) {
 	case WM_CREATE: {
 		g_app.hwnd = hwnd;
+		{
+			std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+			g_app.bridge->hwnd = hwnd;
+			g_app.bridge->alive = true;
+		}
 		g_app.dpi = static_cast<int>(GetDpiForWindow(hwnd));
 		if (g_app.dpi <= 0)
 			g_app.dpi = 96;
@@ -2120,67 +2226,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_app.btnWebUi = createDarkButton(hwnd, L"Open Web UI", IDC_BTN_WEBUI);
 		g_app.btnUpdates = createDarkButton(hwnd, L"Check Updates", IDC_BTN_UPDATES);
 
-		// Native hover tooltip for "How to unpair?"
-		g_app.tooltipWnd = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
-						   WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
-						   CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, g_app.hInst, nullptr);
-		if (g_app.tooltipWnd) {
-			SetWindowTheme(g_app.tooltipWnd, L"DarkMode_Explorer", nullptr);
-			SendMessageW(g_app.tooltipWnd, TTM_SETMAXTIPWIDTH, 0, g_app.sc(300));
-			SendMessageW(g_app.tooltipWnd, TTM_SETDELAYTIME, TTDT_INITIAL, 150);
-			SendMessageW(g_app.tooltipWnd, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
-			static wchar_t kUnpairTip[] =
-				L"Unpairing here immediately disconnects and blocks OBS on your Gaming PC.\n\n"
-				L"To also remove this PC from OBS's list, open Tools -> Moonlight Settings "
-				L"on your Streaming PC and click Remove.";
-			TOOLINFOW ti = {};
-			ti.cbSize = sizeof(ti);
-			ti.uFlags = TTF_SUBCLASS;
-			ti.hwnd = hwnd;
-			ti.uId = 1;
-			ti.lpszText = kUnpairTip;
-			SendMessageW(g_app.tooltipWnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-		}
-
 		layoutControls();
 		updateControlsVisibility(true);
 		startPollThread();
 		return 0;
-	}
-
-	case WM_MOUSEMOVE: {
-		POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-		bool over = PtInRect(&g_app.rcUnpairHelp, pt) != FALSE;
-		if (over != g_app.hoverUnpairHelp) {
-			g_app.hoverUnpairHelp = over;
-			InvalidateRect(hwnd, &g_app.rcUnpairHelp, FALSE);
-		}
-		if (over) {
-			TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
-			TrackMouseEvent(&tme);
-		}
-		break;
-	}
-
-	case WM_MOUSELEAVE: {
-		if (g_app.hoverUnpairHelp) {
-			g_app.hoverUnpairHelp = false;
-			InvalidateRect(hwnd, &g_app.rcUnpairHelp, FALSE);
-		}
-		break;
-	}
-
-	case WM_SETCURSOR: {
-		if (LOWORD(lp) == HTCLIENT) {
-			POINT pt = {};
-			GetCursorPos(&pt);
-			ScreenToClient(hwnd, &pt);
-			if (PtInRect(&g_app.rcUnpairHelp, pt)) {
-				SetCursor(LoadCursorW(nullptr, IDC_HELP));
-				return TRUE;
-			}
-		}
-		break;
 	}
 
 	case WM_ACTIVATE: {
@@ -2366,7 +2415,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 					      g_app.lastPoll.pendingPairings.size() != p->poll.pendingPairings.size() ||
 					      g_app.lastPoll.pairedClients.size() != p->poll.pairedClients.size());
 			if (!visualChanged && !p->poll.pendingPairings.empty() && !g_app.lastPoll.pendingPairings.empty()) {
-				if (p->poll.pendingPairings.front().id != g_app.lastPoll.pendingPairings.front().id) {
+				const auto &newBack = p->poll.pendingPairings.back();
+				const auto &oldBack = g_app.lastPoll.pendingPairings.back();
+				if (newBack.id != oldBack.id || newBack.address != oldBack.address) {
 					visualChanged = true;
 				}
 			}
@@ -2389,8 +2440,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			}
 
 			if (!g_app.lastPoll.pendingPairings.empty()) {
-				const std::string &newId = g_app.lastPoll.pendingPairings.front().id;
+				const auto &latest = g_app.lastPoll.pendingPairings.back();
+				const std::string &newId = latest.id;
 				g_app.activePairingId = newId;
+				g_app.activePairingAddress = latest.address;
 				if (newId != g_app.lastAnnouncedPairingId) {
 					g_app.lastAnnouncedPairingId = newId;
 					SetWindowTextW(g_app.editPin, L"");
@@ -2409,11 +2462,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				}
 			} else {
 				g_app.activePairingId.clear();
+				g_app.activePairingAddress.clear();
 				g_app.lastAnnouncedPairingId.clear();
 			}
 
 			Card2Mode nextMode = computeCard2Mode();
-			if (nextMode != g_app.lastCard2Mode) {
+			if (nextMode != g_app.lastCard2Mode && (g_app.feedbackIsError || nextMode == Card2Mode::Pin)) {
 				clearFeedback();
 			}
 			updateControlsVisibility(visualChanged);
@@ -2443,8 +2497,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				SetWindowTextW(g_app.editUser, L"");
 				SunshineCredentials reloaded;
 				if (SunshineApi::loadCredentials(reloaded)) {
-					std::lock_guard<std::mutex> lock(g_app.credsMutex);
-					g_app.creds = std::move(reloaded);
+					std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+					g_app.bridge->creds = std::move(reloaded);
 				}
 			}
 			if (res->updateOptState) {
@@ -2492,6 +2546,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 	case WM_DESTROY: {
 		KillTimer(hwnd, IDT_FEEDBACK_CLEAR);
+		{
+			std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+			g_app.bridge->alive = false;
+			g_app.bridge->hwnd = nullptr;
+		}
 		g_app.stopPolling.store(true);
 		g_app.pollCv.notify_all();
 		if (g_app.pollThread.joinable()) {
@@ -2557,7 +2616,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 	ULONG_PTR gpToken = 0;
 	Gdiplus::GdiplusStartup(&gpToken, &gpIn, nullptr);
 
-	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
+	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
 	InitCommonControlsEx(&icc);
 
 	g_app.hInst = hInst;
@@ -2565,7 +2624,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 	g_app.gpu = SunshineApi::detectHardware();
 	g_app.lanIp = SunshineApi::getPrimaryLanIp(&g_app.gpu.primaryIsWifi);
 	g_app.settings = SunshineApi::loadSettings();
-	SunshineApi::loadCredentials(g_app.creds);
+	SunshineApi::loadCredentials(g_app.bridge->creds);
 
 	WNDCLASSEXW wc = {};
 	wc.cbSize = sizeof(wc);

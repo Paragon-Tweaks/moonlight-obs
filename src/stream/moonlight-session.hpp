@@ -48,6 +48,7 @@ public:
 	bool isRunning() const { return running_.load(std::memory_order_relaxed); }
 	VideoDecoderStats videoStats() const;
 	uint64_t lastVideoFrameTimeMs() const;
+	uint64_t lastAudioFrameTimeMs() const;
 
 	static std::string describeTerminationError(int errorCode);
 
@@ -88,6 +89,7 @@ private:
 	std::atomic<uint64_t> logWindowSec_{0};
 	std::atomic<uint32_t> logWindowCount_{0};
 	std::atomic<uint32_t> logSuppressedCount_{0};
+	std::atomic<uint64_t> lastAudioFrameTimeMs_{0};
 
 	VideoDecoderProxy videoDecoder_;
 	AudioDecoderProxy audioDecoder_;

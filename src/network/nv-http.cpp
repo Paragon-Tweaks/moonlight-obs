@@ -109,9 +109,10 @@ bool setNonBlocking(socket_t sock, bool nonBlocking)
 #endif
 }
 
-int waitSocketReady(socket_t sock, bool forWrite, int remainingMs, const std::atomic<bool> *cancelFlag)
+int waitSocketReady(socket_t sock, bool forWrite, int remainingMs, const std::atomic<bool> *cancelFlag,
+		    bool forConnect = false)
 {
-	// Returns: 1 = ready, 0 = timeout, -1 = error, -2 = cancelled
+	// Returns: 1 = ready (or connect completed/failed), 0 = timeout, -1 = error, -2 = cancelled
 	auto start = Clock::now();
 	for (;;) {
 		if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
@@ -129,10 +130,6 @@ int waitSocketReady(socket_t sock, bool forWrite, int remainingMs, const std::at
 			sliceMs = std::min(sliceMs, left);
 		}
 
-		fd_set fds;
-		FD_ZERO(&fds);
-		FD_SET(sock, &fds);
-
 		timeval tv;
 		tv.tv_sec = sliceMs / 1000;
 		tv.tv_usec = (sliceMs % 1000) * 1000;
@@ -143,7 +140,24 @@ int waitSocketReady(socket_t sock, bool forWrite, int remainingMs, const std::at
 #else
 			sock + 1;
 #endif
-		int rc = select(nfds, forWrite ? nullptr : &fds, forWrite ? &fds : nullptr, nullptr, &tv);
+		int rc = 0;
+		if (forConnect) {
+			// On Windows Winsock2, failed non-blocking connect() (e.g. WSAECONNREFUSED) is signaled
+			// strictly in exceptfds rather than writefds; keep exceptfds scoped to connect() only so
+			// connected send/recv loops never wake on TCP OOB data.
+			fd_set writeFds;
+			fd_set exceptFds;
+			FD_ZERO(&writeFds);
+			FD_ZERO(&exceptFds);
+			FD_SET(sock, &writeFds);
+			FD_SET(sock, &exceptFds);
+			rc = select(nfds, nullptr, &writeFds, &exceptFds, &tv);
+		} else {
+			fd_set fds;
+			FD_ZERO(&fds);
+			FD_SET(sock, &fds);
+			rc = select(nfds, forWrite ? nullptr : &fds, forWrite ? &fds : nullptr, nullptr, &tv);
+		}
 		if (rc > 0) {
 			return 1;
 		}
@@ -175,13 +189,26 @@ socket_t connectWithTimeout(const std::string &host, uint16_t port, int timeoutM
 		return kInvalidSocket;
 	}
 
+	const int totalBudgetMs = (timeoutMs > 0) ? timeoutMs : kConnectTimeoutMs;
+	const auto overallDeadline = Clock::now() + std::chrono::milliseconds(totalBudgetMs);
+	bool cancelled = false;
+	bool anyTimedOut = false;
+	int lastSoErr = 0;
+
 	socket_t sock = kInvalidSocket;
 	for (addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
 		if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-			outErr = NvHttpErrorCode::Cancelled;
-			outMsg = "Connection cancelled";
+			cancelled = true;
 			break;
 		}
+
+		auto remMs64 = std::chrono::duration_cast<std::chrono::milliseconds>(overallDeadline - Clock::now()).count();
+		if (remMs64 <= 0) {
+			anyTimedOut = true;
+			break;
+		}
+		int remMs = static_cast<int>(remMs64);
+		int candTimeoutMs = (ai->ai_next != nullptr) ? std::min(remMs, std::max(500, remMs / 2)) : remMs;
 
 		socket_t candidate = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 		if (candidate == kInvalidSocket) {
@@ -197,7 +224,7 @@ socket_t connectWithTimeout(const std::string &host, uint16_t port, int timeoutM
 
 		int err = lastSocketError();
 		if (isWouldBlock(err)) {
-			int w = waitSocketReady(candidate, true, timeoutMs, cancelFlag);
+			int w = waitSocketReady(candidate, true, candTimeoutMs, cancelFlag, true);
 			if (w == 1) {
 				int soErr = 0;
 				socklen_t len = sizeof(soErr);
@@ -206,26 +233,47 @@ socket_t connectWithTimeout(const std::string &host, uint16_t port, int timeoutM
 					sock = candidate;
 					break;
 				}
+				if (soErr != 0) {
+					lastSoErr = soErr;
+				}
 			} else if (w == -2) {
 				closeSocket(candidate);
-				outErr = NvHttpErrorCode::Cancelled;
-				outMsg = "Connection cancelled";
+				cancelled = true;
 				break;
 			} else if (w == 0) {
 				closeSocket(candidate);
-				outErr = NvHttpErrorCode::Timeout;
-				outMsg = "Connection timed out to " + host + ":" + portStr;
+				anyTimedOut = true;
 				continue;
 			}
+		} else {
+			lastSoErr = err;
 		}
 
 		closeSocket(candidate);
 	}
 
 	freeaddrinfo(res);
-	if (sock == kInvalidSocket && outErr == NvHttpErrorCode::Ok) {
-		outErr = NvHttpErrorCode::ConnectFailed;
-		outMsg = "Unable to connect to " + host + ":" + portStr;
+	if (sock == kInvalidSocket) {
+		if (cancelled) {
+			outErr = NvHttpErrorCode::Cancelled;
+			outMsg = "Connection cancelled";
+		} else {
+#ifdef _WIN32
+			const bool refused = (lastSoErr == WSAECONNREFUSED);
+#else
+			const bool refused = (lastSoErr == ECONNREFUSED);
+#endif
+			if (refused) {
+				outErr = NvHttpErrorCode::ConnectFailed;
+				outMsg = "Connection refused by " + host + ":" + portStr;
+			} else if (anyTimedOut) {
+				outErr = NvHttpErrorCode::Timeout;
+				outMsg = "Connection timed out to " + host + ":" + portStr;
+			} else {
+				outErr = NvHttpErrorCode::ConnectFailed;
+				outMsg = "Unable to connect to " + host + ":" + portStr;
+			}
+		}
 	}
 	return sock;
 }
@@ -1163,9 +1211,9 @@ NvHttpResult NvHttp::quitApp(const std::atomic<bool> *cancelFlag) const
 	return verifyXmlResponseStatus(res.body);
 }
 
-NvHttpResult NvHttp::unpair(const std::atomic<bool> *cancelFlag) const
+NvHttpResult NvHttp::unpair(const std::atomic<bool> *cancelFlag, int timeoutMs) const
 {
-	return rawGet(false, "unpair", "", kRequestTimeoutMs, cancelFlag);
+	return rawGet(false, "unpair", "", timeoutMs > 0 ? timeoutMs : kRequestTimeoutMs, cancelFlag);
 }
 
 } // namespace moonlight_obs

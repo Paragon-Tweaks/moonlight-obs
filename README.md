@@ -2,9 +2,9 @@
 
 > Built by **[Paragon Tweaks](https://paragontweaks.net)**. Want full-system FPS, latency, BIOS, and network tuning for your gaming and streaming PCs? Check out **[PTU (Paragon Tweaking Utility)](https://paragontweaks.net/utilities)** at https://paragontweaks.net/utilities.
 
-# Moonlight OBS
+# <img src="assets/app.png" alt="Moonlight OBS" width="38" align="absmiddle" /> Moonlight OBS
 
-[![Latest Release](https://img.shields.io/github/v/release/Paragon-Tweaks/moonlight-obs?style=flat-square&color=1f1f1f&labelColor=111111&label=Release&cacheSeconds=300)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/Paragon-Tweaks/moonlight-obs?style=flat-square&color=2ea043&labelColor=111111&label=Release)](https://github.com/Paragon-Tweaks/moonlight-obs/releases/latest)
 [![License](https://img.shields.io/badge/License-GPLv3-1f1f1f?style=flat-square&labelColor=111111)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-1f1f1f?style=flat-square&labelColor=111111)
 ![OBS Studio](https://img.shields.io/badge/OBS%20Studio-31.1%20%2F%2032%20%2F%2033-1f1f1f?style=flat-square&labelColor=111111)

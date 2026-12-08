@@ -239,6 +239,7 @@ bool testLoopbackPairingAndHttps()
 	const std::string expectedPin = "4829";
 	std::atomic<bool> stopServer{false};
 	std::atomic<bool> isPaired{false};
+	std::atomic<int> dropFirstHttpsConnects{1}; // exercises Stage 5 transient HTTPS retry!
 
 	// Shared mock pairing state
 	std::vector<uint8_t> aesKey;
@@ -378,6 +379,10 @@ bool testLoopbackPairingAndHttps()
 			SOCKET c = accept(httpsListen, nullptr, nullptr);
 			if (c == INVALID_SOCKET)
 				continue;
+			if (dropFirstHttpsConnects.fetch_sub(1) > 0) {
+				closesocket(c);
+				continue;
+			}
 
 			mbedtls_ssl_context ssl;
 			mbedtls_ssl_init(&ssl);
@@ -1086,6 +1091,40 @@ bool testGpuDecodeCaps()
 	return true;
 }
 
+bool testConnectRefusedFastFail()
+{
+#ifdef _WIN32
+	NvHttp::ensureSocketsInitialized();
+	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	CHECK(s != INVALID_SOCKET, "socket() failed");
+	sockaddr_in sin = {};
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sin.sin_port = 0;
+	CHECK(bind(s, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) == 0, "bind() failed");
+	int slen = sizeof(sin);
+	CHECK(getsockname(s, reinterpret_cast<sockaddr *>(&sin), &slen) == 0, "getsockname() failed");
+	uint16_t closedPort = ntohs(sin.sin_port);
+	closesocket(s);
+
+	auto t0 = std::chrono::steady_clock::now();
+	NvHttp http("127.0.0.1", closedPort, 0, "", true);
+	ServerInfo info;
+	NvHttpResult res = http.getServerInfo(info, false);
+	auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+	CHECK(!res.ok(), "Expected closed port connect to fail");
+	CHECK(res.code == NvHttpErrorCode::ConnectFailed,
+	      "Expected ConnectFailed (not Timeout) on refused port, got code=" +
+		      std::to_string(static_cast<int>(res.code)) + " (" + res.errorMessage + ")");
+	CHECK(elapsedMs < 2500, "Refused non-blocking connect stalled for " + std::to_string(elapsedMs) +
+					"ms (Winsock exceptfds missing?)");
+	std::cout << "[PASS] testConnectRefusedFastFail (refused in " << elapsedMs << " ms: " << res.errorMessage
+		  << ")" << std::endl;
+#endif
+	return true;
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -1145,6 +1184,7 @@ int main()
 	ok = ok && testUpdaterUrlValidation();
 	ok = ok && testFractionalFpsConfig();
 	ok = ok && testGpuDecodeCaps();
+	ok = ok && testConnectRefusedFastFail();
 	if (!ok) {
 		std::cerr << "=== TESTS FAILED ===" << std::endl;
 		return 1;

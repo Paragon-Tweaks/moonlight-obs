@@ -803,10 +803,14 @@ bool verifyLoopbackListenerIsSunshine(uint16_t port, std::string &outError)
 	return true;
 }
 
-LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, const SunshineCredentials &creds,
-				 const std::string &jsonBody, uint16_t port, int timeoutMs = 4000)
+LoopbackHttpResp loopbackRequestOnce(const wchar_t *method, const wchar_t *path, const SunshineCredentials &creds,
+				     const std::string &jsonBody, uint16_t port, int timeoutMs, bool disableKeepAlive,
+				     DWORD *outWinHttpErr = nullptr)
 {
 	LoopbackHttpResp resp;
+	if (outWinHttpErr) {
+		*outWinHttpErr = 0;
+	}
 	if (creds.valid()) {
 		std::string listenerErr;
 		if (!verifyLoopbackListenerIsSunshine(port, listenerErr)) {
@@ -836,6 +840,11 @@ LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, con
 	}
 
 	WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+
+	if (disableKeepAlive) {
+		DWORD disableFeat = WINHTTP_DISABLE_KEEP_ALIVE;
+		WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disableFeat, sizeof(disableFeat));
+	}
 
 	DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
 			 SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
@@ -881,12 +890,49 @@ LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, con
 		}
 	} else {
 		DWORD err = GetLastError();
+		if (outWinHttpErr) {
+			*outWinHttpErr = err;
+		}
 		resp.error = "Local Sunshine not responding (WinHTTP " + std::to_string(err) + ")";
 	}
 
 	WinHttpCloseHandle(hRequest);
 	WinHttpCloseHandle(hConnect);
 	return resp;
+}
+
+LoopbackHttpResp loopbackRequest(const wchar_t *method, const wchar_t *path, const SunshineCredentials &creds,
+				 const std::string &jsonBody, uint16_t port, int timeoutMs = 4000)
+{
+	DWORD winErr = 0;
+	LoopbackHttpResp resp = loopbackRequestOnce(method, path, creds, jsonBody, port, timeoutMs, false, &winErr);
+	// On idempotent GETs, retry once with a fresh socket if a pooled keep-alive socket died during a
+	// Sunshine restart. loopbackRequestOnce() re-verifies the port listener PID before sending credentials.
+	if (!resp.connected && !resp.listenerRejected && wcscmp(method, L"GET") == 0 &&
+	    (winErr == ERROR_WINHTTP_CONNECTION_ERROR || winErr == ERROR_WINHTTP_INVALID_SERVER_RESPONSE)) {
+		resp = loopbackRequestOnce(method, path, creds, jsonBody, port, timeoutMs, true, &winErr);
+	}
+	return resp;
+}
+
+void parsePendingPairingsJson(const std::string &body, std::vector<PendingPairing> &outPairings)
+{
+	outPairings.clear();
+	try {
+		json j = json::parse(body);
+		if (j.contains("pairings") && j["pairings"].is_array()) {
+			for (const auto &p : j["pairings"]) {
+				PendingPairing pp;
+				pp.id = p.value("id", "");
+				pp.name = p.value("name", "");
+				pp.address = p.value("address", "");
+				if (!pp.id.empty()) {
+					outPairings.push_back(std::move(pp));
+				}
+			}
+		}
+	} catch (...) {
+	}
 }
 
 bool runHiddenProcess(const std::wstring &exePath, const std::wstring &args, DWORD &outExitCode)
@@ -1945,6 +1991,30 @@ bool SunshineApi::runSilentAutoTuneIfNeeded(std::string &outLog)
 	return ok;
 }
 
+bool SunshineApi::getPendingPairings(const SunshineCredentials &creds, std::vector<PendingPairing> &outPairings,
+				     bool &outAuthRequired, std::string &outError, uint16_t webPort)
+{
+	outPairings.clear();
+	outAuthRequired = false;
+	outError.clear();
+	auto pinResp = loopbackRequest(L"GET", L"/api/pin", creds, "", webPort, 3000);
+	if (!pinResp.connected) {
+		outError = pinResp.error;
+		return false;
+	}
+	if (pinResp.statusCode == 401 || pinResp.statusCode == 403) {
+		outAuthRequired = true;
+		outError = "Sunshine rejected login credentials.";
+		return false;
+	}
+	if (pinResp.statusCode != 200) {
+		outError = "Unexpected response from Sunshine (HTTP " + std::to_string(pinResp.statusCode) + ").";
+		return false;
+	}
+	parsePendingPairingsJson(pinResp.body, outPairings);
+	return true;
+}
+
 ApiPollResult SunshineApi::pollStatus(const SunshineCredentials &creds, uint16_t webPort)
 {
 	ApiPollResult res;
@@ -1961,21 +2031,7 @@ ApiPollResult SunshineApi::pollStatus(const SunshineCredentials &creds, uint16_t
 		return res;
 	}
 	if (pinResp.statusCode == 200) {
-		try {
-			json j = json::parse(pinResp.body);
-			if (j.contains("pairings") && j["pairings"].is_array()) {
-				for (const auto &p : j["pairings"]) {
-					PendingPairing pp;
-					pp.id = p.value("id", "");
-					pp.name = p.value("name", "");
-					pp.address = p.value("address", "");
-					if (!pp.id.empty()) {
-						res.pendingPairings.push_back(std::move(pp));
-					}
-				}
-			}
-		} catch (...) {
-		}
+		parsePendingPairingsJson(pinResp.body, res.pendingPairings);
 	}
 
 	auto listResp = loopbackRequest(L"GET", L"/api/clients/list", creds, "", webPort, 3000);

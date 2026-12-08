@@ -27,7 +27,10 @@ namespace {
 constexpr int kInitialBackoffMs = 1000;
 constexpr int kMaxBackoffMs = 5000;
 constexpr uint64_t kStallIdrMs = 3000;
+constexpr uint64_t kStallIdrRepeatMs = 5000;
 constexpr uint64_t kStallRecycleMs = 8000;
+constexpr uint64_t kStallRecycleWithAudioMs = 25000;
+constexpr uint64_t kAudioActiveWindowMs = 3000;
 
 uint64_t steadyNowMs()
 {
@@ -237,7 +240,7 @@ void SessionSupervisor::disconnectActiveSession(bool sendCancelIfConfigured)
 	}
 	bool wasStreaming = session_.isRunning();
 	// Invalidate shared GPU texture handles before destroying the decoder's D3D11 textures
-	if (wasStreaming && callbacks_.onClearVideoFrame) {
+	if (wasStreaming) {
 		StreamSettings snap;
 		bool visible = true;
 		{
@@ -247,7 +250,12 @@ void SessionSupervisor::disconnectActiveSession(bool sendCancelIfConfigured)
 		}
 		bool keepLastHidden = (!visible && snap.hiddenBehavior == HiddenBehavior::DisconnectKeepLast);
 		if (!keepLastHidden) {
-			callbacks_.onClearVideoFrame();
+			if (callbacks_.onClearVideoFrame) {
+				callbacks_.onClearVideoFrame();
+			}
+		} else if (callbacks_.onFlushVideoQueue) {
+			// Preserve the last latched frame while dropping unlatched FIFO slots & stale pacing state
+			callbacks_.onFlushVideoQueue();
 		}
 	}
 	session_.stop();
@@ -584,7 +592,7 @@ void SessionSupervisor::runLoopBody()
 		setStatus(ConnectionState::Streaming, "Connected to " + host.name);
 		log("Streaming started from " + host.name + " (" + chosen.ip + ")");
 
-		bool sentStallIdr = false;
+		uint64_t lastStallIdrMs = 0;
 		bool refreshedInitialStats = false;
 		uint64_t streamStartMs = steadyNowMs();
 		while (running_.load(std::memory_order_relaxed) && !sessionTerminated_.load(std::memory_order_acquire)) {
@@ -609,12 +617,19 @@ void SessionSupervisor::runLoopBody()
 				}
 			}
 
-			// Video stall watchdog (recovers cleanly from UAC prompts / monitor sleep / dropped IDR)
+			// Video stall watchdog (recovers cleanly from UAC prompts / monitor sleep / dropped IDR).
+			// While real non-PLC audio packets are still arriving, extend the recycle threshold to 25s
+			// with periodic IDR nudges every 5s so static screens / UAC / loading freezes do not cause
+			// unnecessary reconnects, while dead links or audio-disabled hangs still recycle at 8s.
 			uint64_t lastMs = session_.lastVideoFrameTimeMs();
 			uint64_t nowMs = steadyNowMs();
 			if (lastMs > 0 && nowMs > lastMs) {
 				uint64_t silentMs = nowMs - lastMs;
-				if (silentMs >= kStallRecycleMs) {
+				uint64_t lastAudMs = session_.lastAudioFrameTimeMs();
+				bool audioFlowing = (cfg.audioMode != AudioMode::Disabled) && lastAudMs > 0 &&
+						    nowMs >= lastAudMs && (nowMs - lastAudMs) < kAudioActiveWindowMs;
+				uint64_t recycleThresholdMs = audioFlowing ? kStallRecycleWithAudioMs : kStallRecycleMs;
+				if (silentMs >= recycleThresholdMs) {
 					log("Video stalled for " + std::to_string(silentMs) +
 					    "ms; recycling connection");
 					{
@@ -623,13 +638,14 @@ void SessionSupervisor::runLoopBody()
 					}
 					sessionTerminated_.store(true, std::memory_order_release);
 					break;
-				} else if (silentMs >= kStallIdrMs && !sentStallIdr) {
+				} else if (silentMs >= kStallIdrMs &&
+					   (lastStallIdrMs == 0 || (nowMs - lastStallIdrMs) >= kStallIdrRepeatMs)) {
 					log("No video frame for " + std::to_string(silentMs) +
 					    "ms; requesting IDR keyframe");
 					session_.requestIdrFrame();
-					sentStallIdr = true;
+					lastStallIdrMs = nowMs;
 				} else if (silentMs < kStallIdrMs) {
-					sentStallIdr = false;
+					lastStallIdrMs = 0;
 				}
 			}
 		}

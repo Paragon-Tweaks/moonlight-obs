@@ -99,7 +99,7 @@ public:
 			      const std::atomic<bool> *cancelFlag = nullptr) const;
 
 	NvHttpResult quitApp(const std::atomic<bool> *cancelFlag = nullptr) const;
-	NvHttpResult unpair(const std::atomic<bool> *cancelFlag = nullptr) const;
+	NvHttpResult unpair(const std::atomic<bool> *cancelFlag = nullptr, int timeoutMs = 5000) const;
 
 	// XML helpers (public for NvPairingManager and unit tests)
 	static NvHttpResult verifyXmlResponseStatus(const std::string &xml);

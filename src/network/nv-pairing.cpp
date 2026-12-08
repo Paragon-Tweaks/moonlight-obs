@@ -19,7 +19,9 @@
 #include <mbedtls/x509_crt.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 namespace moonlight_obs {
 
@@ -29,6 +31,31 @@ constexpr int kPairStageTimeoutMs = 10000;
 // Stage 1 waits for the user to type the PIN on the Gaming PC, but a stalled/rogue host must never hang the
 // pairing worker forever: enforce an overall 120 second deadline.
 constexpr int kPairStage1TimeoutMs = 120000;
+constexpr int kPairCleanupTimeoutMs = 1000;
+constexpr int kPairStage5MaxAttempts = 3;
+constexpr int kPairStage5RetryDelayMs = 250;
+constexpr int kPairStage0RetryDelayMs = 500;
+
+bool sleepCancellableMs(int totalMs, const std::atomic<bool> *cancelFlag)
+{
+	constexpr int kSliceMs = 25;
+	int remaining = totalMs;
+	while (remaining > 0) {
+		if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+			return false;
+		}
+		int step = std::min(remaining, kSliceMs);
+		std::this_thread::sleep_for(std::chrono::milliseconds(step));
+		remaining -= step;
+	}
+	return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
+}
+
+bool isRetryableStage5Error(NvHttpErrorCode code)
+{
+	return code == NvHttpErrorCode::ConnectFailed || code == NvHttpErrorCode::TlsError ||
+	       code == NvHttpErrorCode::CertMismatch || code == NvHttpErrorCode::Timeout;
+}
 
 std::vector<uint8_t> computeDigest(mbedtls_md_type_t mdType, const std::vector<uint8_t> &input)
 {
@@ -165,14 +192,26 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 		return result;
 	}
 
-	NvHttp http(hostAddress, httpPort ? httpPort : NvHttp::kDefaultHttpPort, 0, "", true);
+	const uint16_t effectivePort = httpPort ? httpPort : NvHttp::kDefaultHttpPort;
+	NvHttp http(hostAddress, effectivePort, 0, "", true);
 
-	// Step 0: Probe HTTP /serverinfo to discover appversion, HttpsPort, and server type
+	// Step 0: Probe HTTP /serverinfo to discover appversion, HttpsPort, and server type.
+	// Retry once briefly on ConnectFailed in case Sunshine just restarted after optimizing settings.
 	ServerInfo info;
 	NvHttpResult infoRes = http.getServerInfo(info, false, cancelFlag);
+	if (!infoRes.ok() && infoRes.code == NvHttpErrorCode::ConnectFailed &&
+	    sleepCancellableMs(kPairStage0RetryDelayMs, cancelFlag)) {
+		infoRes = http.getServerInfo(info, false, cancelFlag);
+	}
 	if (!infoRes.ok()) {
 		result.state = (infoRes.code == NvHttpErrorCode::Cancelled) ? PairState::Cancelled : PairState::Failed;
-		result.errorMessage = "Unable to reach host /serverinfo: " + infoRes.errorMessage;
+		if (result.state == PairState::Cancelled) {
+			result.errorMessage = "Pairing cancelled";
+		} else {
+			result.errorMessage = "Could not reach Gaming PC at " + hostAddress + ":" +
+					      std::to_string(effectivePort) + " (" + infoRes.errorMessage +
+					      "). Make sure Sunshine is running and Windows Firewall allows local connections.";
+		}
 		return result;
 	}
 
@@ -207,9 +246,9 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 		return result;
 	}
 
-	auto failAndUnpair = [&](PairState st, const std::string &msg) -> PairResult {
-		if (st != PairState::Cancelled) {
-			http.unpair(nullptr);
+	auto failAndUnpair = [&](PairState st, const std::string &msg, bool shouldUnpair = true) -> PairResult {
+		if (shouldUnpair && st != PairState::Cancelled && st != PairState::AlreadyInProgress) {
+			http.unpair(cancelFlag, kPairCleanupTimeoutMs);
 		}
 		result.state = st;
 		result.errorMessage = msg;
@@ -223,10 +262,14 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 	NvHttpResult s1 = http.rawGet(false, "pair", stage1Args, kPairStage1TimeoutMs, cancelFlag);
 	if (!s1.ok()) {
 		return failAndUnpair(s1.code == NvHttpErrorCode::Cancelled ? PairState::Cancelled : PairState::Failed,
-				     "Pairing stage #1 network error: " + s1.errorMessage);
+				     "Pairing stage #1 network error: " + s1.errorMessage, false);
 	}
 	NvHttpResult s1Xml = NvHttp::verifyXmlResponseStatus(s1.body);
 	if (!s1Xml.ok()) {
+		if (s1Xml.statusCode == 409) {
+			return failAndUnpair(PairState::AlreadyInProgress,
+					     "A previous pairing request is still open on the Gaming PC", false);
+		}
 		return failAndUnpair(PairState::Failed, "Pairing stage #1 rejected: " + s1Xml.errorMessage);
 	}
 	if (NvHttp::getXmlString(s1.body, "paired") != "1") {
@@ -351,9 +394,21 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 		return failAndUnpair(PairState::Failed, "Host rejected pairing at stage #4");
 	}
 
-	// Stage 5: pairchallenge over HTTPS (verifies mutual TLS + pinned cert end-to-end!)
-	NvHttpResult s5 = http.rawGet(true, "pair", "devicename=roth&updateState=1&phrase=pairchallenge",
-				      kPairStageTimeoutMs, cancelFlag);
+	// Stage 5: pairchallenge over HTTPS (verifies mutual TLS + pinned cert end-to-end!).
+	// Retry briefly on transient transport/TLS/401 errors right after Stage 4 while the host persists certs.
+	NvHttpResult s5;
+	for (int attempt = 0; attempt < kPairStage5MaxAttempts; ++attempt) {
+		s5 = http.rawGet(true, "pair", "devicename=roth&updateState=1&phrase=pairchallenge", kPairStageTimeoutMs,
+				 cancelFlag);
+		if (s5.ok() || s5.code == NvHttpErrorCode::Cancelled || !isRetryableStage5Error(s5.code)) {
+			break;
+		}
+		if (attempt + 1 < kPairStage5MaxAttempts && !sleepCancellableMs(kPairStage5RetryDelayMs, cancelFlag)) {
+			s5.code = NvHttpErrorCode::Cancelled;
+			s5.errorMessage = "Pairing cancelled";
+			break;
+		}
+	}
 	if (!s5.ok()) {
 		return failAndUnpair(s5.code == NvHttpErrorCode::Cancelled ? PairState::Cancelled : PairState::Failed,
 				     "Pairing stage #5 (HTTPS verification) failed: " + s5.errorMessage);
@@ -365,7 +420,11 @@ PairResult NvPairingManager::pair(const std::string &hostAddress, uint16_t httpP
 
 	// Re-fetch authoritative /serverinfo over HTTPS now that we are paired
 	ServerInfo pairedInfo;
-	if (http.getServerInfo(pairedInfo, false, cancelFlag).ok()) {
+	NvHttpResult postInfo = http.getServerInfo(pairedInfo, false, cancelFlag);
+	if (!postInfo.ok() && postInfo.code != NvHttpErrorCode::Cancelled && sleepCancellableMs(150, cancelFlag)) {
+		postInfo = http.getServerInfo(pairedInfo, false, cancelFlag);
+	}
+	if (postInfo.ok()) {
 		result.serverInfo = pairedInfo;
 	}
 	result.serverInfo.paired = true;
