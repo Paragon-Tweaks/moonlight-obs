@@ -75,8 +75,8 @@ for bin in "${PLUGIN_BIN}" "${SIDECAR_FF7}" "${SIDECAR_FF8}"; do
   fi
 done
 
-if otool -L "${PLUGIN_BIN}" | grep -Eq '(libavcodec|libavutil|libswscale|libmbedtls|libmbedcrypto|libmbedx509)'; then
-  echo "ERROR: Main moonlight-obs binary must not dynamically link FFmpeg or MbedTLS!" >&2
+if otool -L "${PLUGIN_BIN}" | grep -Eq '(libavcodec|libavutil|libswscale)'; then
+  echo "ERROR: Main moonlight-obs binary must not dynamically link FFmpeg!" >&2
   otool -L "${PLUGIN_BIN}" >&2
   exit 1
 fi

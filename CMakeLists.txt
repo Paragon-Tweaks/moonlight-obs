@@ -35,27 +35,27 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # --- Dependencies ---
 find_package(libobs REQUIRED)
 if(APPLE)
-  # Link static Universal MbedTLS 3.x from obs-deps so moonlight-obs.plugin has zero dependency
-  # on OBS's bundled libmbedtls SOVERSION across OBS 31/32/33+ and zero Homebrew dylib leaks.
+  # Link Universal MbedTLS 3.6.4 dylibs from obs-deps (@rpath/libmbed*.dylib, identical ABI across OBS 31/32/33)
+  # using NO_DEFAULT_PATH so Homebrew single-arch libraries can never leak into the Universal binary.
   set(MBEDTLS_INCLUDE_DIR "${MOONLIGHT_FFMPEG7_DIR}/include")
-  find_library(MBEDTLS_STATIC_LIB NAMES libmbedtls.a PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
-  find_library(MBEDX509_STATIC_LIB NAMES libmbedx509.a PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
-  find_library(MBEDCRYPTO_STATIC_LIB NAMES libmbedcrypto.a PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(MBEDTLS_LIBRARY NAMES mbedtls PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(MBEDX509_LIBRARY NAMES mbedx509 PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto PATHS "${MOONLIGHT_FFMPEG7_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
 
-  add_library(MbedTLS::mbedcrypto STATIC IMPORTED)
+  add_library(MbedTLS::mbedcrypto SHARED IMPORTED)
   set_target_properties(
     MbedTLS::mbedcrypto
-    PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_STATIC_LIB}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
+    PROPERTIES IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIR}"
   )
-  add_library(MbedTLS::mbedx509 STATIC IMPORTED)
+  add_library(MbedTLS::mbedx509 SHARED IMPORTED)
   set_target_properties(
     MbedTLS::mbedx509
-    PROPERTIES IMPORTED_LOCATION "${MBEDX509_STATIC_LIB}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
+    PROPERTIES IMPORTED_LOCATION "${MBEDX509_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
   )
-  add_library(MbedTLS::mbedtls STATIC IMPORTED)
+  add_library(MbedTLS::mbedtls SHARED IMPORTED)
   set_target_properties(
     MbedTLS::mbedtls
-    PROPERTIES IMPORTED_LOCATION "${MBEDTLS_STATIC_LIB}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
+    PROPERTIES IMPORTED_LOCATION "${MBEDTLS_LIBRARY}" INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509;MbedTLS::mbedcrypto"
   )
   find_package(CURL REQUIRED)
   find_package(Threads REQUIRED)
@@ -358,13 +358,6 @@ if(WIN32)
   add_dependencies(${CMAKE_PROJECT_NAME} moonlight-dec-ff7 moonlight-dec-ff8)
 elseif(APPLE)
   add_dependencies(${CMAKE_PROJECT_NAME} moonlight-dec-ff7 moonlight-dec-ff8)
-  # Keep static MbedTLS / PSA symbols private to moonlight-obs.plugin so they never collide with OBS's libmbedtls
-  target_link_options(
-    ${CMAKE_PROJECT_NAME}
-    PRIVATE
-      "LINKER:-unexported_symbol,_mbedtls_*"
-      "LINKER:-unexported_symbol,_psa_*"
-  )
   # Copy FFmpeg 7 and FFmpeg 8 sidecar dylibs into moonlight-obs.plugin/Contents/Frameworks/
   # BEFORE set_target_properties_plugin() registers its POST_BUILD copy to rundir/.
   add_custom_command(
