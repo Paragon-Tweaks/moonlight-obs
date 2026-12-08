@@ -303,8 +303,9 @@ bool startsWith(const std::string &s, const std::string &prefix)
 	return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
 
-// Rejects control chars, whitespace, backslashes, and percent-encoded separators/dots that could smuggle
-// traversal or host confusion past simple prefix checks.
+// Rejects control chars, whitespace, backslashes, and null bytes anywhere in the URL, plus
+// percent-encoded separators/dots (%2e, %2f, %5c) in the authority/path before '?' or '#'
+// (query strings legitimately carry encoded MIME types such as application%2Foctet-stream on GitHub SAS URLs).
 bool hasUnsafeUrlChars(const std::string &url)
 {
 	for (unsigned char c : url) {
@@ -313,9 +314,13 @@ bool hasUnsafeUrlChars(const std::string &url)
 			return true;
 		}
 	}
-	std::string low = toLowerCopy(url);
-	return low.find("%2e") != std::string::npos || low.find("%2f") != std::string::npos ||
-	       low.find("%5c") != std::string::npos || low.find("%00") != std::string::npos;
+	std::string lowAll = toLowerCopy(url);
+	if (lowAll.find("%00") != std::string::npos) {
+		return true;
+	}
+	std::string beforeQuery = lowAll.substr(0, lowAll.find_first_of("?#"));
+	return beforeQuery.find("%2e") != std::string::npos || beforeQuery.find("%2f") != std::string::npos ||
+	       beforeQuery.find("%5c") != std::string::npos;
 }
 
 bool isValidRepoSlug(const std::string &repo)
@@ -686,6 +691,9 @@ bool UpdateChecker::downloadFile(const std::string &url, const std::string &dest
 				if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
 							location.data(), &locBytes, WINHTTP_NO_HEADER_INDEX)) {
 					location.resize(locBytes / sizeof(wchar_t));
+					while (!location.empty() && location.back() == L'\0') {
+						location.pop_back();
+					}
 				} else {
 					location.clear();
 				}

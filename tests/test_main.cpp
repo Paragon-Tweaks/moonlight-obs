@@ -964,6 +964,14 @@ bool testUpdaterUrlValidation()
 	CHECK(!UpdateChecker::isTrustedInstallerUrl(
 		      "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/%2e%2e/evil.exe"),
 	      "Encoded traversal accepted");
+	CHECK(!UpdateChecker::isTrustedDownloadUrl(
+		      "https://release-assets.githubusercontent.com/a%2fb/file.exe"),
+	      "Encoded slash in download path accepted");
+	CHECK(UpdateChecker::isTrustedDownloadUrl(
+		      "https://release-assets.githubusercontent.com/github-production-release-asset/1486402642/7e440bb1"
+		      "?sp=r&rscd=attachment%3B+filename%3DMoonlightOBS-Setup-0.2.1.exe&rsct=application%2Foctet-stream"
+		      "&response-content-type=application%2Foctet-stream"),
+	      "Valid GitHub Azure SAS redirect URL with %2F in query string was rejected");
 	CHECK(!UpdateChecker::isTrustedInstallerUrl(
 		      "https://github.com/Paragon-Tweaks/moonlight-obs/releases/download/v0.3.0/Setup.zip"),
 	      "Non-.exe installer accepted");
