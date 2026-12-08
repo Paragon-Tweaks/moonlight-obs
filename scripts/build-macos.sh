@@ -80,12 +80,12 @@ if otool -L "${PLUGIN_BIN}" | grep -Eq '(libavcodec|libavutil|libswscale)'; then
   otool -L "${PLUGIN_BIN}" >&2
   exit 1
 fi
-if ! otool -L "${SIDECAR_FF7}" | grep -q 'libavcodec\.61\.dylib'; then
-  echo "ERROR: moonlight-dec-ff7.dylib does not link libavcodec.61.dylib (OBS 31/32)!" >&2
+if ! otool -L "${SIDECAR_FF7}" | grep -Eq 'libavcodec(\.61)?\.dylib \(compatibility version 61\.'; then
+  echo "ERROR: moonlight-dec-ff7.dylib does not link libavcodec compatibility version 61 (OBS 31/32)!" >&2
   exit 1
 fi
-if ! otool -L "${SIDECAR_FF8}" | grep -q 'libavcodec\.62\.dylib'; then
-  echo "ERROR: moonlight-dec-ff8.dylib does not link libavcodec.62.dylib (OBS 33)!" >&2
+if ! otool -L "${SIDECAR_FF8}" | grep -Eq 'libavcodec(\.62)?\.dylib \(compatibility version 62\.'; then
+  echo "ERROR: moonlight-dec-ff8.dylib does not link libavcodec compatibility version 62 (OBS 33)!" >&2
   exit 1
 fi
 
@@ -98,11 +98,21 @@ if [[ "${SKIP_TESTS}" -eq 0 ]]; then
     exit 1
   fi
 
-  echo "=== Running automated verification suite (FFmpeg 7 backend / OBS 31-32) ==="
-  DYLD_LIBRARY_PATH="${FF7_LIB}" MOONLIGHT_OBS_CODEC_BACKEND=ff7 "${TEST_BIN}"
+  echo "=== Running automated verification suite (auto-detect FFmpeg 7 / OBS 31-32) ==="
+  FF7_OUT="$(DYLD_LIBRARY_PATH="${FF7_LIB}" "${TEST_BIN}")"
+  echo "${FF7_OUT}"
+  if ! echo "${FF7_OUT}" | grep -q '\[PASS\] testDecoders (FFmpeg 7 '; then
+    echo "ERROR: Expected auto-detection to load FFmpeg 7 backend under FF7 obs-deps!" >&2
+    exit 1
+  fi
 
-  echo "=== Running automated verification suite (FFmpeg 8 backend / OBS 33) ==="
-  DYLD_LIBRARY_PATH="${FF8_LIB}" MOONLIGHT_OBS_CODEC_BACKEND=ff8 "${TEST_BIN}"
+  echo "=== Running automated verification suite (auto-detect FFmpeg 8 / OBS 33) ==="
+  FF8_OUT="$(DYLD_LIBRARY_PATH="${FF8_LIB}" "${TEST_BIN}")"
+  echo "${FF8_OUT}"
+  if ! echo "${FF8_OUT}" | grep -q '\[PASS\] testDecoders (FFmpeg 8 '; then
+    echo "ERROR: Expected auto-detection to load FFmpeg 8 backend under FF8 obs-deps!" >&2
+    exit 1
+  fi
 fi
 
 if [[ "${DO_PACKAGE}" -eq 0 ]]; then

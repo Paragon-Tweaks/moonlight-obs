@@ -169,18 +169,36 @@ const MoonlightCodecBackendApi *tryLoadBackendDylib(const std::string &modDir, c
 	return nullptr;
 }
 
-bool isMacAvcodecAvailable(const char *avcodecDylibName)
+unsigned detectMacAvcodecMajor()
 {
-	if (!avcodecDylibName || avcodecDylibName[0] == '\0') {
-		return false;
+	using AvcodecVersionFn = unsigned (*)();
+	auto probeHandle = [](void *handle, bool shouldClose) -> unsigned {
+		if (!handle) {
+			return 0;
+		}
+		unsigned major = 0;
+		auto verFn = reinterpret_cast<AvcodecVersionFn>(dlsym(handle, "avcodec_version"));
+		if (verFn) {
+			major = (verFn() >> 16) & 0xFFFFu;
+		}
+		if (shouldClose) {
+			dlclose(handle);
+		}
+		return major;
+	};
+
+	// 1. Prefer an already-loaded libavcodec inside OBS Studio (zero extra disk search).
+	// OBS on macOS ships @rpath/libavcodec.dylib with compatibility version 61 (OBS 31/32) or 62 (OBS 33).
+	for (const char *name : {"@rpath/libavcodec.dylib", "@rpath/libavcodec.62.dylib", "@rpath/libavcodec.61.dylib"}) {
+		if (void *existing = dlopen(name, RTLD_LAZY | RTLD_NOLOAD)) {
+			unsigned major = probeHandle(existing, true);
+			if (major > 0) {
+				return major;
+			}
+		}
 	}
-	// 1. Check if OBS has already loaded this libavcodec SOVERSION into the process
-	std::string rpathProbe = std::string("@rpath/") + avcodecDylibName;
-	if (void *existing = dlopen(rpathProbe.c_str(), RTLD_LAZY | RTLD_NOLOAD)) {
-		dlclose(existing);
-		return true;
-	}
-	// 2. Check OBS.app/Contents/Frameworks/ relative to the host executable
+
+	// 2. Check OBS.app/Contents/Frameworks/ relative to the host executable (before OBS lazy-loads FFmpeg).
 	uint32_t exeBufSize = 0;
 	_NSGetExecutablePath(nullptr, &exeBufSize);
 	if (exeBufSize > 0) {
@@ -192,14 +210,28 @@ bool isMacAvcodecAvailable(const char *avcodecDylibName)
 			if (ec || exePath.empty()) {
 				exePath = std::filesystem::path(exeBuf.data());
 			}
-			std::filesystem::path fwCandidate =
-				exePath.parent_path() / ".." / "Frameworks" / avcodecDylibName;
-			if (std::filesystem::exists(fwCandidate, ec) && !ec) {
-				return true;
+			for (const char *name : {"libavcodec.dylib", "libavcodec.62.dylib", "libavcodec.61.dylib"}) {
+				std::filesystem::path fwCand = exePath.parent_path() / ".." / "Frameworks" / name;
+				if (std::filesystem::is_regular_file(fwCand, ec) && !ec) {
+					if (void *h = dlopen(fwCand.c_str(), RTLD_LAZY | RTLD_LOCAL)) {
+						unsigned major = probeHandle(h, true);
+						if (major > 0) {
+							return major;
+						}
+					}
+				}
 			}
 		}
 	}
-	return false;
+
+	// 3. Standalone test harness (DYLD_LIBRARY_PATH / @rpath): resolve @rpath/libavcodec.dylib directly.
+	if (void *h = dlopen("@rpath/libavcodec.dylib", RTLD_LAZY | RTLD_LOCAL)) {
+		unsigned major = probeHandle(h, true);
+		if (major > 0) {
+			return major;
+		}
+	}
+	return 0;
 }
 #endif
 
@@ -251,22 +283,28 @@ const MoonlightCodecBackendApi *CodecBackendLoader::getApi(std::string *outError
 #elif defined(__APPLE__)
 	std::string modDir = getCurrentModuleDir();
 
-	// Optional explicit override for automated tests (ff7 or ff8)
+	// Optional explicit override for automated tests (ff7 or ff8).
+	// Otherwise match the exact libavcodec major ABI version (61 = FFmpeg 7 / OBS 31-32, 62 = FFmpeg 8 / OBS 33)
+	// so moonlight-dec-ff7.dylib is never loaded against libavcodec 62.
 	const char *envOverride = std::getenv("MOONLIGHT_OBS_CODEC_BACKEND");
 	std::vector<const char *> order;
 	if (envOverride && std::string(envOverride) == "ff7") {
 		order = {"moonlight-dec-ff7.dylib"};
 	} else if (envOverride && std::string(envOverride) == "ff8") {
 		order = {"moonlight-dec-ff8.dylib"};
-	} else if (isMacAvcodecAvailable("libavcodec.62.dylib")) {
-		// OBS 33.x (FFmpeg 8)
-		order = {"moonlight-dec-ff8.dylib", "moonlight-dec-ff7.dylib"};
-	} else if (isMacAvcodecAvailable("libavcodec.61.dylib")) {
-		// OBS 31.x / 32.x (FFmpeg 7)
-		order = {"moonlight-dec-ff7.dylib", "moonlight-dec-ff8.dylib"};
 	} else {
-		// Standalone test process or custom DYLD_LIBRARY_PATH
-		order = {"moonlight-dec-ff8.dylib", "moonlight-dec-ff7.dylib"};
+		const unsigned avcodecMajor = detectMacAvcodecMajor();
+		if (avcodecMajor == 62) {
+			// OBS 33.x (FFmpeg 8)
+			order = {"moonlight-dec-ff8.dylib"};
+		} else if (avcodecMajor == 61) {
+			// OBS 31.x / 32.x (FFmpeg 7)
+			order = {"moonlight-dec-ff7.dylib"};
+		} else {
+			// Fallback if libavcodec could not be probed ahead of time (try FF8 first because dyld
+			// rejects FF8 on FF7 compatibility version 61, avoiding an ABI mismatch).
+			order = {"moonlight-dec-ff8.dylib", "moonlight-dec-ff7.dylib"};
+		}
 	}
 
 	for (const char *dylibName : order) {
