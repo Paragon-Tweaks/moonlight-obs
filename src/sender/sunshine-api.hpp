@@ -77,6 +77,16 @@ struct NetworkInterfaceInfo {
 	int score = 0;
 };
 
+struct DisplayOutputInfo {
+	std::string outputId;     // Value for Sunshine's output_name (Windows "{GUID}" or "\\.\DISPLAY#", Linux connector)
+	std::string deviceName;   // Short display tag (e.g. "DISPLAY2", "DP-1")
+	std::string friendlyName; // Monitor model name (e.g. "XG27AQDMES", "LG ULTRAGEAR")
+	int width = 0;
+	int height = 0;
+	int refreshHz = 0;
+	bool isPrimary = false;
+};
+
 struct SenderSettings {
 	bool autoOptimize = true;
 	std::string encoderPreset = "auto";
@@ -151,6 +161,15 @@ public:
 	static std::string getPrimaryLanIp(bool *outIsWifi = nullptr);
 	static std::string getComputerNameUtf8();
 
+	// Enumerates active displays and matches Sunshine persistent output_name IDs (Windows GUIDs / Linux DRM connectors).
+	static std::vector<DisplayOutputInfo> parseSunshineDisplayLogJson(const std::string &logText);
+	static std::string formatDisplayOutputLabel(const DisplayOutputInfo &disp, const std::string &primaryTag);
+	static std::vector<DisplayOutputInfo> listDisplayOutputs(const SunshineCredentials &creds,
+								 uint16_t webPort = kDefaultWebPort);
+	static std::string getCurrentOutputName(const SunshineCredentials &creds, uint16_t webPort = kDefaultWebPort);
+	static bool applyOutputName(const SunshineCredentials &creds, const std::string &outputName,
+				    bool restartSunshine, std::string &outError, uint16_t webPort = kDefaultWebPort);
+
 	// Persisted sender settings (auto-optimize flag, advanced preset, last optimized GPU fingerprint).
 	static SenderSettings loadSettings();
 	static bool saveSettings(const SenderSettings &settings);
@@ -193,6 +212,8 @@ public:
 				 uint16_t webPort = kDefaultWebPort);
 	static bool testCredentials(const SunshineCredentials &creds, std::string &outError,
 				    uint16_t webPort = kDefaultWebPort);
+	static bool changeCredentials(const SunshineCredentials &currentCreds, const SunshineCredentials &newCreds,
+				      std::string &outError, uint16_t webPort = kDefaultWebPort);
 };
 
 } // namespace moonlight_sender

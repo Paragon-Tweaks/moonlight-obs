@@ -62,6 +62,7 @@ constexpr UINT WM_APP_UPD_DL_PROGRESS = WM_APP + 6;
 constexpr UINT WM_APP_UPD_DL_VERIFYING = WM_APP + 7;
 constexpr UINT WM_APP_UPD_DL_DONE = WM_APP + 8;
 constexpr UINT WM_APP_DRAIN_PENDING_UPDATE = WM_APP + 9;
+constexpr UINT WM_APP_WEB_LOGIN_DONE = WM_APP + 10;
 
 constexpr UINT_PTR IDT_FEEDBACK_CLEAR = 101;
 constexpr UINT_PTR IDT_STARTUP_UPDATE = 102;
@@ -86,17 +87,29 @@ enum ControlId {
 	IDC_BTN_REFRESH = 1015,
 	IDC_BTN_WEBUI = 1016,
 	IDC_BTN_UPDATES = 1017,
+	IDC_BTN_WEBUI_LOGIN = 1019,
 	// Advanced dialog controls
 	IDC_ADV_COMBO_PRESET = 2001,
 	IDC_ADV_COMBO_NIC = 2002,
 	IDC_ADV_BTN_APPLY = 2003,
 	IDC_ADV_BTN_CANCEL = 2004,
 	IDC_ADV_CHK_STARTUP_UPDATES = 2005,
+	IDC_ADV_COMBO_MONITOR = 2006,
 	// Update dialog controls
 	IDC_UPD_EDIT_NOTES = 2101,
 	IDC_UPD_BTN_GITHUB = 2102,
 	IDC_UPD_BTN_DISMISS = 2103,
 	IDC_UPD_BTN_INSTALL = 2104,
+	// Sunshine Web UI Login dialog controls
+	IDC_LOGIN_BTN_COPY_USER = 2201,
+	IDC_LOGIN_BTN_TOGGLE_PASS = 2202,
+	IDC_LOGIN_BTN_COPY_PASS = 2203,
+	IDC_LOGIN_EDIT_NEW_USER = 2204,
+	IDC_LOGIN_EDIT_NEW_PASS = 2205,
+	IDC_LOGIN_EDIT_CONFIRM_PASS = 2206,
+	IDC_LOGIN_BTN_UPDATE = 2207,
+	IDC_LOGIN_BTN_OPEN_WEBUI = 2208,
+	IDC_LOGIN_BTN_CLOSE = 2209,
 };
 
 // Calm, flat dark UI palette (no harsh bright accents; amber reserved strictly for warnings)
@@ -317,6 +330,7 @@ struct AppState {
 	HWND listClients = nullptr;
 	HWND btnUnpair = nullptr;
 	HWND btnRefresh = nullptr;
+	HWND btnWebUiLogin = nullptr;
 	HWND btnWebUi = nullptr;
 	HWND btnUpdates = nullptr;
 
@@ -576,7 +590,8 @@ void drawOwnerButton(const DRAWITEMSTRUCT *dis, COLORREF parentBg = kColCard)
 		return;
 	}
 
-	bool isPrimary = (id == IDC_BTN_PAIR || id == IDC_BTN_LOGIN || id == IDC_ADV_BTN_APPLY || id == IDC_UPD_BTN_INSTALL);
+	bool isPrimary = (id == IDC_BTN_PAIR || id == IDC_BTN_LOGIN || id == IDC_ADV_BTN_APPLY ||
+			  id == IDC_UPD_BTN_INSTALL || id == IDC_LOGIN_BTN_UPDATE);
 	bool isDisabled = (dis->itemState & ODS_DISABLED) != 0;
 	bool isHover = (g_app.hoveredBtn == dis->hwndItem) && !isDisabled;
 	bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
@@ -593,7 +608,7 @@ void drawOwnerButton(const DRAWITEMSTRUCT *dis, COLORREF parentBg = kColCard)
 	}
 
 	RECT rc = dis->rcItem;
-	COLORREF outerCol = (id == IDC_BTN_WEBUI || id == IDC_BTN_UPDATES) ? kColBg : parentBg;
+	COLORREF outerCol = (id == IDC_BTN_WEBUI || id == IDC_BTN_WEBUI_LOGIN || id == IDC_BTN_UPDATES) ? kColBg : parentBg;
 	HBRUSH outer = CreateSolidBrush(outerCol);
 	FillRect(dis->hDC, &rc, outer);
 	DeleteObject(outer);
@@ -788,11 +803,68 @@ void runOptimizeAsync(const std::string &presetId, const std::string &statusText
 	}).detach();
 }
 
+void runApplyMonitorAsync(const std::string &outputName, const std::string &statusText)
+{
+	if (g_app.busyAction)
+		return;
+	g_app.busyAction = true;
+	setFeedback(statusText, false, false, false);
+	updateControlsVisibility();
+
+	auto bridge = g_app.bridge;
+	SunshineCredentials credsCopy;
+	{
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		credsCopy = bridge->creds;
+	}
+
+	std::thread([bridge, credsCopy, outputName]() {
+		std::string err;
+		bool ok = SunshineApi::applyOutputName(credsCopy, outputName, true, err);
+		auto *res = new ActionMessage{ok, ok ? tr(StrId::MsgMonitorApplied) : err, false, false};
+		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
+			delete res;
+		}
+	}).detach();
+}
+
+void runOptimizeAndMonitorAsync(const std::string &presetId, const std::string &outputName,
+				const std::string &statusText)
+{
+	if (g_app.busyAction)
+		return;
+	g_app.busyAction = true;
+	setFeedback(statusText, false, false, false);
+	updateControlsVisibility();
+
+	auto bridge = g_app.bridge;
+	SunshineCredentials credsCopy;
+	{
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		credsCopy = bridge->creds;
+	}
+	GpuInfo gpuCopy = g_app.gpu;
+
+	std::thread([bridge, credsCopy, gpuCopy, presetId, outputName]() {
+		std::string monErr;
+		SunshineApi::applyOutputName(credsCopy, outputName, false, monErr);
+		std::string summary, err;
+		bool ok = SunshineApi::applyOptimalSettings(credsCopy, gpuCopy, presetId, true, summary, err);
+		std::string localizedSummary =
+			trFmt(StrId::MsgOptimizedSummary, gpuCopy.name, SunshineApi::describeOptimalPreset(gpuCopy, presetId));
+		auto *res = new ActionMessage{ok, ok ? localizedSummary : err, ok, false};
+		if (!bridge->post(WM_APP_ACTION_RESULT, 0, reinterpret_cast<LPARAM>(res))) {
+			delete res;
+		}
+	}).detach();
+}
+
 // --- Advanced Encoder Tuning Modal Dialog ---
 
 enum class AdvDropdownKind {
 	None = 0,
 	Preset,
+	Monitor,
 	Nic,
 };
 
@@ -801,9 +873,15 @@ struct NicDropdownOption {
 	std::string label;
 };
 
+struct MonitorDropdownOption {
+	std::string outputId;
+	std::string label;
+};
+
 struct AdvDialogState {
 	HWND hwnd = nullptr;
 	HWND btnPreset = nullptr;
+	HWND btnMonitor = nullptr;
 	HWND btnNic = nullptr;
 	HWND popupList = nullptr;
 	HWND chkStartupUpdates = nullptr;
@@ -811,6 +889,9 @@ struct AdvDialogState {
 	HWND btnCancel = nullptr;
 	std::vector<EncoderPresetOption> options;
 	int selectedIndex = 0;
+	std::vector<MonitorDropdownOption> monitorOptions;
+	int selectedMonitorIndex = 0;
+	std::string initialOutputName;
 	std::vector<NicDropdownOption> nicOptions;
 	int selectedNicIndex = 0;
 	AdvDropdownKind activePopupKind = AdvDropdownKind::None;
@@ -818,6 +899,10 @@ struct AdvDialogState {
 	bool checkUpdatesOnStartup = true;
 	int popupHoverIndex = -1;
 	ULONGLONG popupClosedTick = 0;
+	std::wstring monitorHintText;
+	RECT rcMonitorHint = {};
+	int nicLblTop = 0;
+	int nicBtnTop = 0;
 	std::wstring nicHintText;
 	RECT rcNicHint = {};
 	std::wstring noteHeader;
@@ -841,6 +926,9 @@ void closePresetPopup()
 		DestroyWindow(pop);
 		if (g_adv.btnPreset) {
 			InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
+		}
+		if (g_adv.btnMonitor) {
+			InvalidateRect(g_adv.btnMonitor, nullptr, FALSE);
 		}
 		if (g_adv.btnNic) {
 			InvalidateRect(g_adv.btnNic, nullptr, FALSE);
@@ -903,12 +991,17 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	const int rowH = g_app.sc(30);
 
 	auto itemCount = []() -> size_t {
+		if (g_adv.activePopupKind == AdvDropdownKind::Monitor)
+			return g_adv.monitorOptions.size();
 		if (g_adv.activePopupKind == AdvDropdownKind::Nic)
 			return g_adv.nicOptions.size();
 		return g_adv.options.size();
 	};
 
 	auto itemLabel = [](size_t idx) -> std::string {
+		if (g_adv.activePopupKind == AdvDropdownKind::Monitor) {
+			return (idx < g_adv.monitorOptions.size()) ? g_adv.monitorOptions[idx].label : std::string();
+		}
 		if (g_adv.activePopupKind == AdvDropdownKind::Nic) {
 			return (idx < g_adv.nicOptions.size()) ? g_adv.nicOptions[idx].label : std::string();
 		}
@@ -916,11 +1009,19 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	};
 
 	auto selectedIdx = []() -> int {
-		return (g_adv.activePopupKind == AdvDropdownKind::Nic) ? g_adv.selectedNicIndex : g_adv.selectedIndex;
+		if (g_adv.activePopupKind == AdvDropdownKind::Monitor)
+			return g_adv.selectedMonitorIndex;
+		if (g_adv.activePopupKind == AdvDropdownKind::Nic)
+			return g_adv.selectedNicIndex;
+		return g_adv.selectedIndex;
 	};
 
 	auto anchorBtn = []() -> HWND {
-		return (g_adv.activePopupKind == AdvDropdownKind::Nic) ? g_adv.btnNic : g_adv.btnPreset;
+		if (g_adv.activePopupKind == AdvDropdownKind::Monitor)
+			return g_adv.btnMonitor;
+		if (g_adv.activePopupKind == AdvDropdownKind::Nic)
+			return g_adv.btnNic;
+		return g_adv.btnPreset;
 	};
 
 	auto hitTest = [&](int y) -> int {
@@ -934,7 +1035,9 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		AdvDropdownKind kind = g_adv.activePopupKind;
 		HWND btn = anchorBtn();
 		if (idx >= 0 && static_cast<size_t>(idx) < itemCount()) {
-			if (kind == AdvDropdownKind::Nic) {
+			if (kind == AdvDropdownKind::Monitor) {
+				g_adv.selectedMonitorIndex = idx;
+			} else if (kind == AdvDropdownKind::Nic) {
 				g_adv.selectedNicIndex = idx;
 			} else {
 				g_adv.selectedIndex = idx;
@@ -1102,9 +1205,15 @@ void openAdvDropdownPopup(AdvDropdownKind kind)
 		return;
 	}
 
-	HWND btn = (kind == AdvDropdownKind::Nic) ? g_adv.btnNic : g_adv.btnPreset;
-	size_t count = (kind == AdvDropdownKind::Nic) ? g_adv.nicOptions.size() : g_adv.options.size();
-	int sel = (kind == AdvDropdownKind::Nic) ? g_adv.selectedNicIndex : g_adv.selectedIndex;
+	HWND btn = (kind == AdvDropdownKind::Monitor)
+			   ? g_adv.btnMonitor
+			   : ((kind == AdvDropdownKind::Nic) ? g_adv.btnNic : g_adv.btnPreset);
+	size_t count = (kind == AdvDropdownKind::Monitor)
+			       ? g_adv.monitorOptions.size()
+			       : ((kind == AdvDropdownKind::Nic) ? g_adv.nicOptions.size() : g_adv.options.size());
+	int sel = (kind == AdvDropdownKind::Monitor)
+			  ? g_adv.selectedMonitorIndex
+			  : ((kind == AdvDropdownKind::Nic) ? g_adv.selectedNicIndex : g_adv.selectedIndex);
 	if (!btn || count == 0) {
 		return;
 	}
@@ -1194,7 +1303,8 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		};
 
 		g_adv.btnPreset = mkOwner(L"", IDC_ADV_COMBO_PRESET, 0, pad, g_app.sc(92), w, g_app.sc(36));
-		g_adv.btnNic = mkOwner(L"", IDC_ADV_COMBO_NIC, 0, pad, g_app.sc(190), w, g_app.sc(36));
+		g_adv.btnMonitor = mkOwner(L"", IDC_ADV_COMBO_MONITOR, 0, pad, g_app.sc(190), w, g_app.sc(36));
+		g_adv.btnNic = mkOwner(L"", IDC_ADV_COMBO_NIC, 0, pad, g_adv.nicBtnTop, w, g_app.sc(36));
 
 		g_adv.chkStartupUpdates = mkOwner(trW(StrId::AdvChkStartupUpdates).c_str(), IDC_ADV_CHK_STARTUP_UPDATES,
 						  0, pad, g_adv.rcNoteCard.bottom + g_app.sc(12), w, g_app.sc(24));
@@ -1217,6 +1327,17 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				}
 				bool isOpen = (g_adv.popupList != nullptr && IsWindow(g_adv.popupList) &&
 					       g_adv.activePopupKind == AdvDropdownKind::Preset);
+				drawCustomDropdownButton(dis, isOpen, label);
+				return TRUE;
+			}
+			if (static_cast<int>(dis->CtlID) == IDC_ADV_COMBO_MONITOR) {
+				std::wstring label;
+				if (g_adv.selectedMonitorIndex >= 0 &&
+				    static_cast<size_t>(g_adv.selectedMonitorIndex) < g_adv.monitorOptions.size()) {
+					label = utf8ToWide(g_adv.monitorOptions[g_adv.selectedMonitorIndex].label);
+				}
+				bool isOpen = (g_adv.popupList != nullptr && IsWindow(g_adv.popupList) &&
+					       g_adv.activePopupKind == AdvDropdownKind::Monitor);
 				drawCustomDropdownButton(dis, isOpen, label);
 				return TRUE;
 			}
@@ -1288,7 +1409,16 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 		SelectObject(memDc, g_app.fontSection);
 		SetTextColor(memDc, kColText);
-		RECT nicLblRc = {pad, g_app.sc(166), pad + w, g_app.sc(186)};
+		RECT monLblRc = {pad, g_app.sc(166), pad + w, g_app.sc(186)};
+		DrawTextW(memDc, trW(StrId::AdvMonitorLabel).c_str(), -1, &monLblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		SelectObject(memDc, g_app.fontSmall);
+		SetTextColor(memDc, kColMuted);
+		DrawTextW(memDc, g_adv.monitorHintText.c_str(), -1, &g_adv.rcMonitorHint, DT_LEFT | DT_WORDBREAK);
+
+		SelectObject(memDc, g_app.fontSection);
+		SetTextColor(memDc, kColText);
+		RECT nicLblRc = {pad, g_adv.nicLblTop, pad + w, g_adv.nicLblTop + g_app.sc(20)};
 		DrawTextW(memDc, trW(StrId::AdvNicLabel).c_str(), -1, &nicLblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
 		SelectObject(memDc, g_app.fontSmall);
@@ -1339,6 +1469,8 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		if (HIWORD(wp) == BN_CLICKED) {
 			if (id == IDC_ADV_COMBO_PRESET) {
 				openAdvDropdownPopup(AdvDropdownKind::Preset);
+			} else if (id == IDC_ADV_COMBO_MONITOR) {
+				openAdvDropdownPopup(AdvDropdownKind::Monitor);
 			} else if (id == IDC_ADV_COMBO_NIC) {
 				openAdvDropdownPopup(AdvDropdownKind::Nic);
 			} else if (id == IDC_ADV_CHK_STARTUP_UPDATES) {
@@ -1397,6 +1529,43 @@ void showAdvancedDialog()
 		}
 	}
 
+	SunshineCredentials credsCopy;
+	{
+		std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+		credsCopy = g_app.bridge->creds;
+	}
+
+	g_adv.initialOutputName = SunshineApi::getCurrentOutputName(credsCopy);
+	g_adv.monitorOptions.push_back({"", tr(StrId::AdvMonitorAuto)});
+	auto displays = SunshineApi::listDisplayOutputs(credsCopy);
+	g_adv.selectedMonitorIndex = 0;
+	const std::string primaryTag = tr(StrId::AdvMonitorPrimary);
+	auto eqInsensitive = [](const std::string &a, const std::string &b) {
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i) {
+			if (std::tolower(static_cast<unsigned char>(a[i])) !=
+			    std::tolower(static_cast<unsigned char>(b[i])))
+				return false;
+		}
+		return true;
+	};
+	for (const auto &disp : displays) {
+		std::string lbl = SunshineApi::formatDisplayOutputLabel(disp, primaryTag);
+		g_adv.monitorOptions.push_back({disp.outputId, lbl});
+		if (!g_adv.initialOutputName.empty() &&
+		    (eqInsensitive(disp.outputId, g_adv.initialOutputName) ||
+		     eqInsensitive("\\\\.\\" + disp.deviceName, g_adv.initialOutputName) ||
+		     eqInsensitive(disp.deviceName, g_adv.initialOutputName))) {
+			g_adv.selectedMonitorIndex = static_cast<int>(g_adv.monitorOptions.size()) - 1;
+		}
+	}
+	if (!g_adv.initialOutputName.empty() && g_adv.selectedMonitorIndex == 0) {
+		g_adv.monitorOptions.push_back({g_adv.initialOutputName, g_adv.initialOutputName});
+		g_adv.selectedMonitorIndex = static_cast<int>(g_adv.monitorOptions.size()) - 1;
+	}
+	g_adv.monitorHintText = trW(StrId::AdvMonitorHint);
+
 	g_adv.nicOptions.push_back({"", tr(StrId::AdvNicAuto)});
 	auto nics = SunshineApi::listLanInterfaces();
 	g_adv.selectedNicIndex = 0;
@@ -1425,14 +1594,19 @@ void showAdvancedDialog()
 	int innerW = w - pad * 2;
 
 	// Dynamically measure wrapped hint & note body heights so 125%/150% DPI never clips text
-	int nicHintH = g_app.sc(28);
+	int monHintH = g_app.sc(20);
+	int nicHintH = g_app.sc(20);
 	int noteBodyH = g_app.sc(64);
 	{
 		HDC hdc = GetDC(g_app.hwnd);
 		HGDIOBJ oldF = SelectObject(hdc, g_app.fontSmall);
+		RECT monCalc = {0, 0, innerW, 0};
+		DrawTextW(hdc, g_adv.monitorHintText.c_str(), -1, &monCalc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+		monHintH = std::max(g_app.sc(16), static_cast<int>(monCalc.bottom - monCalc.top));
+
 		RECT nicCalc = {0, 0, innerW, 0};
 		DrawTextW(hdc, g_adv.nicHintText.c_str(), -1, &nicCalc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
-		nicHintH = std::max(g_app.sc(18), static_cast<int>(nicCalc.bottom - nicCalc.top));
+		nicHintH = std::max(g_app.sc(16), static_cast<int>(nicCalc.bottom - nicCalc.top));
 
 		RECT calc = {0, 0, innerW - g_app.sc(28), 0};
 		DrawTextW(hdc, g_adv.noteBody.c_str(), -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
@@ -1441,10 +1615,15 @@ void showAdvancedDialog()
 		ReleaseDC(g_app.hwnd, hdc);
 	}
 
-	int nicHintTop = g_app.sc(232);
+	int monHintTop = g_app.sc(232);
+	g_adv.rcMonitorHint = {pad, monHintTop, pad + innerW, monHintTop + monHintH};
+
+	g_adv.nicLblTop = g_adv.rcMonitorHint.bottom + g_app.sc(12);
+	g_adv.nicBtnTop = g_adv.nicLblTop + g_app.sc(24);
+	int nicHintTop = g_adv.nicBtnTop + g_app.sc(42);
 	g_adv.rcNicHint = {pad, nicHintTop, pad + innerW, nicHintTop + nicHintH};
 
-	int noteTop = nicHintTop + nicHintH + g_app.sc(12);
+	int noteTop = g_adv.rcNicHint.bottom + g_app.sc(12);
 	int noteHeight = g_app.sc(34) + noteBodyH + g_app.sc(14);
 	g_adv.rcNoteCard = {pad, noteTop, pad + innerW, noteTop + noteHeight};
 	int h = noteTop + noteHeight + g_app.sc(96);
@@ -1491,6 +1670,12 @@ void showAdvancedDialog()
 	    static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
 		std::string oldPreset = g_app.settings.encoderPreset;
 		std::string newPreset = g_adv.options[g_adv.selectedIndex].id;
+		std::string newOutputName;
+		if (g_adv.selectedMonitorIndex >= 0 &&
+		    static_cast<size_t>(g_adv.selectedMonitorIndex) < g_adv.monitorOptions.size()) {
+			newOutputName = g_adv.monitorOptions[g_adv.selectedMonitorIndex].outputId;
+		}
+		bool monitorChanged = (newOutputName != g_adv.initialOutputName);
 		std::string oldPreferredIp = g_app.settings.preferredLanIp;
 		std::string newPreferredIp;
 		if (g_adv.selectedNicIndex >= 0 &&
@@ -1512,14 +1697,529 @@ void showAdvancedDialog()
 		if (g_app.hwnd) {
 			InvalidateRect(g_app.hwnd, nullptr, FALSE);
 		}
-		if (SunshineApi::shouldReoptimizeAfterAdvancedSave(oldPreset, newPreset, oldStartupUpdates,
-								   newStartupUpdates, g_app.settings, g_app.gpu,
-								   oldPreferredIp != newPreferredIp)) {
+		bool needReopt = SunshineApi::shouldReoptimizeAfterAdvancedSave(
+			oldPreset, newPreset, oldStartupUpdates, newStartupUpdates, g_app.settings, g_app.gpu,
+			(oldPreferredIp != newPreferredIp) || monitorChanged);
+		if (needReopt && monitorChanged) {
+			runOptimizeAndMonitorAsync(g_app.settings.encoderPreset, newOutputName,
+						   tr(StrId::MsgApplyingEncoder));
+		} else if (needReopt) {
 			runOptimizeAsync(g_app.settings.encoderPreset, tr(StrId::MsgApplyingEncoder));
+		} else if (monitorChanged) {
+			runApplyMonitorAsync(newOutputName, tr(StrId::MsgApplyingMonitor));
 		} else {
 			setFeedback(tr(StrId::UpdSavedSettings), false, true);
 		}
 	}
+}
+
+// --- Sunshine Web UI Login Modal Dialog ---
+
+struct WebLoginChangeResult {
+	bool ok = false;
+	SunshineCredentials newCreds;
+	std::string error;
+};
+
+struct WebLoginDialogState {
+	HWND hwnd = nullptr;
+	HWND btnCopyUser = nullptr;
+	HWND btnTogglePass = nullptr;
+	HWND btnCopyPass = nullptr;
+	HWND editNewUser = nullptr;
+	HWND editNewPass = nullptr;
+	HWND editConfirmPass = nullptr;
+	HWND btnUpdate = nullptr;
+	HWND btnOpenWebUi = nullptr;
+	HWND btnClose = nullptr;
+	HWND focusedEdit = nullptr;
+
+	RECT rcCard1 = {};
+	RECT rcUserBox = {};
+	RECT rcPassBox = {};
+	RECT rcCard2 = {};
+	RECT rcFrameNewUser = {};
+	RECT rcFrameNewPass = {};
+	RECT rcFrameConfirmPass = {};
+	RECT rcStatus = {};
+
+	SunshineCredentials creds;
+	bool showPassword = false;
+	bool busy = false;
+	bool done = false;
+	std::wstring statusText;
+	bool statusIsError = false;
+	bool statusIsSuccess = false;
+	std::shared_ptr<WorkerBridge> bridge;
+};
+
+WebLoginDialogState g_wlogin;
+
+void closeWebLoginDialog(HWND hwnd)
+{
+	if (g_wlogin.bridge) {
+		std::lock_guard<std::mutex> lock(g_wlogin.bridge->mutex);
+		g_wlogin.bridge->alive = false;
+		g_wlogin.bridge->hwnd = nullptr;
+	}
+	if (g_app.hwnd) {
+		EnableWindow(g_app.hwnd, TRUE);
+	}
+	DestroyWindow(hwnd);
+}
+
+void setWebLoginStatus(const std::string &msg, bool isError, bool isSuccess)
+{
+	g_wlogin.statusText = utf8ToWide(msg);
+	g_wlogin.statusIsError = isError;
+	g_wlogin.statusIsSuccess = isSuccess;
+	if (g_wlogin.hwnd) {
+		InvalidateRect(g_wlogin.hwnd, &g_wlogin.rcStatus, FALSE);
+	}
+}
+
+LRESULT CALLBACK WebLoginDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_CREATE: {
+		g_wlogin.hwnd = hwnd;
+		{
+			std::lock_guard<std::mutex> lock(g_wlogin.bridge->mutex);
+			g_wlogin.bridge->hwnd = hwnd;
+			g_wlogin.bridge->alive = true;
+		}
+		BOOL dark = TRUE;
+		DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+		RECT rc = {};
+		GetClientRect(hwnd, &rc);
+		int pad = g_app.sc(20);
+		int w = rc.right - pad * 2;
+
+		g_wlogin.rcCard1 = {pad, g_app.sc(72), pad + w, g_app.sc(196)};
+		g_wlogin.rcCard2 = {pad, g_app.sc(208), pad + w, g_app.sc(398)};
+		g_wlogin.rcStatus = {pad, g_app.sc(406), pad + w, g_app.sc(426)};
+
+		auto mkOwner = [&](const wchar_t *txt, int id, int x, int y, int bw, int bh) {
+			HWND b = CreateWindowExW(0, L"BUTTON", txt, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, x,
+						 y, bw, bh, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+						 nullptr, nullptr);
+			SetWindowLongPtrW(b, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DarkBtnSubclassProc));
+			return b;
+		};
+
+		auto mkEdit = [&](const wchar_t *txt, const wchar_t *cue, int id, DWORD extra, const RECT &frame) {
+			HWND ed = CreateWindowExW(0, L"EDIT", txt,
+						  WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extra, 0, 0, 10,
+						  10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr,
+						  nullptr);
+			SendMessageW(ed, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontBody), TRUE);
+			if (cue && cue[0] != L'\0') {
+				SendMessageW(ed, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+			}
+			// Position centered vertically inside frame
+			HDC hdc = GetDC(hwnd);
+			HGDIOBJ oldF = SelectObject(hdc, g_app.fontBody);
+			TEXTMETRICW tm = {};
+			GetTextMetricsW(hdc, &tm);
+			SelectObject(hdc, oldF);
+			ReleaseDC(hwnd, hdc);
+			int textH = std::max(14, static_cast<int>(tm.tmHeight) + 2);
+			int frameH = frame.bottom - frame.top;
+			int ey = frame.top + std::max(2, (frameH - textH) / 2);
+			int padX = g_app.sc(10);
+			SetWindowPos(ed, nullptr, frame.left + padX, ey,
+				     std::max(20, static_cast<int>(frame.right - frame.left) - padX * 2),
+				     std::min(textH, frameH - 4), SWP_NOZORDER | SWP_NOACTIVATE);
+			return ed;
+		};
+
+		int c1L = g_wlogin.rcCard1.left + g_app.sc(14);
+		int c1R = g_wlogin.rcCard1.right - g_app.sc(14);
+		int btnW = g_app.sc(72);
+		int btnH = g_app.sc(28);
+		int gap = g_app.sc(8);
+		int valLeft = c1L + g_app.sc(84);
+
+		g_wlogin.rcUserBox = {valLeft, g_wlogin.rcCard1.top + g_app.sc(42), c1R - btnW - gap,
+				      g_wlogin.rcCard1.top + g_app.sc(70)};
+		g_wlogin.rcPassBox = {valLeft, g_wlogin.rcCard1.top + g_app.sc(82), c1R - btnW * 2 - gap * 2,
+				      g_wlogin.rcCard1.top + g_app.sc(110)};
+
+		if (g_wlogin.creds.valid()) {
+			g_wlogin.btnCopyUser = mkOwner(trW(StrId::LoginDlgBtnCopy).c_str(), IDC_LOGIN_BTN_COPY_USER,
+						       c1R - btnW, g_wlogin.rcUserBox.top, btnW, btnH);
+			g_wlogin.btnTogglePass =
+				mkOwner(trW(StrId::LoginDlgBtnShow).c_str(), IDC_LOGIN_BTN_TOGGLE_PASS,
+					c1R - btnW * 2 - gap, g_wlogin.rcPassBox.top, btnW, btnH);
+			g_wlogin.btnCopyPass = mkOwner(trW(StrId::LoginDlgBtnCopy).c_str(), IDC_LOGIN_BTN_COPY_PASS,
+						       c1R - btnW, g_wlogin.rcPassBox.top, btnW, btnH);
+		}
+
+		int c2L = g_wlogin.rcCard2.left + g_app.sc(14);
+		int c2R = g_wlogin.rcCard2.right - g_app.sc(14);
+		int c2W = c2R - c2L;
+		int halfW = (c2W - g_app.sc(10)) / 2;
+
+		g_wlogin.rcFrameNewUser = {c2L, g_wlogin.rcCard2.top + g_app.sc(52), c2R,
+					   g_wlogin.rcCard2.top + g_app.sc(82)};
+		g_wlogin.rcFrameNewPass = {c2L, g_wlogin.rcCard2.top + g_app.sc(106), c2L + halfW,
+					   g_wlogin.rcCard2.top + g_app.sc(136)};
+		g_wlogin.rcFrameConfirmPass = {c2L + halfW + g_app.sc(10), g_wlogin.rcCard2.top + g_app.sc(106), c2R,
+					       g_wlogin.rcCard2.top + g_app.sc(136)};
+
+		g_wlogin.editNewUser = mkEdit(utf8ToWide(g_wlogin.creds.username).c_str(),
+					      trW(StrId::LoginDlgNewUser).c_str(), IDC_LOGIN_EDIT_NEW_USER, 0,
+					      g_wlogin.rcFrameNewUser);
+		g_wlogin.editNewPass = mkEdit(L"", trW(StrId::LoginDlgNewPass).c_str(), IDC_LOGIN_EDIT_NEW_PASS,
+					      ES_PASSWORD, g_wlogin.rcFrameNewPass);
+		g_wlogin.editConfirmPass =
+			mkEdit(L"", trW(StrId::LoginDlgConfirmPass).c_str(), IDC_LOGIN_EDIT_CONFIRM_PASS, ES_PASSWORD,
+			       g_wlogin.rcFrameConfirmPass);
+		g_wlogin.btnUpdate = mkOwner(trW(StrId::LoginDlgBtnUpdate).c_str(), IDC_LOGIN_BTN_UPDATE,
+					     c2R - g_app.sc(136), g_wlogin.rcCard2.top + g_app.sc(148), g_app.sc(136),
+					     g_app.sc(30));
+
+		BOOL canChange = g_wlogin.creds.valid() ? TRUE : FALSE;
+		EnableWindow(g_wlogin.editNewUser, canChange);
+		EnableWindow(g_wlogin.editNewPass, canChange);
+		EnableWindow(g_wlogin.editConfirmPass, canChange);
+		EnableWindow(g_wlogin.btnUpdate, canChange);
+
+		g_wlogin.btnOpenWebUi = mkOwner(trW(StrId::BtnOpenWebUi).c_str(), IDC_LOGIN_BTN_OPEN_WEBUI, pad,
+						rc.bottom - g_app.sc(44), g_app.sc(126), g_app.sc(30));
+		g_wlogin.btnClose = mkOwner(trW(StrId::UpdBtnClose).c_str(), IDC_LOGIN_BTN_CLOSE,
+					    pad + w - g_app.sc(96), rc.bottom - g_app.sc(44), g_app.sc(96),
+					    g_app.sc(30));
+		return 0;
+	}
+
+	case WM_DRAWITEM: {
+		auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
+		if (dis && dis->CtlType == ODT_BUTTON) {
+			int id = static_cast<int>(dis->CtlID);
+			COLORREF parentBg = (id == IDC_LOGIN_BTN_OPEN_WEBUI || id == IDC_LOGIN_BTN_CLOSE) ? kColBg
+													  : kColCard;
+			drawOwnerButton(dis, parentBg);
+			return TRUE;
+		}
+		break;
+	}
+
+	case WM_CTLCOLOREDIT: {
+		HDC hdc = reinterpret_cast<HDC>(wp);
+		SetTextColor(hdc, g_wlogin.creds.valid() ? kColText : kColMuted);
+		SetBkColor(hdc, kColInputBg);
+		return reinterpret_cast<LRESULT>(g_app.brushInput);
+	}
+
+	case WM_ERASEBKGND:
+		return 1;
+
+	case WM_PAINT: {
+		PAINTSTRUCT ps = {};
+		HDC hdc = BeginPaint(hwnd, &ps);
+		RECT rc = {};
+		GetClientRect(hwnd, &rc);
+
+		HDC memDc = CreateCompatibleDC(hdc);
+		HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+		HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+
+		FillRect(memDc, &rc, g_app.brushBg);
+		SetBkMode(memDc, TRANSPARENT);
+
+		int pad = g_app.sc(20);
+		int w = rc.right - pad * 2;
+
+		HGDIOBJ oldFont = SelectObject(memDc, g_app.fontTitle);
+		SetTextColor(memDc, kColText);
+		RECT hdr = {pad, g_app.sc(14), pad + w, g_app.sc(40)};
+		DrawTextW(memDc, trW(StrId::LoginDlgTitle).c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		SelectObject(memDc, g_app.fontSmall);
+		SetTextColor(memDc, kColMuted);
+		RECT subRc = {pad, g_app.sc(42), pad + w, g_app.sc(62)};
+		DrawTextW(memDc, trW(StrId::LoginDlgSubtitle).c_str(), -1, &subRc,
+			  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+		// Card 1: Saved Credentials
+		drawRoundedRect(memDc, g_wlogin.rcCard1, g_app.sc(10), kColCard, kColCardBorder, 1);
+		int c1L = g_wlogin.rcCard1.left + g_app.sc(14);
+		int c1R = g_wlogin.rcCard1.right - g_app.sc(14);
+
+		SelectObject(memDc, g_app.fontSection);
+		SetTextColor(memDc, kColText);
+		RECT c1Hdr = {c1L, g_wlogin.rcCard1.top + g_app.sc(12), c1R, g_wlogin.rcCard1.top + g_app.sc(32)};
+		DrawTextW(memDc, trW(StrId::LoginDlgCurrentSection).c_str(), -1, &c1Hdr,
+			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		if (g_wlogin.creds.valid()) {
+			SelectObject(memDc, g_app.fontBody);
+			SetTextColor(memDc, kColMuted);
+			RECT uLblRc = {c1L, g_wlogin.rcUserBox.top, g_wlogin.rcUserBox.left - g_app.sc(6),
+				       g_wlogin.rcUserBox.bottom};
+			std::wstring uLbl = trW(StrId::LblUsername) + L":";
+			DrawTextW(memDc, uLbl.c_str(), -1, &uLblRc,
+				  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+			drawRoundedRect(memDc, g_wlogin.rcUserBox, g_app.sc(6), kColInputBg, kColInputBorder, 1);
+			SetTextColor(memDc, kColText);
+			RECT uValRc = {g_wlogin.rcUserBox.left + g_app.sc(10), g_wlogin.rcUserBox.top,
+				       g_wlogin.rcUserBox.right - g_app.sc(10), g_wlogin.rcUserBox.bottom};
+			std::wstring uVal = utf8ToWide(g_wlogin.creds.username);
+			DrawTextW(memDc, uVal.c_str(), -1, &uValRc,
+				  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+			SetTextColor(memDc, kColMuted);
+			RECT pLblRc = {c1L, g_wlogin.rcPassBox.top, g_wlogin.rcPassBox.left - g_app.sc(6),
+				       g_wlogin.rcPassBox.bottom};
+			std::wstring pLbl = trW(StrId::LblPassword) + L":";
+			DrawTextW(memDc, pLbl.c_str(), -1, &pLblRc,
+				  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+			drawRoundedRect(memDc, g_wlogin.rcPassBox, g_app.sc(6), kColInputBg, kColInputBorder, 1);
+			SetTextColor(memDc, kColText);
+			RECT pValRc = {g_wlogin.rcPassBox.left + g_app.sc(10), g_wlogin.rcPassBox.top,
+				       g_wlogin.rcPassBox.right - g_app.sc(10), g_wlogin.rcPassBox.bottom};
+			std::wstring pVal =
+				g_wlogin.showPassword
+					? utf8ToWide(g_wlogin.creds.password)
+					: std::wstring(std::max<size_t>(8, g_wlogin.creds.password.size()), L'\x2022');
+			DrawTextW(memDc, pVal.c_str(), -1, &pValRc,
+				  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+		} else {
+			SelectObject(memDc, g_app.fontBody);
+			SetTextColor(memDc, kColMuted);
+			RECT msgRc = {c1L, g_wlogin.rcCard1.top + g_app.sc(44), c1R,
+				      g_wlogin.rcCard1.bottom - g_app.sc(12)};
+			DrawTextW(memDc, trW(StrId::LoginDlgNotSignedIn).c_str(), -1, &msgRc, DT_LEFT | DT_WORDBREAK);
+		}
+
+		// Card 2: Change Sunshine Login (Optional)
+		drawRoundedRect(memDc, g_wlogin.rcCard2, g_app.sc(10), kColCard, kColCardBorder, 1);
+		int c2L = g_wlogin.rcCard2.left + g_app.sc(14);
+		int c2R = g_wlogin.rcCard2.right - g_app.sc(14);
+
+		SelectObject(memDc, g_app.fontSection);
+		SetTextColor(memDc, kColText);
+		RECT c2Hdr = {c2L, g_wlogin.rcCard2.top + g_app.sc(12), c2R, g_wlogin.rcCard2.top + g_app.sc(32)};
+		DrawTextW(memDc, trW(StrId::LoginDlgChangeSection).c_str(), -1, &c2Hdr,
+			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		SelectObject(memDc, g_app.fontSmall);
+		SetTextColor(memDc, kColMuted);
+		RECT nuLbl = {c2L, g_wlogin.rcCard2.top + g_app.sc(35), c2R, g_wlogin.rcCard2.top + g_app.sc(50)};
+		DrawTextW(memDc, trW(StrId::LoginDlgNewUser).c_str(), -1, &nuLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		RECT npLbl = {g_wlogin.rcFrameNewPass.left, g_wlogin.rcCard2.top + g_app.sc(89),
+			      g_wlogin.rcFrameNewPass.right, g_wlogin.rcCard2.top + g_app.sc(104)};
+		DrawTextW(memDc, trW(StrId::LoginDlgNewPass).c_str(), -1, &npLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		RECT cpLbl = {g_wlogin.rcFrameConfirmPass.left, g_wlogin.rcCard2.top + g_app.sc(89),
+			      g_wlogin.rcFrameConfirmPass.right, g_wlogin.rcCard2.top + g_app.sc(104)};
+		DrawTextW(memDc, trW(StrId::LoginDlgConfirmPass).c_str(), -1, &cpLbl,
+			  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		auto drawEditFrame = [&](const RECT &fr, HWND ed) {
+			bool foc = (g_wlogin.focusedEdit == ed);
+			drawRoundedRect(memDc, fr, g_app.sc(6), kColInputBg, foc ? kColFocusBorder : kColInputBorder,
+					1);
+		};
+		drawEditFrame(g_wlogin.rcFrameNewUser, g_wlogin.editNewUser);
+		drawEditFrame(g_wlogin.rcFrameNewPass, g_wlogin.editNewPass);
+		drawEditFrame(g_wlogin.rcFrameConfirmPass, g_wlogin.editConfirmPass);
+
+		if (!g_wlogin.statusText.empty()) {
+			SelectObject(memDc, g_app.fontSmall);
+			SetTextColor(memDc, g_wlogin.statusIsError
+						    ? kColRed
+						    : (g_wlogin.statusIsSuccess ? kColGreen : kColMuted));
+			DrawTextW(memDc, g_wlogin.statusText.c_str(), -1, &g_wlogin.rcStatus,
+				  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+		}
+
+		SelectObject(memDc, oldFont);
+		BitBlt(hdc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
+		SelectObject(memDc, oldBmp);
+		DeleteObject(bmp);
+		DeleteDC(memDc);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+
+	case WM_COMMAND: {
+		int id = LOWORD(wp);
+		int code = HIWORD(wp);
+		HWND ctrl = reinterpret_cast<HWND>(lp);
+		if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+			g_wlogin.focusedEdit = (code == EN_SETFOCUS) ? ctrl : nullptr;
+			InvalidateRect(hwnd, &g_wlogin.rcCard2, FALSE);
+			return 0;
+		}
+		if (id == IDCANCEL) {
+			closeWebLoginDialog(hwnd);
+			return 0;
+		}
+		if (code == BN_CLICKED) {
+			if (id == IDC_LOGIN_BTN_COPY_USER && g_wlogin.creds.valid()) {
+				copyTextToClipboard(hwnd, g_wlogin.creds.username);
+				setWebLoginStatus(tr(StrId::LoginDlgCopiedUser), false, true);
+			} else if (id == IDC_LOGIN_BTN_COPY_PASS && g_wlogin.creds.valid()) {
+				copyTextToClipboard(hwnd, g_wlogin.creds.password);
+				setWebLoginStatus(tr(StrId::LoginDlgCopiedPass), false, true);
+			} else if (id == IDC_LOGIN_BTN_TOGGLE_PASS && g_wlogin.creds.valid()) {
+				g_wlogin.showPassword = !g_wlogin.showPassword;
+				SetWindowTextW(g_wlogin.btnTogglePass,
+					       trW(g_wlogin.showPassword ? StrId::LoginDlgBtnHide
+									 : StrId::LoginDlgBtnShow)
+						       .c_str());
+				InvalidateRect(g_wlogin.btnTogglePass, nullptr, FALSE);
+				InvalidateRect(hwnd, &g_wlogin.rcPassBox, FALSE);
+			} else if (id == IDC_LOGIN_BTN_UPDATE && !g_wlogin.busy && g_wlogin.creds.valid()) {
+				std::string nu = getEditTextUtf8(g_wlogin.editNewUser);
+				while (!nu.empty() && std::isspace(static_cast<unsigned char>(nu.front())))
+					nu.erase(nu.begin());
+				while (!nu.empty() && std::isspace(static_cast<unsigned char>(nu.back())))
+					nu.pop_back();
+				std::string np = getEditTextUtf8(g_wlogin.editNewPass);
+				std::string cp = getEditTextUtf8(g_wlogin.editConfirmPass);
+				if (nu.empty() || np.empty()) {
+					setWebLoginStatus(tr(StrId::LoginDlgErrFillAll), true, false);
+					return 0;
+				}
+				if (np != cp) {
+					setWebLoginStatus(tr(StrId::LoginDlgErrMismatch), true, false);
+					return 0;
+				}
+				g_wlogin.busy = true;
+				EnableWindow(g_wlogin.btnUpdate, FALSE);
+				setWebLoginStatus(tr(StrId::LoginDlgUpdating), false, false);
+
+				auto dlgBridge = g_wlogin.bridge;
+				auto appBridge = g_app.bridge;
+				SunshineCredentials curCopy = g_wlogin.creds;
+				SunshineCredentials nextCreds{nu, np};
+				std::thread([dlgBridge, appBridge, curCopy, nextCreds]() {
+					std::string err;
+					bool ok = SunshineApi::changeCredentials(curCopy, nextCreds, err);
+					if (ok) {
+						std::lock_guard<std::mutex> lock(appBridge->mutex);
+						appBridge->creds = nextCreds;
+					}
+					auto *res = new WebLoginChangeResult{ok, nextCreds, err};
+					if (!dlgBridge->post(WM_APP_WEB_LOGIN_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+						delete res;
+					}
+				}).detach();
+			} else if (id == IDC_LOGIN_BTN_OPEN_WEBUI) {
+				ShellExecuteW(hwnd, L"open", L"https://localhost:47990", nullptr, nullptr,
+					      SW_SHOWNORMAL);
+			} else if (id == IDC_LOGIN_BTN_CLOSE) {
+				closeWebLoginDialog(hwnd);
+			}
+		}
+		return 0;
+	}
+
+	case WM_APP_WEB_LOGIN_DONE: {
+		auto *res = reinterpret_cast<WebLoginChangeResult *>(lp);
+		g_wlogin.busy = false;
+		EnableWindow(g_wlogin.btnUpdate, g_wlogin.creds.valid() ? TRUE : FALSE);
+		if (res) {
+			if (res->ok) {
+				g_wlogin.creds = res->newCreds;
+				g_wlogin.showPassword = false;
+				if (g_wlogin.btnTogglePass) {
+					SetWindowTextW(g_wlogin.btnTogglePass, trW(StrId::LoginDlgBtnShow).c_str());
+					InvalidateRect(g_wlogin.btnTogglePass, nullptr, FALSE);
+				}
+				SetWindowTextW(g_wlogin.editNewPass, L"");
+				SetWindowTextW(g_wlogin.editConfirmPass, L"");
+				InvalidateRect(hwnd, &g_wlogin.rcCard1, FALSE);
+				setWebLoginStatus(tr(StrId::LoginDlgUpdated), false, true);
+			} else {
+				setWebLoginStatus(res->error, true, false);
+			}
+			delete res;
+		}
+		return 0;
+	}
+
+	case WM_CLOSE:
+		closeWebLoginDialog(hwnd);
+		return 0;
+
+	case WM_DESTROY:
+		g_wlogin.done = true;
+		g_wlogin.hwnd = nullptr;
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void showWebUiLoginDialog()
+{
+	static bool regDone = false;
+	if (!regDone) {
+		WNDCLASSEXW wc = {};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = WebLoginDlgProc;
+		wc.hInstance = g_app.hInst;
+		wc.hIcon = LoadIconW(g_app.hInst, MAKEINTRESOURCEW(1));
+		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		wc.lpszClassName = L"MoonlightOBSWebLoginDlg";
+		RegisterClassExW(&wc);
+		regDone = true;
+	}
+
+	g_wlogin = WebLoginDialogState{};
+	g_wlogin.bridge = std::make_shared<WorkerBridge>();
+	{
+		std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+		g_wlogin.creds = g_app.bridge->creds;
+	}
+
+	int w = g_app.sc(560);
+	int h = g_app.sc(478);
+	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+	RECT adj = {0, 0, w, h};
+	AdjustWindowRectExForDpi(&adj, style, FALSE, WS_EX_DLGMODALFRAME, static_cast<UINT>(g_app.dpi));
+	int totalW = adj.right - adj.left;
+	int totalH = adj.bottom - adj.top;
+
+	RECT parentRc = {};
+	GetWindowRect(g_app.hwnd, &parentRc);
+	int px = parentRc.left + ((parentRc.right - parentRc.left) - totalW) / 2;
+	int py = parentRc.top + ((parentRc.bottom - parentRc.top) - totalH) / 2;
+
+	ModalScope modalGuard;
+	EnableWindow(g_app.hwnd, FALSE);
+	HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"MoonlightOBSWebLoginDlg", trW(StrId::LoginDlgTitle).c_str(),
+				   style, px, py, totalW, totalH, g_app.hwnd, nullptr, g_app.hInst, nullptr);
+	if (!dlg) {
+		EnableWindow(g_app.hwnd, TRUE);
+		return;
+	}
+	ShowWindow(dlg, SW_SHOW);
+	UpdateWindow(dlg);
+	SetFocus(g_wlogin.btnClose);
+
+	MSG msg = {};
+	BOOL gm = 0;
+	while (!g_wlogin.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+		if (!IsDialogMessageW(dlg, &msg)) {
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+	}
+	if (gm == 0) {
+		PostQuitMessage(static_cast<int>(msg.wParam));
+	}
+
+	EnableWindow(g_app.hwnd, TRUE);
+	SetForegroundWindow(g_app.hwnd);
+	triggerImmediatePoll();
 }
 
 // --- In-App Signed Update Modal Dialog ---
@@ -2229,11 +2929,17 @@ void layoutControls()
 	mv(g_app.btnRefresh, col2X, lTop + g_app.sc(76), col2W, g_app.sc(30));
 
 	// Footer: y = 574 .. 604 (Feedback on left, uniform 30px buttons on right)
-	int webW = g_app.sc(120);
-	int updW = g_app.sc(132);
-	g_app.rcFeedback = {pad, g_app.sc(574), pad + w - (webW + updW + g_app.sc(18)), g_app.sc(604)};
-	mv(g_app.btnWebUi, pad + w - webW - updW - g_app.sc(8), g_app.sc(574), webW, g_app.sc(30));
-	mv(g_app.btnUpdates, pad + w - updW, g_app.sc(574), updW, g_app.sc(30));
+	int loginW = g_app.sc(112);
+	int webW = g_app.sc(108);
+	int updW = g_app.sc(124);
+	int gap = g_app.sc(8);
+	int updX = pad + w - updW;
+	int webX = updX - gap - webW;
+	int loginX = webX - gap - loginW;
+	g_app.rcFeedback = {pad, g_app.sc(574), loginX - g_app.sc(10), g_app.sc(604)};
+	mv(g_app.btnWebUiLogin, loginX, g_app.sc(574), loginW, g_app.sc(30));
+	mv(g_app.btnWebUi, webX, g_app.sc(574), webW, g_app.sc(30));
+	mv(g_app.btnUpdates, updX, g_app.sc(574), updW, g_app.sc(30));
 }
 
 void paintWindow(HWND hwnd, HDC hdc)
@@ -3056,6 +3762,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_app.btnRefresh = createDarkButton(hwnd, trW(StrId::BtnRefresh).c_str(), IDC_BTN_REFRESH);
 
 		// Footer buttons
+		g_app.btnWebUiLogin = createDarkButton(hwnd, trW(StrId::BtnWebUiLogin).c_str(), IDC_BTN_WEBUI_LOGIN);
 		g_app.btnWebUi = createDarkButton(hwnd, trW(StrId::BtnOpenWebUi).c_str(), IDC_BTN_WEBUI);
 		g_app.btnUpdates = createDarkButton(hwnd, trW(StrId::BtnCheckUpdates).c_str(), IDC_BTN_UPDATES);
 
@@ -3233,6 +3940,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			case IDC_BTN_REFRESH:
 				setFeedback(tr(StrId::MsgRefreshing), false, false);
 				triggerImmediatePoll();
+				break;
+			case IDC_BTN_WEBUI_LOGIN:
+				showWebUiLoginDialog();
 				break;
 			case IDC_BTN_WEBUI:
 				ShellExecuteW(hwnd, L"open", L"https://localhost:47990", nullptr, nullptr, SW_SHOWNORMAL);

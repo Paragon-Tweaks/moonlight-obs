@@ -2178,4 +2178,375 @@ bool SunshineApi::testCredentials(const SunshineCredentials &creds, std::string 
 	return false;
 }
 
+bool SunshineApi::changeCredentials(const SunshineCredentials &currentCreds, const SunshineCredentials &newCreds,
+				    std::string &outError, uint16_t webPort)
+{
+	if (!currentCreds.valid()) {
+		outError = "Not signed in to Sunshine.";
+		return false;
+	}
+	if (!newCreds.valid()) {
+		outError = "New username and password cannot be empty.";
+		return false;
+	}
+	auto hasControl = [](const std::string &s) {
+		return std::any_of(s.begin(), s.end(), [](unsigned char c) { return c < 0x20 || c == 0x7F; });
+	};
+	if (hasControl(newCreds.username) || hasControl(newCreds.password)) {
+		outError = "Username and password cannot contain control characters.";
+		return false;
+	}
+
+	json body = {
+		{"currentUsername", currentCreds.username},
+		{"currentPassword", currentCreds.password},
+		{"newUsername", newCreds.username},
+		{"newPassword", newCreds.password},
+		{"confirmNewPassword", newCreds.password},
+	};
+	auto resp = loopbackRequest("POST", "/api/password", currentCreds, body.dump(), webPort, 5000);
+	if (!resp.connected) {
+		outError = resp.error;
+		return false;
+	}
+	if (resp.statusCode == 401 || resp.statusCode == 403) {
+		outError = "Sunshine rejected the current credentials.";
+		return false;
+	}
+	try {
+		json j = json::parse(resp.body);
+		if (resp.statusCode == 200 && j.value("status", false)) {
+			std::string saveErr;
+			saveCredentials(newCreds, false, saveErr);
+			return true;
+		}
+		std::string errMsg = j.value("error", "");
+		if (!errMsg.empty()) {
+			outError = errMsg;
+			return false;
+		}
+	} catch (...) {
+	}
+	outError = "Failed to update Sunshine login (HTTP " + std::to_string(resp.statusCode) + ").";
+	return false;
+}
+
+namespace {
+
+std::string parseEdidMonitorName(const fs::path &edidPath)
+{
+	std::ifstream in(edidPath, std::ios::binary);
+	if (!in.is_open()) {
+		return {};
+	}
+	unsigned char buf[128] = {};
+	in.read(reinterpret_cast<char *>(buf), sizeof(buf));
+	if (in.gcount() < 128) {
+		return {};
+	}
+	for (int offset : {54, 72, 90, 108}) {
+		if (buf[offset] == 0x00 && buf[offset + 1] == 0x00 && buf[offset + 2] == 0x00 &&
+		    buf[offset + 3] == 0xFC) {
+			std::string name;
+			for (int i = 5; i < 18; ++i) {
+				unsigned char ch = buf[offset + i];
+				if (ch == 0x0A || ch == 0x00) {
+					break;
+				}
+				if (ch >= 0x20 && ch < 0x7F) {
+					name.push_back(static_cast<char>(ch));
+				}
+			}
+			return trimCopy(name);
+		}
+	}
+	return {};
+}
+
+std::string readConfKeyValueLinux(const fs::path &confPath, const std::string &keyLower)
+{
+	std::string text = readTextFile(confPath, 4 << 20);
+	if (text.empty()) {
+		return {};
+	}
+	std::istringstream iss(text);
+	std::string line;
+	std::string found;
+	while (std::getline(iss, line)) {
+		if (!line.empty() && line.back() == '\r') {
+			line.pop_back();
+		}
+		size_t eq = line.find('=');
+		if (eq == std::string::npos) {
+			continue;
+		}
+		std::string k = trimCopy(line.substr(0, eq));
+		if (toLowerCopy(k) == keyLower) {
+			found = trimCopy(line.substr(eq + 1));
+		}
+	}
+	return found;
+}
+
+} // namespace
+
+std::vector<DisplayOutputInfo> SunshineApi::parseSunshineDisplayLogJson(const std::string &logText)
+{
+	std::vector<DisplayOutputInfo> result;
+	const std::string marker = "Currently available display devices:";
+	size_t pos = logText.rfind(marker);
+	if (pos == std::string::npos) {
+		return result;
+	}
+	size_t arrStart = logText.find('[', pos + marker.size());
+	if (arrStart == std::string::npos) {
+		return result;
+	}
+	int depth = 0;
+	bool inStr = false;
+	bool escaped = false;
+	size_t arrEnd = std::string::npos;
+	for (size_t i = arrStart; i < logText.size(); ++i) {
+		char c = logText[i];
+		if (inStr) {
+			if (escaped) {
+				escaped = false;
+			} else if (c == '\\') {
+				escaped = true;
+			} else if (c == '"') {
+				inStr = false;
+			}
+			continue;
+		}
+		if (c == '"') {
+			inStr = true;
+		} else if (c == '[') {
+			++depth;
+		} else if (c == ']') {
+			--depth;
+			if (depth == 0) {
+				arrEnd = i;
+				break;
+			}
+		}
+	}
+	if (arrEnd == std::string::npos) {
+		return result;
+	}
+	try {
+		json arr = json::parse(logText.substr(arrStart, arrEnd - arrStart + 1));
+		if (!arr.is_array()) {
+			return result;
+		}
+		for (const auto &item : arr) {
+			if (!item.is_object()) {
+				continue;
+			}
+			std::string deviceId = item.value("device_id", "");
+			std::string displayName = item.value("display_name", "");
+			std::string friendly = item.value("friendly_name", "");
+			if (deviceId.empty() && displayName.empty()) {
+				continue;
+			}
+			DisplayOutputInfo info;
+			info.outputId = !deviceId.empty() ? deviceId : displayName;
+			if (displayName.rfind("\\\\.\\", 0) == 0) {
+				info.deviceName = displayName.substr(4);
+			} else {
+				info.deviceName = displayName;
+			}
+			info.friendlyName = friendly;
+			if (item.contains("info") && item["info"].is_object()) {
+				const auto &inf = item["info"];
+				info.isPrimary = inf.value("primary", false);
+				if (inf.contains("resolution") && inf["resolution"].is_object()) {
+					info.width = inf["resolution"].value("width", 0);
+					info.height = inf["resolution"].value("height", 0);
+				}
+				if (inf.contains("refresh_rate") && inf["refresh_rate"].is_object() &&
+				    inf["refresh_rate"].contains("value") && inf["refresh_rate"]["value"].is_object()) {
+					const auto &val = inf["refresh_rate"]["value"];
+					int64_t num = val.value("numerator", 0LL);
+					int64_t den = val.value("denominator", 0LL);
+					if (num > 0 && den > 0) {
+						info.refreshHz = static_cast<int>((num + den / 2) / den);
+					}
+				}
+			}
+			result.push_back(std::move(info));
+		}
+	} catch (...) {
+	}
+	return result;
+}
+
+std::string SunshineApi::formatDisplayOutputLabel(const DisplayOutputInfo &disp, const std::string &primaryTag)
+{
+	std::string name = !disp.friendlyName.empty() ? disp.friendlyName
+						      : (!disp.deviceName.empty() ? disp.deviceName : disp.outputId);
+	std::string details;
+	if (disp.width > 0 && disp.height > 0) {
+		details = std::to_string(disp.width) + "x" + std::to_string(disp.height);
+		if (disp.refreshHz > 0) {
+			details += " @ " + std::to_string(disp.refreshHz) + "Hz";
+		}
+	}
+	if (disp.isPrimary && !primaryTag.empty()) {
+		if (!details.empty())
+			details += ", ";
+		details += primaryTag;
+	}
+	std::string label = name;
+	if (!details.empty()) {
+		label += " (" + details + ")";
+	}
+	if (!disp.deviceName.empty() && disp.deviceName != name) {
+		label += " [" + disp.deviceName + "]";
+	}
+	return label;
+}
+
+std::vector<DisplayOutputInfo> SunshineApi::listDisplayOutputs(const SunshineCredentials &creds, uint16_t webPort)
+{
+	std::map<std::string, DisplayOutputInfo> byConnector;
+	std::error_code ec;
+	const fs::path drmDir("/sys/class/drm");
+	if (fs::exists(drmDir, ec)) {
+		for (const auto &entry : fs::directory_iterator(drmDir, ec)) {
+			std::string dirName = entry.path().filename().string();
+			if (dirName.rfind("card", 0) != 0) {
+				continue;
+			}
+			size_t dash = dirName.find('-');
+			if (dash == std::string::npos || dash + 1 >= dirName.size()) {
+				continue;
+			}
+			std::string status = trimCopy(readTextFile(entry.path() / "status", 64));
+			if (status != "connected") {
+				continue;
+			}
+			std::string connector = dirName.substr(dash + 1);
+			DisplayOutputInfo info;
+			info.outputId = connector;
+			info.deviceName = connector;
+			info.friendlyName = parseEdidMonitorName(entry.path() / "edid");
+
+			std::string modes = readTextFile(entry.path() / "modes", 512);
+			size_t nl = modes.find('\n');
+			std::string firstMode = trimCopy(nl == std::string::npos ? modes : modes.substr(0, nl));
+			size_t xPos = firstMode.find('x');
+			if (xPos != std::string::npos) {
+				try {
+					info.width = std::stoi(firstMode.substr(0, xPos));
+					info.height = std::stoi(firstMode.substr(xPos + 1));
+				} catch (...) {
+				}
+			}
+			if (byConnector.find(connector) == byConnector.end()) {
+				byConnector[connector] = std::move(info);
+			}
+		}
+	}
+
+	std::vector<DisplayOutputInfo> result;
+	result.reserve(byConnector.size());
+	for (auto &kv : byConnector) {
+		result.push_back(std::move(kv.second));
+	}
+	if (result.empty() && creds.valid()) {
+		auto resp = loopbackRequest("GET", "/api/logs", creds, "", webPort, 2000);
+		if (resp.connected && resp.statusCode == 200 && !resp.body.empty()) {
+			result = parseSunshineDisplayLogJson(resp.body);
+		}
+	}
+	return result;
+}
+
+std::string SunshineApi::getCurrentOutputName(const SunshineCredentials &creds, uint16_t webPort)
+{
+	if (creds.valid()) {
+		auto resp = loopbackRequest("GET", "/api/config", creds, "", webPort, 2500);
+		if (resp.connected && resp.statusCode == 200) {
+			try {
+				json j = json::parse(resp.body);
+				if (j.is_object() && j.contains("output_name") && j["output_name"].is_string()) {
+					return trimCopy(j["output_name"].get<std::string>());
+				}
+				if (j.is_object()) {
+					return {};
+				}
+			} catch (...) {
+			}
+		}
+	}
+	fs::path confDir = getSunshineConfigDir();
+	return confDir.empty() ? std::string() : readConfKeyValueLinux(confDir / "sunshine.conf", "output_name");
+}
+
+bool SunshineApi::applyOutputName(const SunshineCredentials &creds, const std::string &outputName, bool restartSunshine,
+				  std::string &outError, uint16_t webPort)
+{
+	std::string clean = trimCopy(outputName);
+	if (clean.size() > 256 ||
+	    std::any_of(clean.begin(), clean.end(), [](unsigned char c) { return c < 0x20 || c == 0x7F; })) {
+		outError = "Invalid display output identifier.";
+		return false;
+	}
+
+	if (creds.valid()) {
+		auto getResp = loopbackRequest("GET", "/api/config", creds, "", webPort, 4000, true);
+		if (getResp.connected && getResp.statusCode == 200) {
+			try {
+				json cfg = json::parse(getResp.body);
+				if (cfg.is_object()) {
+					cfg.erase("status");
+					cfg.erase("platform");
+					cfg.erase("version");
+					json orig = cfg;
+					if (clean.empty()) {
+						cfg.erase("output_name");
+					} else {
+						cfg["output_name"] = clean;
+					}
+					if (cfg == orig) {
+						return true;
+					}
+					auto postResp = loopbackRequest("POST", "/api/config", creds, cfg.dump(),
+									webPort, 5000, true);
+					if (postResp.connected && postResp.statusCode == 200) {
+						if (restartSunshine) {
+							loopbackRequest("POST", "/api/restart", creds, "{}", webPort,
+									4000, true);
+						}
+						return true;
+					}
+					outError = "Sunshine rejected display update (HTTP " +
+						   std::to_string(postResp.statusCode) + ").";
+					return false;
+				}
+			} catch (...) {
+			}
+		}
+	}
+
+	fs::path confDir = getSunshineConfigDir();
+	if (confDir.empty()) {
+		outError = "Could not locate Sunshine config directory.";
+		return false;
+	}
+	fs::path confPath = confDir / "sunshine.conf";
+	std::string beforeConf = readTextFile(confPath, 4 << 20);
+	if (!writeConfigMapToSunshineConf(confPath, {{"output_name", clean}}, true)) {
+		outError = "Could not write " + confPath.string();
+		return false;
+	}
+	std::string afterConf = readTextFile(confPath, 4 << 20);
+	const char *skipRestart = std::getenv("MOONLIGHT_OBS_TEST_NO_SERVICE_RESTART");
+	if (restartSunshine && beforeConf != afterConf && !(skipRestart && skipRestart[0] == '1')) {
+		std::string svcErr;
+		startOrRestartService(true, svcErr);
+	}
+	return true;
+}
+
 } // namespace moonlight_sender

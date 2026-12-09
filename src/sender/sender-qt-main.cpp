@@ -32,6 +32,7 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QPen>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
@@ -373,16 +374,46 @@ private:
 	bool skippedVersion_ = false;
 };
 
+class WebUiLoginDialog : public QDialog {
+public:
+	WebUiLoginDialog(std::shared_ptr<struct SharedState> shared, QWidget *parent = nullptr);
+
+private:
+	void syncDisplay();
+	void onCopyUser();
+	void onCopyPass();
+	void onToggleShow();
+	void onUpdateLogin();
+	void setStatus(const QString &msg, bool isError, bool isSuccess);
+
+	std::shared_ptr<struct SharedState> shared_;
+	SunshineCredentials creds_;
+	bool showPassword_ = false;
+	bool busy_ = false;
+
+	QLabel *userValLbl_ = nullptr;
+	QLabel *passValLbl_ = nullptr;
+	QPushButton *btnCopyUser_ = nullptr;
+	QPushButton *btnTogglePass_ = nullptr;
+	QPushButton *btnCopyPass_ = nullptr;
+	QLineEdit *editNewUser_ = nullptr;
+	QLineEdit *editNewPass_ = nullptr;
+	QLineEdit *editConfirmPass_ = nullptr;
+	QPushButton *btnUpdate_ = nullptr;
+	QLabel *statusLbl_ = nullptr;
+};
+
 class AdvancedEncoderDialog : public QDialog {
 public:
 	AdvancedEncoderDialog(const GpuInfo &gpu, const std::string &currentPreset,
+			      const std::vector<DisplayOutputInfo> &displays, const std::string &currentOutputName,
 			      const std::vector<NetworkInterfaceInfo> &nics, const std::string &currentPreferredIp,
 			      bool checkUpdatesOnStartup, QWidget *parent = nullptr)
 		: QDialog(parent), options_(SunshineApi::availablePresetsForGpu(gpu))
 	{
 		setWindowTitle(qTr(StrId::AdvTitle));
 		setModal(true);
-		setMinimumWidth(520);
+		setMinimumWidth(540);
 
 		auto *root = new QVBoxLayout(this);
 		root->setContentsMargins(20, 16, 20, 16);
@@ -427,6 +458,36 @@ public:
 		};
 		updateDetail(selectedIdx);
 		connect(combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, updateDetail);
+
+		auto *monLbl = new QLabel(qTr(StrId::AdvMonitorLabel), this);
+		monLbl->setObjectName("section");
+		root->addWidget(monLbl);
+
+		monitorCombo_ = new QComboBox(this);
+		monitorCombo_->addItem(qTr(StrId::AdvMonitorAuto), QString());
+		int selectedMonIdx = 0;
+		const std::string primaryTag = moonlight_sender::tr(StrId::AdvMonitorPrimary);
+		for (const auto &disp : displays) {
+			std::string displayLabel = SunshineApi::formatDisplayOutputLabel(disp, primaryTag);
+			monitorCombo_->addItem(QString::fromUtf8(displayLabel.c_str()),
+					       QString::fromUtf8(disp.outputId.c_str()));
+			if (!currentOutputName.empty() &&
+			    (disp.outputId == currentOutputName || disp.deviceName == currentOutputName)) {
+				selectedMonIdx = monitorCombo_->count() - 1;
+			}
+		}
+		if (!currentOutputName.empty() && selectedMonIdx == 0) {
+			QString saved = QString::fromUtf8(currentOutputName.c_str());
+			monitorCombo_->addItem(saved, saved);
+			selectedMonIdx = monitorCombo_->count() - 1;
+		}
+		monitorCombo_->setCurrentIndex(selectedMonIdx);
+		root->addWidget(monitorCombo_);
+
+		auto *monHint = new QLabel(qTr(StrId::AdvMonitorHint), this);
+		monHint->setObjectName("muted");
+		monHint->setWordWrap(true);
+		root->addWidget(monHint);
 
 		auto *nicLbl = new QLabel(qTr(StrId::AdvNicLabel), this);
 		nicLbl->setObjectName("section");
@@ -500,6 +561,11 @@ public:
 		return "auto";
 	}
 
+	std::string selectedOutputName() const
+	{
+		return monitorCombo_ ? monitorCombo_->currentData().toString().toStdString() : std::string();
+	}
+
 	std::string selectedPreferredLanIp() const
 	{
 		return nicCombo_ ? nicCombo_->currentData().toString().toStdString() : std::string();
@@ -511,6 +577,7 @@ private:
 	std::vector<EncoderPresetOption> options_;
 	QComboBox *combo_ = nullptr;
 	QLabel *detailLbl_ = nullptr;
+	QComboBox *monitorCombo_ = nullptr;
 	QComboBox *nicCombo_ = nullptr;
 	DarkCheckBox *chkStartupUpdates_ = nullptr;
 };
@@ -522,6 +589,247 @@ struct SharedState {
 	std::atomic<bool> alive{true};
 	std::atomic<bool> windowVisible{true};
 };
+
+WebUiLoginDialog::WebUiLoginDialog(std::shared_ptr<SharedState> shared, QWidget *parent)
+	: QDialog(parent), shared_(std::move(shared))
+{
+	setWindowTitle(qTr(StrId::LoginDlgTitle));
+	setModal(true);
+	setMinimumWidth(520);
+
+	{
+		std::lock_guard<std::mutex> lk(shared_->mutex);
+		creds_ = shared_->creds;
+	}
+
+	auto *root = new QVBoxLayout(this);
+	root->setContentsMargins(20, 16, 20, 16);
+	root->setSpacing(10);
+
+	auto *hdr = new QLabel(qTr(StrId::LoginDlgTitle), this);
+	hdr->setObjectName("title");
+	root->addWidget(hdr);
+
+	auto *sub = new QLabel(qTr(StrId::LoginDlgSubtitle), this);
+	sub->setObjectName("muted");
+	sub->setWordWrap(true);
+	root->addWidget(sub);
+
+	// Card 1: Current Saved Credentials
+	auto *curCard = new QFrame(this);
+	curCard->setObjectName("card");
+	auto *curLay = new QVBoxLayout(curCard);
+	curLay->setContentsMargins(14, 12, 14, 12);
+	curLay->setSpacing(8);
+
+	auto *curHdr = new QLabel(qTr(StrId::LoginDlgCurrentSection), curCard);
+	curHdr->setObjectName("section");
+	curLay->addWidget(curHdr);
+
+	if (creds_.valid()) {
+		auto *uRow = new QHBoxLayout();
+		uRow->setSpacing(8);
+		auto *uLbl = new QLabel(qTr(StrId::LblUsername) + ":", curCard);
+		uLbl->setObjectName("muted");
+		uLbl->setMinimumWidth(84);
+		userValLbl_ = new QLabel(curCard);
+		userValLbl_->setStyleSheet(
+			"background: #0f1116; border: 1px solid #343946; border-radius: 6px; padding: 6px 10px;");
+		userValLbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+		btnCopyUser_ = new QPushButton(qTrBtn(StrId::LoginDlgBtnCopy), curCard);
+		connect(btnCopyUser_, &QPushButton::clicked, this, [this]() { onCopyUser(); });
+		uRow->addWidget(uLbl);
+		uRow->addWidget(userValLbl_, 1);
+		uRow->addWidget(btnCopyUser_);
+		curLay->addLayout(uRow);
+
+		auto *pRow = new QHBoxLayout();
+		pRow->setSpacing(8);
+		auto *pLbl = new QLabel(qTr(StrId::LblPassword) + ":", curCard);
+		pLbl->setObjectName("muted");
+		pLbl->setMinimumWidth(84);
+		passValLbl_ = new QLabel(curCard);
+		passValLbl_->setStyleSheet(
+			"background: #0f1116; border: 1px solid #343946; border-radius: 6px; padding: 6px 10px;");
+		passValLbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+		btnTogglePass_ = new QPushButton(qTrBtn(StrId::LoginDlgBtnShow), curCard);
+		btnCopyPass_ = new QPushButton(qTrBtn(StrId::LoginDlgBtnCopy), curCard);
+		connect(btnTogglePass_, &QPushButton::clicked, this, [this]() { onToggleShow(); });
+		connect(btnCopyPass_, &QPushButton::clicked, this, [this]() { onCopyPass(); });
+		pRow->addWidget(pLbl);
+		pRow->addWidget(passValLbl_, 1);
+		pRow->addWidget(btnTogglePass_);
+		pRow->addWidget(btnCopyPass_);
+		curLay->addLayout(pRow);
+	} else {
+		auto *emptyLbl = new QLabel(qTr(StrId::LoginDlgNotSignedIn), curCard);
+		emptyLbl->setObjectName("muted");
+		emptyLbl->setWordWrap(true);
+		curLay->addWidget(emptyLbl);
+	}
+	root->addWidget(curCard);
+
+	// Card 2: Change Sunshine Login (Optional)
+	auto *chgCard = new QFrame(this);
+	chgCard->setObjectName("card");
+	auto *chgLay = new QVBoxLayout(chgCard);
+	chgLay->setContentsMargins(14, 12, 14, 12);
+	chgLay->setSpacing(8);
+
+	auto *chgHdr = new QLabel(qTr(StrId::LoginDlgChangeSection), chgCard);
+	chgHdr->setObjectName("section");
+	chgLay->addWidget(chgHdr);
+
+	editNewUser_ = new QLineEdit(chgCard);
+	editNewUser_->setPlaceholderText(qTr(StrId::LoginDlgNewUser));
+	editNewUser_->setText(QString::fromUtf8(creds_.username.c_str()));
+	chgLay->addWidget(editNewUser_);
+
+	auto *pwRow = new QHBoxLayout();
+	pwRow->setSpacing(8);
+	editNewPass_ = new QLineEdit(chgCard);
+	editNewPass_->setEchoMode(QLineEdit::Password);
+	editNewPass_->setPlaceholderText(qTr(StrId::LoginDlgNewPass));
+	editConfirmPass_ = new QLineEdit(chgCard);
+	editConfirmPass_->setEchoMode(QLineEdit::Password);
+	editConfirmPass_->setPlaceholderText(qTr(StrId::LoginDlgConfirmPass));
+	pwRow->addWidget(editNewPass_, 1);
+	pwRow->addWidget(editConfirmPass_, 1);
+	chgLay->addLayout(pwRow);
+
+	auto *updRow = new QHBoxLayout();
+	updRow->addStretch();
+	btnUpdate_ = new QPushButton(qTrBtn(StrId::LoginDlgBtnUpdate), chgCard);
+	btnUpdate_->setObjectName("primary");
+	connect(btnUpdate_, &QPushButton::clicked, this, [this]() { onUpdateLogin(); });
+	updRow->addWidget(btnUpdate_);
+	chgLay->addLayout(updRow);
+
+	const bool canChange = creds_.valid();
+	editNewUser_->setEnabled(canChange);
+	editNewPass_->setEnabled(canChange);
+	editConfirmPass_->setEnabled(canChange);
+	btnUpdate_->setEnabled(canChange);
+	root->addWidget(chgCard);
+
+	statusLbl_ = new QLabel(" ", this);
+	statusLbl_->setObjectName("muted");
+	statusLbl_->setWordWrap(true);
+	root->addWidget(statusLbl_);
+
+	auto *footer = new QHBoxLayout();
+	auto *btnWebUi = new QPushButton(qTrBtn(StrId::BtnOpenWebUi), this);
+	auto *btnClose = new QPushButton(qTrBtn(StrId::UpdBtnClose), this);
+	connect(btnWebUi, &QPushButton::clicked, this,
+		[]() { QDesktopServices::openUrl(QUrl("https://localhost:47990")); });
+	connect(btnClose, &QPushButton::clicked, this, &QDialog::accept);
+	footer->addWidget(btnWebUi);
+	footer->addStretch();
+	footer->addWidget(btnClose);
+	root->addLayout(footer);
+
+	syncDisplay();
+}
+
+void WebUiLoginDialog::syncDisplay()
+{
+	if (userValLbl_) {
+		userValLbl_->setText(QString::fromUtf8(creds_.username.c_str()));
+	}
+	if (passValLbl_) {
+		if (showPassword_) {
+			passValLbl_->setText(QString::fromUtf8(creds_.password.c_str()));
+		} else {
+			passValLbl_->setText(QString(std::max<int>(8, static_cast<int>(creds_.password.size())), QChar(0x2022)));
+		}
+	}
+	if (btnTogglePass_) {
+		btnTogglePass_->setText(qTrBtn(showPassword_ ? StrId::LoginDlgBtnHide : StrId::LoginDlgBtnShow));
+	}
+}
+
+void WebUiLoginDialog::setStatus(const QString &msg, bool isError, bool isSuccess)
+{
+	statusLbl_->setStyleSheet(isError ? "color: #d65c5c;" : (isSuccess ? "color: #4ab274;" : "color: #969dac;"));
+	statusLbl_->setText(msg.isEmpty() ? " " : msg);
+}
+
+void WebUiLoginDialog::onCopyUser()
+{
+	if (creds_.username.empty())
+		return;
+	QApplication::clipboard()->setText(QString::fromUtf8(creds_.username.c_str()));
+	setStatus(qTr(StrId::LoginDlgCopiedUser), false, true);
+}
+
+void WebUiLoginDialog::onCopyPass()
+{
+	if (creds_.password.empty())
+		return;
+	QApplication::clipboard()->setText(QString::fromUtf8(creds_.password.c_str()));
+	setStatus(qTr(StrId::LoginDlgCopiedPass), false, true);
+}
+
+void WebUiLoginDialog::onToggleShow()
+{
+	showPassword_ = !showPassword_;
+	syncDisplay();
+}
+
+void WebUiLoginDialog::onUpdateLogin()
+{
+	if (busy_ || !creds_.valid())
+		return;
+	std::string newUser = editNewUser_->text().trimmed().toStdString();
+	std::string newPass = editNewPass_->text().toStdString();
+	std::string confPass = editConfirmPass_->text().toStdString();
+	if (newUser.empty() || newPass.empty()) {
+		setStatus(qTr(StrId::LoginDlgErrFillAll), true, false);
+		return;
+	}
+	if (newPass != confPass) {
+		setStatus(qTr(StrId::LoginDlgErrMismatch), true, false);
+		return;
+	}
+
+	busy_ = true;
+	btnUpdate_->setEnabled(false);
+	setStatus(qTr(StrId::LoginDlgUpdating), false, false);
+
+	SunshineCredentials curCopy = creds_;
+	SunshineCredentials nextCreds{newUser, newPass};
+	auto shared = shared_;
+	QPointer<WebUiLoginDialog> guard(this);
+	std::thread([guard, shared, curCopy, nextCreds]() {
+		std::string err;
+		bool ok = SunshineApi::changeCredentials(curCopy, nextCreds, err);
+		if (ok) {
+			std::lock_guard<std::mutex> lk(shared->mutex);
+			shared->creds = nextCreds;
+		}
+		if (!guard)
+			return;
+		QMetaObject::invokeMethod(
+			guard.data(),
+			[guard, ok, nextCreds, err]() {
+				if (!guard)
+					return;
+				guard->busy_ = false;
+				guard->btnUpdate_->setEnabled(true);
+				if (ok) {
+					guard->creds_ = nextCreds;
+					guard->showPassword_ = false;
+					guard->editNewPass_->clear();
+					guard->editConfirmPass_->clear();
+					guard->syncDisplay();
+					guard->setStatus(qTr(StrId::LoginDlgUpdated), false, true);
+				} else {
+					guard->setStatus(QString::fromUtf8(err.c_str()), true, false);
+				}
+			},
+			Qt::QueuedConnection);
+	}).detach();
+}
 
 class SenderWindow : public QWidget {
 public:
@@ -962,12 +1270,15 @@ private:
 		feedbackLbl_ = new QLabel(" ", this);
 		feedbackLbl_->setObjectName("muted");
 		feedbackLbl_->setWordWrap(true);
+		btnWebUiLogin_ = new QPushButton(qTrBtn(StrId::BtnWebUiLogin), this);
 		btnWebUi_ = new QPushButton(qTrBtn(StrId::BtnOpenWebUi), this);
 		btnUpdates_ = new QPushButton(qTrBtn(StrId::BtnCheckUpdates), this);
+		connect(btnWebUiLogin_, &QPushButton::clicked, this, [this]() { onWebUiLoginClicked(); });
 		connect(btnWebUi_, &QPushButton::clicked, this,
 			[]() { QDesktopServices::openUrl(QUrl("https://localhost:47990")); });
 		connect(btnUpdates_, &QPushButton::clicked, this, [this]() { onCheckUpdates(); });
 		footer->addWidget(feedbackLbl_, 1);
+		footer->addWidget(btnWebUiLogin_);
 		footer->addWidget(btnWebUi_);
 		footer->addWidget(btnUpdates_);
 		root->addLayout(footer);
@@ -1362,21 +1673,104 @@ private:
 		});
 	}
 
+	void runApplyMonitorAsync(const std::string &outputName, const std::string &statusText)
+	{
+		if (busyAction_)
+			return;
+		busyAction_ = true;
+		setFeedback(QString::fromUtf8(statusText.c_str()), false, false, false);
+		updateButtons();
+
+		auto shared = shared_;
+		launchWorker([this, shared, outputName]() {
+			SunshineCredentials creds;
+			{
+				std::lock_guard<std::mutex> lk(shared->mutex);
+				creds = shared->creds;
+			}
+			std::string err;
+			bool ok = SunshineApi::applyOutputName(creds, outputName, true, err);
+			postToGui([this, ok, msg = ok ? std::string(moonlight_sender::tr(StrId::MsgMonitorApplied)) : err]() {
+				busyAction_ = false;
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				applyVisualState();
+				triggerImmediatePoll();
+			});
+		});
+	}
+
+	void runOptimizeAndMonitorAsync(const std::string &presetId, const std::string &outputName,
+					const std::string &statusText)
+	{
+		if (busyAction_)
+			return;
+		busyAction_ = true;
+		setFeedback(QString::fromUtf8(statusText.c_str()), false, false, false);
+		updateButtons();
+
+		auto shared = shared_;
+		GpuInfo gpuCopy = gpu_;
+		launchWorker([this, shared, gpuCopy, presetId, outputName]() {
+			SunshineCredentials creds;
+			{
+				std::lock_guard<std::mutex> lk(shared->mutex);
+				creds = shared->creds;
+			}
+			std::string monErr;
+			SunshineApi::applyOutputName(creds, outputName, false, monErr);
+			std::string summary, err;
+			bool ok = SunshineApi::applyOptimalSettings(creds, gpuCopy, presetId, true, summary, err);
+			std::string localizedSummary =
+				trFmt(StrId::MsgOptimizedSummary, gpuCopy.name,
+				      SunshineApi::describeOptimalPreset(gpuCopy, presetId));
+			postToGui([this, ok, msg = ok ? localizedSummary : err]() {
+				busyAction_ = false;
+				if (ok) {
+					SenderSettings disk = SunshineApi::loadSettings();
+					settings_.lastOptimizedGpuFingerprint = disk.lastOptimizedGpuFingerprint;
+					settings_.lastOptimizedConfigRevision = disk.lastOptimizedConfigRevision;
+				}
+				setFeedback(QString::fromUtf8(msg.c_str()), !ok, ok);
+				applyVisualState();
+				triggerImmediatePoll();
+			});
+		});
+	}
+
+	void onWebUiLoginClicked()
+	{
+		modalOpen_ = true;
+		WebUiLoginDialog dlg(shared_, this);
+		dlg.exec();
+		modalOpen_ = false;
+		triggerImmediatePoll();
+		drainPendingUpdateDialog();
+	}
+
 	void onAdvancedClicked()
 	{
 		modalOpen_ = true;
+		SunshineCredentials credsCopy;
+		{
+			std::lock_guard<std::mutex> lk(shared_->mutex);
+			credsCopy = shared_->creds;
+		}
+		auto displays = SunshineApi::listDisplayOutputs(credsCopy);
+		std::string oldOutputName = SunshineApi::getCurrentOutputName(credsCopy);
 		auto nics = SunshineApi::listLanInterfaces();
-		AdvancedEncoderDialog dlg(gpu_, settings_.encoderPreset, nics, settings_.preferredLanIp,
-					  settings_.checkUpdatesOnStartup, this);
+		AdvancedEncoderDialog dlg(gpu_, settings_.encoderPreset, displays, oldOutputName, nics,
+					  settings_.preferredLanIp, settings_.checkUpdatesOnStartup, this);
 		int res = dlg.exec();
 		modalOpen_ = false;
 		if (res == QDialog::Accepted) {
 			std::string oldPreset = settings_.encoderPreset;
 			std::string newPreset = dlg.selectedPresetId();
+			std::string newOutputName = dlg.selectedOutputName();
 			std::string oldPreferredIp = settings_.preferredLanIp;
 			std::string newPreferredIp = dlg.selectedPreferredLanIp();
 			bool oldStartupUpdates = settings_.checkUpdatesOnStartup;
 			bool newStartupUpdates = dlg.checkUpdatesOnStartup();
+			bool monitorChanged = (newOutputName != oldOutputName);
 			settings_.encoderPreset = newPreset;
 			settings_.preferredLanIp = newPreferredIp;
 			settings_.checkUpdatesOnStartup = newStartupUpdates;
@@ -1388,11 +1782,17 @@ private:
 			lanIp_ = SunshineApi::resolveSelectedLanIp(settings_.preferredLanIp, &gpu_.primaryIsWifi,
 								   &lanAdapterName_);
 			applyVisualState();
-			if (SunshineApi::shouldReoptimizeAfterAdvancedSave(oldPreset, newPreset, oldStartupUpdates,
-									   newStartupUpdates, settings_, gpu_,
-									   oldPreferredIp != newPreferredIp)) {
+			bool needReopt = SunshineApi::shouldReoptimizeAfterAdvancedSave(
+				oldPreset, newPreset, oldStartupUpdates, newStartupUpdates, settings_, gpu_,
+				(oldPreferredIp != newPreferredIp) || monitorChanged);
+			if (needReopt && monitorChanged) {
+				runOptimizeAndMonitorAsync(settings_.encoderPreset, newOutputName,
+							   moonlight_sender::tr(StrId::MsgApplyingEncoder));
+			} else if (needReopt) {
 				runOptimizeAsync(settings_.encoderPreset,
 						 moonlight_sender::tr(StrId::MsgApplyingEncoder));
+			} else if (monitorChanged) {
+				runApplyMonitorAsync(newOutputName, moonlight_sender::tr(StrId::MsgApplyingMonitor));
 			} else {
 				setFeedback(qTr(StrId::UpdSavedSettings), false, true);
 			}
@@ -1779,6 +2179,7 @@ private:
 	QPushButton *btnUnpair_ = nullptr;
 	QPushButton *btnRefresh_ = nullptr;
 	QLabel *feedbackLbl_ = nullptr;
+	QPushButton *btnWebUiLogin_ = nullptr;
 	QPushButton *btnWebUi_ = nullptr;
 	QPushButton *btnUpdates_ = nullptr;
 	QTimer *feedbackClearTimer_ = nullptr;

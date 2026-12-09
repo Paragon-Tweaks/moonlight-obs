@@ -1732,6 +1732,66 @@ bool testMultiNicStreamIpAndSelection()
 	      "Changing preferredLanIp alone must not trigger Sunshine re-optimization");
 	CHECK(SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "p5", true, true, unopt, nvGpu, true),
 	      "Changing both encoder preset and preferredLanIp must still trigger re-optimization");
+
+	// 3. Sunshine display log JSON parsing, label disambiguation, and validation guards
+	const std::string sampleLog = R"(
+[2026-12-08 12:38:50.271]: Info: Currently available display devices:
+[
+  {
+    "device_id": "{09c51b93-f72e-534f-950d-d3709bb1c010}",
+    "display_name": "\\\\.\\DISPLAY4",
+    "friendly_name": "LG ULTRAGEAR",
+    "info": {
+      "primary": false,
+      "refresh_rate": { "type": "rational", "value": { "denominator": 1000, "numerator": 179960 } },
+      "resolution": { "height": 1440, "width": 2560 }
+    }
+  },
+  {
+    "device_id": "{7e397a66-7545-5188-94d0-8277f927e229}",
+    "display_name": "\\\\.\\DISPLAY2",
+    "friendly_name": "XG27AQDMES",
+    "info": {
+      "primary": true,
+      "refresh_rate": { "type": "rational", "value": { "denominator": 1000, "numerator": 239970 } },
+      "resolution": { "height": 1440, "width": 2560 }
+    }
+  },
+  {
+    "device_id": "{97449bf1-fb8e-55af-b81c-cd068a9f899f}",
+    "display_name": "\\\\.\\DISPLAY3",
+    "friendly_name": "LG ULTRAGEAR",
+    "info": {
+      "primary": false,
+      "refresh_rate": { "type": "rational", "value": { "denominator": 1000, "numerator": 179960 } },
+      "resolution": { "height": 1440, "width": 2560 }
+    }
+  }
+]
+)";
+	auto parsedDisplays = SunshineApi::parseSunshineDisplayLogJson(sampleLog);
+	CHECK(parsedDisplays.size() == 3, "Expected 3 parsed displays from Sunshine log JSON");
+	CHECK(parsedDisplays[1].outputId == "{7e397a66-7545-5188-94d0-8277f927e229}" &&
+		      parsedDisplays[1].deviceName == "DISPLAY2" && parsedDisplays[1].friendlyName == "XG27AQDMES" &&
+		      parsedDisplays[1].isPrimary && parsedDisplays[1].width == 2560 &&
+		      parsedDisplays[1].height == 1440 && parsedDisplays[1].refreshHz == 240,
+	      "Primary Sunshine display fields mismatch");
+	std::string lblPrimary = SunshineApi::formatDisplayOutputLabel(parsedDisplays[1], "Primary");
+	std::string lblLg3 = SunshineApi::formatDisplayOutputLabel(parsedDisplays[2], "Primary");
+	std::string lblLg4 = SunshineApi::formatDisplayOutputLabel(parsedDisplays[0], "Primary");
+	CHECK(lblPrimary == "XG27AQDMES (2560x1440 @ 240Hz, Primary) [DISPLAY2]",
+	      "Unexpected primary display label: " + lblPrimary);
+	CHECK(lblLg3 != lblLg4 && lblLg3.find("[DISPLAY3]") != std::string::npos &&
+		      lblLg4.find("[DISPLAY4]") != std::string::npos,
+	      "Identical monitors must be disambiguated by display tag");
+
+	std::string outErr;
+	CHECK(!SunshineApi::applyOutputName(SunshineCredentials{}, "DISPLAY1\r\nInjected", false, outErr),
+	      "applyOutputName must reject control characters");
+	CHECK(!SunshineApi::changeCredentials(SunshineCredentials{"u", "p"}, SunshineCredentials{"u", "bad\npass"}, outErr),
+	      "changeCredentials must reject control characters");
+	CHECK(!SunshineApi::changeCredentials(SunshineCredentials{}, SunshineCredentials{"u", "p"}, outErr),
+	      "changeCredentials must reject missing current credentials");
 #endif
 
 	std::cout << "[PASS] testMultiNicStreamIpAndSelection (OBS strict Stream IP + listener + Sender NIC selector)"
