@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Version,
     [string]$GithubRepo = "Paragon-Tweaks/moonlight-obs",
@@ -431,18 +431,21 @@ try {
         }
     }
 
-    # 7. Package portable Streaming PC ZIP archive (extract into C:\ProgramData\obs-studio\plugins\)
+    # 7. Package portable Streaming PC ZIP archive (standard OBS Studio root drag-and-drop layout:
+    #    obs-plugins\64bit\ + data\obs-plugins\moonlight-obs\locale\; works for both portable OBS --portable
+    #    and standard C:\Program Files\obs-studio\ installs; portable OBS intentionally ignores ProgramData.)
     $PortableZip = Join-Path $DistDir "moonlight-obs-$Version-windows-x64.zip"
     if (Test-Path -LiteralPath $PortableZip) {
         Remove-Item -LiteralPath $PortableZip -Force
     }
     $ZipWrapDir = Join-Path $DistDir "_zipwrap"
     if (Test-Path -LiteralPath $ZipWrapDir) { Remove-Item -LiteralPath $ZipWrapDir -Recurse -Force }
-    $ZipPluginRoot = Join-Path $ZipWrapDir "moonlight-obs"
-    New-Item -ItemType Directory -Path "$ZipPluginRoot\bin\64bit", "$ZipPluginRoot\data\locale" -Force | Out-Null
-    Copy-Item -Path (Join-Path $StageBin "*") -Destination "$ZipPluginRoot\bin\64bit" -Force
-    Copy-Item -Path (Join-Path $StageLocale "*") -Destination "$ZipPluginRoot\data\locale" -Force
-    Compress-Archive -Path $ZipPluginRoot -DestinationPath $PortableZip -CompressionLevel Optimal
+    $ZipObsBin = Join-Path $ZipWrapDir "obs-plugins\64bit"
+    $ZipObsLocale = Join-Path $ZipWrapDir "data\obs-plugins\moonlight-obs\locale"
+    New-Item -ItemType Directory -Path $ZipObsBin, $ZipObsLocale -Force | Out-Null
+    Copy-Item -Path (Join-Path $StageBin "*") -Destination $ZipObsBin -Force
+    Copy-Item -Path (Join-Path $StageLocale "*") -Destination $ZipObsLocale -Force
+    Compress-Archive -Path (Join-Path $ZipWrapDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
     Remove-Item -LiteralPath $ZipWrapDir -Recurse -Force
 
     # 8. Compile unified Gaming PC + Streaming PC Inno Setup installer
@@ -554,7 +557,7 @@ try {
                 $downloadsSection = "### Downloads`n`n" +
                     "**Windows (x64, Signed):**`n" +
                     "- **``MoonlightOBS-Setup-$Version.exe``** (Recommended): Signed Windows installer for both your **Gaming PC** and **Streaming PC** (OBS Studio 31.1 / 32 / 33).`n" +
-                    "- **``moonlight-obs-$Version-windows-x64.zip``**: Portable Streaming PC OBS plugin archive (extract into ``C:\ProgramData\obs-studio\plugins\``).`n" +
+                    "- **``moonlight-obs-$Version-windows-x64.zip``**: Portable Streaming PC OBS plugin archive (extract ``obs-plugins`` and ``data`` directly into your portable or installed OBS Studio root folder).`n" +
                     "- **``SHA256SUMS.txt``**: SHA-256 checksums for Windows release files.`n"
                 if ($crossPlatformAssets.Count -gt 0) {
                     $debLeaf = ($crossPlatformAssets | Where-Object { $_.EndsWith(".deb") } | Select-Object -First 1 | Split-Path -Leaf)

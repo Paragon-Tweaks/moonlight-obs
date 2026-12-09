@@ -97,7 +97,7 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
 1. Close **OBS Studio** on your **Streaming PC**.
 2. Download and run that same **`MoonlightOBS-Setup-<version>.exe`** on your **Streaming PC**.
 3. When asked **"Which PC is this?"**, choose **Streaming PC** and click **Next** through to **Finish**.
-   - *(Portable OBS users: download `moonlight-obs-<version>-windows-x64.zip` instead and extract the `moonlight-obs` folder into `C:\ProgramData\obs-studio\plugins\`.)*
+   - *(Portable OBS Studio `--portable` users: choose **Portable OBS Studio folder** inside the installer and pick your portable OBS root folder, or download `moonlight-obs-<version>-windows-x64.zip` and extract `obs-plugins` and `data` straight into your portable OBS root folder. Portable OBS ignores `C:\ProgramData\obs-studio\plugins\` by design.)*
 4. Open **OBS Studio** (`31.1`, `32.x`, or `33.x`).
 
 ### Step 3: Pair Your Two PCs (One-Time Setup)

@@ -87,6 +87,13 @@ english.RoleBoth=Install both roles on this PC (Gaming PC + Streaming PC, for te
 english.TaskFirewall=Configure Windows Firewall rules for low-latency LAN streaming (private LAN ranges, all network profiles)
 english.TaskDesktopIcon=Create a Desktop shortcut for Moonlight OBS Sender (Gaming PC)
 english.LaunchSender=Launch Moonlight OBS Sender now
+english.ObsLocPageTitle=OBS Studio Install Location
+english.ObsLocPageSub=Where is OBS Studio installed on this PC?
+english.ObsLocPageDesc=Choose Standard OBS Studio for normal installs, or Portable OBS Studio if you launch OBS with --portable or portable_mode.txt:
+english.ObsLocStandard=Standard OBS Studio (Recommended - C:\ProgramData\obs-studio\plugins)
+english.ObsLocPortable=Portable OBS Studio folder (--portable)
+english.ObsLocFolderLabel=Portable OBS Studio root folder (containing bin, data, and obs-plugins):
+english.ObsLocBrowse=Browse...
 
 german.RolePageTitle=Rolle dieses PCs waehlen
 german.RolePageSub=Welcher PC ist dies?
@@ -97,6 +104,13 @@ german.RoleBoth=Beide Rollen auf diesem PC installieren (Gaming-PC + Streaming-P
 german.TaskFirewall=Windows-Firewall-Regeln fuer LAN-Streaming mit niedriger Latenz konfigurieren
 german.TaskDesktopIcon=Desktop-Verknuepfung fuer Moonlight OBS Sender erstellen (Gaming-PC)
 german.LaunchSender=Moonlight OBS Sender jetzt starten
+german.ObsLocPageTitle=OBS Studio Installationsort
+german.ObsLocPageSub=Wo ist OBS Studio auf diesem PC installiert?
+german.ObsLocPageDesc=Waehle Standard OBS Studio fuer normale Installationen oder Portables OBS Studio fuer --portable:
+german.ObsLocStandard=Standard OBS Studio (Empfohlen - C:\ProgramData\obs-studio\plugins)
+german.ObsLocPortable=Portabler OBS Studio Ordner (--portable)
+german.ObsLocFolderLabel=Portabler OBS Studio Hauptordner (mit bin, data und obs-plugins):
+german.ObsLocBrowse=Durchsuchen...
 
 spanish.RolePageTitle=Elegir el rol de este PC
 spanish.RolePageSub=Que PC es este?
@@ -107,6 +121,13 @@ spanish.RoleBoth=Instalar ambos roles en este PC (PC de juegos + PC de streaming
 spanish.TaskFirewall=Configurar reglas de Firewall de Windows para streaming LAN de baja latencia
 spanish.TaskDesktopIcon=Crear acceso directo en el escritorio para Moonlight OBS Sender (PC de juegos)
 spanish.LaunchSender=Abrir Moonlight OBS Sender ahora
+spanish.ObsLocPageTitle=Ubicacion de OBS Studio
+spanish.ObsLocPageSub=Donde esta instalado OBS Studio en este PC?
+spanish.ObsLocPageDesc=Elige OBS Studio estandar para instalaciones normales, o carpeta portable de OBS Studio para --portable:
+spanish.ObsLocStandard=OBS Studio estandar (Recomendado - C:\ProgramData\obs-studio\plugins)
+spanish.ObsLocPortable=Carpeta portable de OBS Studio (--portable)
+spanish.ObsLocFolderLabel=Carpeta raiz de OBS Studio portable (contiene bin, data y obs-plugins):
+spanish.ObsLocBrowse=Examinar...
 
 french.RolePageTitle=Choisir le role de ce PC
 french.RolePageSub=Quel est ce PC?
@@ -117,6 +138,13 @@ french.RoleBoth=Installer les deux roles sur ce PC (PC de jeu + PC de streaming,
 french.TaskFirewall=Configurer les regles du Pare-feu Windows pour le streaming LAN faible latence
 french.TaskDesktopIcon=Creer un raccourci Bureau pour Moonlight OBS Sender (PC de jeu)
 french.LaunchSender=Lancer Moonlight OBS Sender maintenant
+french.ObsLocPageTitle=Emplacement d'OBS Studio
+french.ObsLocPageSub=Ou est installe OBS Studio sur ce PC?
+french.ObsLocPageDesc=Choisissez OBS Studio standard pour une installation normale, ou dossier portable OBS Studio pour --portable:
+french.ObsLocStandard=OBS Studio standard (Recommande - C:\ProgramData\obs-studio\plugins)
+french.ObsLocPortable=Dossier portable OBS Studio (--portable)
+french.ObsLocFolderLabel=Dossier racine d'OBS Studio portable (contenant bin, data et obs-plugins):
+french.ObsLocBrowse=Parcourir...
 
 italian.RolePageTitle=Scegli il ruolo di questo PC
 italian.RolePageSub=Quale PC e questo?
@@ -127,6 +155,13 @@ italian.RoleBoth=Installa entrambi i ruoli su questo PC (PC da gioco + PC da str
 italian.TaskFirewall=Configura regole Windows Firewall per streaming LAN a bassa latenza
 italian.TaskDesktopIcon=Crea collegamento sul desktop per Moonlight OBS Sender (PC da gioco)
 italian.LaunchSender=Avvia Moonlight OBS Sender ora
+italian.ObsLocPageTitle=Percorso di OBS Studio
+italian.ObsLocPageSub=Dove e installato OBS Studio su questo PC?
+italian.ObsLocPageDesc=Scegli OBS Studio standard per installazioni normali, oppure cartella portatile di OBS Studio per --portable:
+italian.ObsLocStandard=OBS Studio standard (Consigliato - C:\ProgramData\obs-studio\plugins)
+italian.ObsLocPortable=Cartella portatile di OBS Studio (--portable)
+italian.ObsLocFolderLabel=Cartella principale di OBS Studio portatile (con bin, data e obs-plugins):
+italian.ObsLocBrowse=Sfoglia...
 
 brazilianportuguese.RolePageTitle=Escolha a funcao deste PC
 brazilianportuguese.RolePageSub=Qual PC e este?
@@ -137,6 +172,13 @@ brazilianportuguese.RoleBoth=Instalar ambas as funcoes neste PC (PC Gamer + PC d
 brazilianportuguese.TaskFirewall=Configurar regras do Firewall do Windows para streaming LAN de baixa latencia
 brazilianportuguese.TaskDesktopIcon=Criar atalho na Area de Trabalho para Moonlight OBS Sender (PC Gamer)
 brazilianportuguese.LaunchSender=Abrir Moonlight OBS Sender agora
+brazilianportuguese.ObsLocPageTitle=Local de instalacao do OBS Studio
+brazilianportuguese.ObsLocPageSub=Onde o OBS Studio esta instalado neste PC?
+brazilianportuguese.ObsLocPageDesc=Escolha OBS Studio padrao para instalacoes normais, ou pasta portatil do OBS Studio para --portable:
+brazilianportuguese.ObsLocStandard=OBS Studio padrao (Recomendado - C:\ProgramData\obs-studio\plugins)
+brazilianportuguese.ObsLocPortable=Pasta portatil do OBS Studio (--portable)
+brazilianportuguese.ObsLocFolderLabel=Pasta raiz do OBS Studio portatil (com bin, data e obs-plugins):
+brazilianportuguese.ObsLocBrowse=Procurar...
 
 polish.RolePageTitle=Wybierz role tego komputera
 polish.RolePageSub=Ktory to komputer?
@@ -147,6 +189,13 @@ polish.RoleBoth=Zainstaluj obie role na tym komputerze (do gier + do streamingu,
 polish.TaskFirewall=Skonfiguruj reguly Zapory Windows dla streamingu LAN o niskim opoznieniu
 polish.TaskDesktopIcon=Utworz skrot na pulpicie dla Moonlight OBS Sender (Komputer do gier)
 polish.LaunchSender=Uruchom Moonlight OBS Sender teraz
+polish.ObsLocPageTitle=Lokalizacja OBS Studio
+polish.ObsLocPageSub=Gdzie zainstalowano OBS Studio na tym komputerze?
+polish.ObsLocPageDesc=Wybierz standardowy OBS Studio dla zwyklych instalacji albo przenosny folder OBS Studio dla --portable:
+polish.ObsLocStandard=Standardowy OBS Studio (Zalecane - C:\ProgramData\obs-studio\plugins)
+polish.ObsLocPortable=Przenosny folder OBS Studio (--portable)
+polish.ObsLocFolderLabel=Folder glowny przenosnego OBS Studio (zawierajacy bin, data i obs-plugins):
+polish.ObsLocBrowse=Przegladaj...
 
 russian.RolePageTitle=Выберите роль этого ПК
 russian.RolePageSub=Какой это ПК?
@@ -157,6 +206,13 @@ russian.RoleBoth=Установить обе роли на этом ПК (Игр
 russian.TaskFirewall=Настроить правила брандмауэра Windows для LAN-стриминга с низкой задержкой
 russian.TaskDesktopIcon=Создать ярлык на рабочем столе для Moonlight OBS Sender (Игровой ПК)
 russian.LaunchSender=Запустить Moonlight OBS Sender сейчас
+russian.ObsLocPageTitle=Расположение OBS Studio
+russian.ObsLocPageSub=Где установлен OBS Studio на этом ПК?
+russian.ObsLocPageDesc=Выберите стандартный OBS Studio для обычной установки или портативную папку OBS Studio для --portable:
+russian.ObsLocStandard=Стандартный OBS Studio (Рекомендуется - C:\ProgramData\obs-studio\plugins)
+russian.ObsLocPortable=Портативная папка OBS Studio (--portable)
+russian.ObsLocFolderLabel=Корневая папка портативного OBS Studio (содержит bin, data и obs-plugins):
+russian.ObsLocBrowse=Обзор...
 
 ukrainian.RolePageTitle=Виберіть роль цього ПК
 ukrainian.RolePageSub=Який це ПК?
@@ -167,6 +223,13 @@ ukrainian.RoleBoth=Встановити обидві ролі на цьому П
 ukrainian.TaskFirewall=Налаштувати правила брандмауера Windows для LAN-стрімінгу з низькою затримкою
 ukrainian.TaskDesktopIcon=Створити ярлик на робочому столі для Moonlight OBS Sender (Ігровий ПК)
 ukrainian.LaunchSender=Запустити Moonlight OBS Sender зараз
+ukrainian.ObsLocPageTitle=Розташування OBS Studio
+ukrainian.ObsLocPageSub=Де встановлено OBS Studio на цьому ПК?
+ukrainian.ObsLocPageDesc=Виберіть стандартний OBS Studio для звичайного встановлення або портативну папку OBS Studio для --portable:
+ukrainian.ObsLocStandard=Стандартний OBS Studio (Рекомендовано - C:\ProgramData\obs-studio\plugins)
+ukrainian.ObsLocPortable=Портативна папка OBS Studio (--portable)
+ukrainian.ObsLocFolderLabel=Коренева папка портативного OBS Studio (містить bin, data та obs-plugins):
+ukrainian.ObsLocBrowse=Огляд...
 
 turkish.RolePageTitle=Bu Bilgisayarin Rolunu Secin
 turkish.RolePageSub=Bu hangi bilgisayar?
@@ -177,6 +240,13 @@ turkish.RoleBoth=Bu bilgisayara her iki rolu de kur (Oyun PC + Yayin PC, test ic
 turkish.TaskFirewall=Dusuk gecikmeli LAN yayini icin Windows Guvenlik Duvari kurallarini ayarla
 turkish.TaskDesktopIcon=Moonlight OBS Sender icin masaustu kisayolu olustur (Oyun PC)
 turkish.LaunchSender=Moonlight OBS Sender uygulamasini simdi baslat
+turkish.ObsLocPageTitle=OBS Studio Kurulum Konumu
+turkish.ObsLocPageSub=OBS Studio bu bilgisayarda nerede kurulu?
+turkish.ObsLocPageDesc=Normal kurulumlar icin Standart OBS Studio veya --portable icin Tasinabilir OBS Studio klasorunu secin:
+turkish.ObsLocStandard=Standart OBS Studio (Onerilen - C:\ProgramData\obs-studio\plugins)
+turkish.ObsLocPortable=Tasinabilir OBS Studio klasoru (--portable)
+turkish.ObsLocFolderLabel=Tasinabilir OBS Studio kok klasoru (bin, data ve obs-plugins iceren):
+turkish.ObsLocBrowse=Gozat...
 
 japanese.RolePageTitle=このPCの役割を選択
 japanese.RolePageSub=このPCはどちらですか？
@@ -187,6 +257,13 @@ japanese.RoleBoth=このPCに両方の役割をインストール (ゲーミン�
 japanese.TaskFirewall=低遅延LAN配信用のWindowsファイアウォール規則を設定する
 japanese.TaskDesktopIcon=Moonlight OBS Senderのデスクトップショートカットを作成 (ゲーミングPC)
 japanese.LaunchSender=今すぐMoonlight OBS Senderを起動
+japanese.ObsLocPageTitle=OBS Studioのインストール先
+japanese.ObsLocPageSub=このPCのOBS Studioはどこにありますか？
+japanese.ObsLocPageDesc=通常版は標準OBS Studioを、--portable版はポータブルOBS Studioフォルダーを選択してください:
+japanese.ObsLocStandard=標準OBS Studio (推奨 - C:\ProgramData\obs-studio\plugins)
+japanese.ObsLocPortable=ポータブルOBS Studioフォルダー (--portable)
+japanese.ObsLocFolderLabel=ポータブルOBS Studioのルートフォルダー (bin, data, obs-pluginsがある場所):
+japanese.ObsLocBrowse=参照...
 
 korean.RolePageTitle=이 PC의 역할 선택
 korean.RolePageSub=어떤 PC인가요?
@@ -197,6 +274,13 @@ korean.RoleBoth=이 PC에 두 역할 모두 설치 (게이밍 PC + 송출 PC, �
 korean.TaskFirewall=저지연 LAN 스트리밍용 Windows 방화벽 규칙 구성
 korean.TaskDesktopIcon=Moonlight OBS Sender 바탕 화면 바로 가기 만들기 (게이밍 PC)
 korean.LaunchSender=지금 Moonlight OBS Sender 실행
+korean.ObsLocPageTitle=OBS Studio 설치 위치
+korean.ObsLocPageSub=이 PC에 OBS Studio가 어디에 설치되어 있나요?
+korean.ObsLocPageDesc=일반 설치는 표준 OBS Studio를, --portable 실행 시에는 포터블 OBS Studio 폴더를 선택하세요:
+korean.ObsLocStandard=표준 OBS Studio (권장 - C:\ProgramData\obs-studio\plugins)
+korean.ObsLocPortable=포터블 OBS Studio 폴더 (--portable)
+korean.ObsLocFolderLabel=포터블 OBS Studio 루트 폴더 (bin, data, obs-plugins가 있는 폴더):
+korean.ObsLocBrowse=찾아보기...
 
 [Tasks]
 Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Networking (Recommended):"
@@ -206,11 +290,17 @@ Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "Sho
 ; Icon for Add/Remove Programs inside {app}
 Source: "..\assets\app.ico"; DestDir: "{app}"; DestName: "moonlight-obs.ico"; Flags: ignoreversion
 
-; Streaming PC (Universal OBS 31.1 / 32 / 33 plugin + dynamic FFmpeg 7 & FFmpeg 8 decoder backends + 14 locales)
-Source: "{#StageDir}\bin\64bit\moonlight-obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
-Source: "{#StageDir}\bin\64bit\moonlight-dec-ff7.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
-Source: "{#StageDir}\bin\64bit\moonlight-dec-ff8.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStreamingRole
-Source: "{#StageDir}\data\locale\*.ini"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\data\locale"; Flags: ignoreversion; Check: IsStreamingRole
+; Streaming PC - Standard OBS Studio (Universal OBS 31.1 / 32 / 33 plugin + FFmpeg 7/8 backends + 14 locales)
+Source: "{#StageDir}\bin\64bit\moonlight-obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStandardStreamingRole
+Source: "{#StageDir}\bin\64bit\moonlight-dec-ff7.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStandardStreamingRole
+Source: "{#StageDir}\bin\64bit\moonlight-dec-ff8.dll"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\bin\64bit"; Flags: ignoreversion; Check: IsStandardStreamingRole
+Source: "{#StageDir}\data\locale\*.ini"; DestDir: "{commonappdata}\obs-studio\plugins\moonlight-obs\data\locale"; Flags: ignoreversion; Check: IsStandardStreamingRole
+
+; Streaming PC - Portable OBS Studio (--portable / portable_mode.txt ignores ProgramData by design)
+Source: "{#StageDir}\bin\64bit\moonlight-obs.dll"; DestDir: "{code:GetPortableObsBinDir}"; Flags: ignoreversion; Check: IsPortableStreamingRole
+Source: "{#StageDir}\bin\64bit\moonlight-dec-ff7.dll"; DestDir: "{code:GetPortableObsBinDir}"; Flags: ignoreversion; Check: IsPortableStreamingRole
+Source: "{#StageDir}\bin\64bit\moonlight-dec-ff8.dll"; DestDir: "{code:GetPortableObsBinDir}"; Flags: ignoreversion; Check: IsPortableStreamingRole
+Source: "{#StageDir}\data\locale\*.ini"; DestDir: "{code:GetPortableObsLocaleDir}"; Flags: ignoreversion; Check: IsPortableStreamingRole
 
 ; Gaming PC (Native dark pairing & Sunshine companion app)
 Source: "{#StageDir}\sender\MoonlightOBS-Sender.exe"; DestDir: "{autopf}\Moonlight OBS Sender"; Flags: ignoreversion; Check: IsGamingRole
@@ -267,6 +357,10 @@ var
   RolePage: TInputOptionWizardPage;
   BothDivider: TBevel;
   BothCheckBox: TNewCheckBox;
+  ObsLocPage: TInputOptionWizardPage;
+  PortableDirLabel: TNewStaticText;
+  PortableDirEdit: TNewEdit;
+  PortableBrowseBtn: TNewButton;
   DownloadPage: TDownloadWizardPage;
   SunshineMsiDownloaded: Boolean;
 
@@ -299,6 +393,47 @@ begin
     Result := (RolePage.SelectedValueIndex = 0);
 end;
 
+function IsPortableObsSelected(): Boolean;
+begin
+  Result := (ObsLocPage <> nil) and (ObsLocPage.SelectedValueIndex = 1);
+end;
+
+function IsStandardStreamingRole(): Boolean;
+begin
+  Result := IsStreamingRole() and (not IsPortableObsSelected());
+end;
+
+function IsPortableStreamingRole(): Boolean;
+begin
+  Result := IsStreamingRole() and IsPortableObsSelected();
+end;
+
+function NormalizePortableObsDir(RawDir: String): String;
+var
+  Dir, LowerDir: String;
+begin
+  Dir := RemoveBackslashUnlessRoot(Trim(RawDir));
+  LowerDir := Lowercase(Dir);
+  // If the user selected <OBS_Root>\bin\64bit directly, step back up to <OBS_Root>
+  if (Length(LowerDir) > 10) and
+     (Copy(LowerDir, Length(LowerDir) - 9, 10) = '\bin\64bit') and
+     FileExists(Dir + '\obs64.exe') then
+  begin
+    Dir := RemoveBackslashUnlessRoot(Copy(Dir, 1, Length(Dir) - 10));
+  end;
+  Result := Dir;
+end;
+
+function GetPortableObsBinDir(Param: String): String;
+begin
+  Result := NormalizePortableObsDir(PortableDirEdit.Text) + '\obs-plugins\64bit';
+end;
+
+function GetPortableObsLocaleDir(Param: String): String;
+begin
+  Result := NormalizePortableObsDir(PortableDirEdit.Text) + '\data\obs-plugins\moonlight-obs\locale';
+end;
+
 function IsGamingRole(): Boolean;
 begin
   if IsBothSelected() then
@@ -318,6 +453,40 @@ end;
 procedure BothCheckBoxClick(Sender: TObject);
 begin
   UpdateRoleControlsState();
+end;
+
+procedure UpdateObsLocControlsState();
+var
+  UsePortable: Boolean;
+begin
+  UsePortable := IsPortableObsSelected();
+  if PortableDirLabel <> nil then
+    PortableDirLabel.Enabled := UsePortable;
+  if PortableDirEdit <> nil then
+    PortableDirEdit.Enabled := UsePortable;
+  if PortableBrowseBtn <> nil then
+    PortableBrowseBtn.Enabled := UsePortable;
+end;
+
+procedure ObsLocOptionChanged(Sender: TObject);
+begin
+  UpdateObsLocControlsState();
+end;
+
+procedure PortableBrowseClick(Sender: TObject);
+var
+  Dir: String;
+begin
+  Dir := NormalizePortableObsDir(PortableDirEdit.Text);
+  if BrowseForFolder(CustomMessage('ObsLocFolderLabel'), Dir, False) then
+  begin
+    PortableDirEdit.Text := NormalizePortableObsDir(Dir);
+  end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (ObsLocPage <> nil) and (PageID = ObsLocPage.ID) and (not IsStreamingRole());
 end;
 
 function ShouldInstallSunshineMsi(): Boolean;
@@ -369,6 +538,19 @@ begin
     SetPreviousData(PreviousDataKey, 'PCRole', '2')
   else if RolePage <> nil then
     SetPreviousData(PreviousDataKey, 'PCRole', IntToStr(RolePage.SelectedValueIndex));
+
+  if IsStreamingRole() then
+  begin
+    if IsPortableObsSelected() then
+    begin
+      SetPreviousData(PreviousDataKey, 'ObsPortableMode', '1');
+      SetPreviousData(PreviousDataKey, 'ObsPortableDir', NormalizePortableObsDir(PortableDirEdit.Text));
+    end else
+    begin
+      SetPreviousData(PreviousDataKey, 'ObsPortableMode', '0');
+      SetPreviousData(PreviousDataKey, 'ObsPortableDir', '');
+    end;
+  end;
 end;
 
 procedure InitializeWizard();
@@ -376,6 +558,10 @@ var
   PrevRole: String;
   RoleParam: String;
   PrevIdx: Integer;
+  PortableParam: String;
+  PrevPortableMode: String;
+  PrevPortableDir: String;
+  BrowseW: Integer;
 begin
   SunshineMsiDownloaded := False;
 
@@ -440,6 +626,64 @@ begin
   end;
   UpdateRoleControlsState();
 
+  // Streaming PC OBS Studio Install Location (Standard ProgramData vs Portable OBS root folder)
+  ObsLocPage := CreateInputOptionPage(
+    RolePage.ID,
+    CustomMessage('ObsLocPageTitle'),
+    CustomMessage('ObsLocPageSub'),
+    CustomMessage('ObsLocPageDesc'),
+    True,
+    False);
+
+  ObsLocPage.Add(CustomMessage('ObsLocStandard'));
+  ObsLocPage.Add(CustomMessage('ObsLocPortable'));
+  ObsLocPage.CheckListBox.Height := ScaleY(56);
+  ObsLocPage.CheckListBox.OnClickCheck := @ObsLocOptionChanged;
+  ObsLocPage.CheckListBox.OnClick := @ObsLocOptionChanged;
+
+  PortableDirLabel := TNewStaticText.Create(ObsLocPage);
+  PortableDirLabel.Parent := ObsLocPage.Surface;
+  PortableDirLabel.Caption := CustomMessage('ObsLocFolderLabel');
+  PortableDirLabel.Left := 0;
+  PortableDirLabel.Top := ObsLocPage.CheckListBox.Top + ObsLocPage.CheckListBox.Height + ScaleY(14);
+  PortableDirLabel.Width := ObsLocPage.SurfaceWidth;
+  PortableDirLabel.AutoSize := True;
+
+  BrowseW := ScaleX(84);
+  PortableDirEdit := TNewEdit.Create(ObsLocPage);
+  PortableDirEdit.Parent := ObsLocPage.Surface;
+  PortableDirEdit.Left := 0;
+  PortableDirEdit.Top := PortableDirLabel.Top + PortableDirLabel.Height + ScaleY(6);
+  PortableDirEdit.Width := ObsLocPage.SurfaceWidth - BrowseW - ScaleX(8);
+
+  PortableBrowseBtn := TNewButton.Create(ObsLocPage);
+  PortableBrowseBtn.Parent := ObsLocPage.Surface;
+  PortableBrowseBtn.Caption := CustomMessage('ObsLocBrowse');
+  PortableBrowseBtn.Left := PortableDirEdit.Left + PortableDirEdit.Width + ScaleX(8);
+  PortableBrowseBtn.Top := PortableDirEdit.Top - ScaleY(1);
+  PortableBrowseBtn.Width := BrowseW;
+  PortableBrowseBtn.Height := PortableDirEdit.Height + ScaleY(2);
+  PortableBrowseBtn.OnClick := @PortableBrowseClick;
+
+  PortableParam := NormalizePortableObsDir(ExpandConstant('{param:PORTABLEOBS|}'));
+  PrevPortableMode := GetPreviousData('ObsPortableMode', '0');
+  PrevPortableDir := NormalizePortableObsDir(GetPreviousData('ObsPortableDir', ''));
+
+  if PortableParam <> '' then
+  begin
+    ObsLocPage.SelectedValueIndex := 1;
+    PortableDirEdit.Text := PortableParam;
+  end else if (PrevPortableMode = '1') and (PrevPortableDir <> '') then
+  begin
+    ObsLocPage.SelectedValueIndex := 1;
+    PortableDirEdit.Text := PrevPortableDir;
+  end else
+  begin
+    ObsLocPage.SelectedValueIndex := 0;
+    PortableDirEdit.Text := PrevPortableDir;
+  end;
+  UpdateObsLocControlsState();
+
   DownloadPage := CreateDownloadPage(
     'Downloading Sunshine Host Service',
     'Fetching the official Sunshine {#SunshineVersion} installer from GitHub for your Gaming PC (SHA-256 verified)...',
@@ -448,33 +692,12 @@ end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  NeedObsClose: Boolean;
+  PortableDir: String;
 begin
   Result := True;
 
   if CurPageID = RolePage.ID then
   begin
-    NeedObsClose := IsStreamingRole();
-    if NeedObsClose then
-    begin
-      if (not WizardSilent()) and (not IsObsInstalled()) then
-      begin
-        if MsgBox(
-          'OBS Studio was not detected in Program Files on this PC.' + #13#10 + #13#10 +
-          'Install the Moonlight OBS plugin anyway? (If you use a portable OBS install, you can still use the ZIP release.)',
-          mbConfirmation, MB_YESNO) <> IDYES then
-        begin
-          Result := False;
-          Exit;
-        end;
-      end;
-
-      if not EnsureAppClosed('obs64.exe', 'OBS Studio', 'installing', WizardSilent()) then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end;
     if IsGamingRole() then
     begin
       if not EnsureAppClosed('MoonlightOBS-Sender.exe', 'Moonlight OBS Sender', 'installing', WizardSilent()) then
@@ -482,6 +705,56 @@ begin
         Result := False;
         Exit;
       end;
+    end;
+  end;
+
+  if (ObsLocPage <> nil) and (CurPageID = ObsLocPage.ID) and IsStreamingRole() then
+  begin
+    if IsPortableObsSelected() then
+    begin
+      PortableDir := NormalizePortableObsDir(PortableDirEdit.Text);
+      PortableDirEdit.Text := PortableDir;
+      if (PortableDir = '') or (not DirExists(PortableDir)) then
+      begin
+        if not WizardSilent() then
+          MsgBox(
+            'Please choose an existing Portable OBS Studio root folder (the folder containing bin, data, and obs-plugins).',
+            mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
+      if (not WizardSilent()) and (not FileExists(PortableDir + '\bin\64bit\obs64.exe')) then
+      begin
+        if MsgBox(
+          'obs64.exe was not found inside:' + #13#10 + PortableDir + '\bin\64bit\' + #13#10 + #13#10 +
+          'Make sure you selected your Portable OBS Studio root folder (the folder containing bin, data, and obs-plugins).' + #13#10 + #13#10 +
+          'Install into this folder anyway?',
+          mbConfirmation, MB_YESNO) <> IDYES then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end;
+    end else
+    begin
+      if (not WizardSilent()) and (not IsObsInstalled()) then
+      begin
+        if MsgBox(
+          'OBS Studio was not detected in Program Files on this PC.' + #13#10 + #13#10 +
+          'If you use Portable OBS Studio (--portable), click No and choose "Portable OBS Studio folder" on this page instead.' + #13#10 + #13#10 +
+          'Install to C:\ProgramData\obs-studio\plugins anyway?',
+          mbConfirmation, MB_YESNO) <> IDYES then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end;
+    end;
+
+    if not EnsureAppClosed('obs64.exe', 'OBS Studio', 'installing', WizardSilent()) then
+    begin
+      Result := False;
+      Exit;
     end;
   end;
 
@@ -550,8 +823,16 @@ begin
 
   if IsStreamingRole() then
   begin
-    S := S + NewLine + 'OBS Studio Plugin Path (OBS 31.1, 32, and 33):' + NewLine;
-    S := S + Space + ExpandConstant('{commonappdata}\obs-studio\plugins\moonlight-obs') + NewLine;
+    if IsPortableObsSelected() then
+    begin
+      S := S + NewLine + 'OBS Studio Plugin Path (Portable OBS 31.1, 32, and 33):' + NewLine;
+      S := S + Space + GetPortableObsBinDir('') + NewLine;
+      S := S + Space + GetPortableObsLocaleDir('') + NewLine;
+    end else
+    begin
+      S := S + NewLine + 'OBS Studio Plugin Path (OBS 31.1, 32, and 33):' + NewLine;
+      S := S + Space + ExpandConstant('{commonappdata}\obs-studio\plugins\moonlight-obs') + NewLine;
+    end;
   end;
 
   if MemoTasksInfo <> '' then
