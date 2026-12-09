@@ -1598,6 +1598,147 @@ bool testMacosSecurityAndConfigInvariants()
 }
 #endif
 
+bool testMultiNicStreamIpAndSelection()
+{
+	namespace fs = std::filesystem;
+	fs::path tmpPath = fs::temp_directory_path() / "moonlight-obs-multinic-test-config.json";
+	std::error_code ec;
+	fs::remove(tmpPath, ec);
+
+	// 1. OBS PluginConfig Stream IP pinning, strict lock, persistence, and live change listener
+	CHECK(PluginConfig::instance().loadFromFile(tmpPath.string()), "loadFromFile failed for multi-NIC test");
+
+	PairedHost host;
+	host.uuid = "dual-nic-host-uuid";
+	host.name = "DualNicRig";
+	host.address = "192.168.1.50";
+	host.httpPort = 47989;
+	host.httpsPort = 47984;
+	host.serverCertPem = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+	PluginConfig::instance().upsertHost(host);
+
+	std::vector<std::string> notifiedUuids;
+	uint64_t listenerId = PluginConfig::instance().addHostChangedListener(
+		[&](const std::string &uuid) { notifiedUuids.push_back(uuid); });
+
+	CHECK(!PluginConfig::instance().setHostStreamAddress("nonexistent-uuid", "10.10.10.2", 47989, true),
+	      "setHostStreamAddress must fail for unknown UUID");
+	CHECK(notifiedUuids.empty(), "Failed setHostStreamAddress must not fire listener");
+
+	CHECK(PluginConfig::instance().setHostStreamAddress(host.uuid, "10.10.10.2", 47989, true),
+	      "setHostStreamAddress strict pin failed");
+	CHECK(notifiedUuids.size() == 1 && notifiedUuids.back() == host.uuid,
+	      "Host changed listener did not fire for strict pin");
+
+	auto reloaded = PluginConfig::instance().findHostByUuid(host.uuid);
+	CHECK(reloaded.has_value() && reloaded->manualAddress == "10.10.10.2" && reloaded->address == "192.168.1.50" &&
+		      reloaded->lockManualAddress && reloaded->httpPort == 47989,
+	      "Strict Stream IP fields mismatch in memory");
+
+	// Reload from disk to verify persistence of manualAddress + lockManualAddress
+	CHECK(PluginConfig::instance().loadFromFile(tmpPath.string()), "Reload from disk failed");
+	reloaded = PluginConfig::instance().findHostByUuid(host.uuid);
+	CHECK(reloaded.has_value() && reloaded->manualAddress == "10.10.10.2" && reloaded->lockManualAddress &&
+		      reloaded->httpPort == 47989,
+	      "Strict Stream IP fields did not persist across reload");
+
+	// Non-strict pin with custom port (e.g., direct link-local 169.254.x.x)
+	CHECK(PluginConfig::instance().setHostStreamAddress(host.uuid, "169.254.10.2", 48000, false),
+	      "setHostStreamAddress non-strict custom port failed");
+	reloaded = PluginConfig::instance().findHostByUuid(host.uuid);
+	CHECK(reloaded.has_value() && reloaded->manualAddress == "169.254.10.2" && !reloaded->lockManualAddress &&
+		      reloaded->httpPort == 48000,
+	      "Non-strict custom port fields mismatch");
+
+	// Resetting to Auto (empty manualAddress) must also clear lockManualAddress
+	CHECK(PluginConfig::instance().setHostStreamAddress(host.uuid, "", 47989, true),
+	      "setHostStreamAddress Auto reset failed");
+	reloaded = PluginConfig::instance().findHostByUuid(host.uuid);
+	CHECK(reloaded.has_value() && reloaded->manualAddress.empty() && !reloaded->lockManualAddress &&
+		      reloaded->httpPort == 47989,
+	      "Auto reset must clear both manualAddress and lockManualAddress");
+
+	size_t countBeforeRemove = notifiedUuids.size();
+	PluginConfig::instance().removeHostChangedListener(listenerId);
+	CHECK(PluginConfig::instance().setHostStreamAddress(host.uuid, "10.10.10.3", 47989, true),
+	      "setHostStreamAddress after removeHostChangedListener failed");
+	CHECK(notifiedUuids.size() == countBeforeRemove, "Removed listener was still invoked");
+
+	fs::remove(tmpPath, ec);
+
+#if defined(_WIN32) || defined(__linux__)
+	// 2. Gaming PC Sender multi-NIC interface selection & preferredLanIp persistence
+	using namespace moonlight_sender;
+	std::vector<NetworkInterfaceInfo> synthetic = {
+		{"192.168.1.50", "Ethernet", "Primary NIC", false, true, false, false, 100},
+		{"192.168.1.99", "Wi-Fi", "Wireless NIC", true, true, false, false, 85},
+		{"10.10.10.1", "Ethernet 2", "Dedicated Stream NIC", false, false, false, false, 80},
+		{"169.254.12.34", "Direct Link", "Direct Cable NIC", false, false, true, false, 45},
+	};
+
+	bool isWifi = true;
+	std::string adapter;
+	CHECK(SunshineApi::selectLanIpFromInterfaces(synthetic, "", &isWifi, &adapter) == "192.168.1.50" && !isWifi &&
+		      adapter == "Ethernet",
+	      "Auto NIC selection must pick highest-ranked Ethernet NIC");
+	CHECK(SunshineApi::selectLanIpFromInterfaces(synthetic, "10.10.10.1", &isWifi, &adapter) == "10.10.10.1" &&
+		      !isWifi && adapter == "Ethernet 2",
+	      "Pinned secondary NIC selection failed");
+	CHECK(SunshineApi::selectLanIpFromInterfaces(synthetic, "192.168.1.99", &isWifi, &adapter) == "192.168.1.99" &&
+		      isWifi && adapter == "Wi-Fi",
+	      "Pinned Wi-Fi NIC selection failed");
+	CHECK(SunshineApi::selectLanIpFromInterfaces(synthetic, "169.254.12.34", &isWifi, &adapter) == "169.254.12.34" &&
+		      !isWifi && adapter == "Direct Link",
+	      "Pinned link-local direct-cable NIC selection failed");
+	CHECK(SunshineApi::selectLanIpFromInterfaces(synthetic, "10.99.99.99", &isWifi, &adapter) == "192.168.1.50" &&
+		      !isWifi && adapter == "Ethernet",
+	      "Missing pinned NIC must fall back cleanly to primary NIC");
+	CHECK(SunshineApi::selectLanIpFromInterfaces({}, "10.10.10.1", &isWifi, &adapter).empty(),
+	      "Empty interface list must return empty string");
+
+	// Live host enumeration invariant: no loopback/0.0.0.0, sorted descending by score
+	auto liveNics = SunshineApi::listLanInterfaces();
+	for (size_t i = 0; i < liveNics.size(); ++i) {
+		CHECK(!liveNics[i].ip.empty() && liveNics[i].ip.rfind("127.", 0) != 0 && liveNics[i].ip != "0.0.0.0",
+		      "listLanInterfaces returned invalid/loopback IP: " + liveNics[i].ip);
+		if (i > 0) {
+			CHECK(liveNics[i - 1].score >= liveNics[i].score, "listLanInterfaces not sorted by score");
+		}
+	}
+
+	// preferredLanIp serialization, machine-defaults stripping, and control-char rejection
+	SenderSettings st;
+	st.preferredLanIp = "10.10.10.1";
+	SenderSettings parsedUser;
+	CHECK(SunshineApi::parseSettingsJson(SunshineApi::serializeSettingsJson(st, false), parsedUser) &&
+		      parsedUser.preferredLanIp == "10.10.10.1",
+	      "preferredLanIp user JSON round-trip failed");
+	SenderSettings parsedMachine;
+	CHECK(SunshineApi::parseSettingsJson(SunshineApi::serializeSettingsJson(st, true), parsedMachine) &&
+		      parsedMachine.preferredLanIp.empty(),
+	      "Machine-defaults scope must not persist per-user preferredLanIp");
+	SenderSettings parsedBad;
+	CHECK(SunshineApi::parseSettingsJson(R"({"preferredLanIp":"10.10.10.1\r\nInjected"})", parsedBad) &&
+		      parsedBad.preferredLanIp.empty(),
+	      "Malformed preferredLanIp with control chars must be rejected");
+
+	// Changing ONLY preferredLanIp in Advanced Settings must NOT restart Sunshine
+	GpuInfo nvGpu;
+	nvGpu.vendor = GpuVendor::Nvidia;
+	nvGpu.name = "NVIDIA GeForce RTX 4090";
+	nvGpu.fingerprint = "10DE:2684:NVIDIA GeForce RTX 4090";
+	SenderSettings unopt;
+	CHECK(!SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "auto", true, true, unopt, nvGpu, true),
+	      "Changing preferredLanIp alone must not trigger Sunshine re-optimization");
+	CHECK(SunshineApi::shouldReoptimizeAfterAdvancedSave("auto", "p5", true, true, unopt, nvGpu, true),
+	      "Changing both encoder preset and preferredLanIp must still trigger re-optimization");
+#endif
+
+	std::cout << "[PASS] testMultiNicStreamIpAndSelection (OBS strict Stream IP + listener + Sender NIC selector)"
+		  << std::endl;
+	return true;
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -1661,6 +1802,7 @@ int main()
 	run(testGpuDecodeCaps());
 	run(testConnectRefusedFastFail());
 	run(testLocaleParityAndCleanStrings());
+	run(testMultiNicStreamIpAndSelection());
 #if defined(_WIN32) || defined(__linux__)
 	run(testSenderConfigRevisionAndNvencDefaults());
 #endif

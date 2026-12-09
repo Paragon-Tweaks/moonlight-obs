@@ -186,6 +186,9 @@ constexpr LangTable kEn = {{
 	"Signature verified! Launching installer...",
 	"Could not launch installer (admin prompt cancelled or blocked). Click Download & Install to retry.",
 	"Settings saved.",
+	"Network Interface (Stream IP)",
+	"Auto (Primary Ethernet / Wi-Fi)",
+	"Select your second NIC to show and copy its IP for OBS. Sunshine listens on all interfaces automatically.",
 }};
 
 constexpr LangTable kDe = {{
@@ -338,6 +341,9 @@ constexpr LangTable kDe = {{
 	"Signatur bestätigt! Starte Installer...",
 	"Installer konnte nicht gestartet werden (Admin-Abfrage abgebrochen oder blockiert). Klicke auf Herunterladen & installieren für einen neuen Versuch.",
 	"Einstellungen gespeichert.",
+	"Netzwerkschnittstelle (Stream-IP)",
+	"Auto (Primäres Ethernet / WLAN)",
+	"Wähle deine zweite Netzwerkkarte, um deren IP für OBS anzuzeigen und zu kopieren. Sunshine lauscht automatisch auf allen Schnittstellen.",
 }};
 
 constexpr LangTable kEs = {{
@@ -490,6 +496,9 @@ constexpr LangTable kEs = {{
 	"¡Firma verificada! Iniciando instalador...",
 	"No se pudo iniciar el instalador (permiso de administrador cancelado o bloqueado). Haz clic en Descargar e instalar para reintentar.",
 	"Ajustes guardados.",
+	"Interfaz de red (IP de transmisión)",
+	"Automático (Ethernet / Wi-Fi principal)",
+	"Selecciona tu segunda tarjeta de red para mostrar y copiar su IP para OBS. Sunshine escucha automáticamente en todas las interfaces.",
 }};
 
 constexpr LangTable kFr = {{
@@ -642,6 +651,9 @@ constexpr LangTable kFr = {{
 	"Signature vérifiée ! Lancement de l'installateur...",
 	"Impossible de lancer l'installateur (demande administrateur annulée ou bloquée). Cliquez sur Télécharger et installer pour réessayer.",
 	"Paramètres enregistrés.",
+	"Interface réseau (IP du flux)",
+	"Auto (Ethernet / Wi-Fi principal)",
+	"Sélectionnez votre seconde carte réseau pour afficher et copier son IP pour OBS. Sunshine écoute automatiquement sur toutes les interfaces.",
 }};
 
 constexpr LangTable kIt = {{
@@ -794,6 +806,9 @@ constexpr LangTable kIt = {{
 	"Firma verificata! Avvio dell'installer...",
 	"Impossibile avviare l'installer (richiesta amministratore annullata o bloccata). Fai clic su Scarica e installa per riprovare.",
 	"Impostazioni salvate.",
+	"Interfaccia di rete (IP dello stream)",
+	"Auto (Ethernet / Wi-Fi principale)",
+	"Seleziona la seconda scheda di rete per mostrare e copiare il suo IP per OBS. Sunshine ascolta automaticamente su tutte le interfacce.",
 }};
 
 constexpr LangTable kPt = {{
@@ -946,6 +961,9 @@ constexpr LangTable kPt = {{
 	"Assinatura verificada! Iniciando instalador...",
 	"Não foi possível iniciar o instalador (permissão de administrador cancelada ou bloqueada). Clique em Baixar e instalar para tentar novamente.",
 	"Configurações salvas.",
+	"Interface de rede (IP do stream)",
+	"Auto (Ethernet / Wi-Fi principal)",
+	"Selecione sua segunda placa de rede para exibir e copiar o IP dela para o OBS. O Sunshine escuta automaticamente em todas as interfaces.",
 }};
 
 constexpr LangTable kPl = {{
@@ -1098,6 +1116,9 @@ constexpr LangTable kPl = {{
 	"Podpis zweryfikowany! Uruchamianie instalatora...",
 	"Nie udało się uruchomić instalatora (monit administratora został anulowany lub zablokowany). Kliknij Pobierz i zainstaluj, aby spróbować ponownie.",
 	"Ustawienia zapisane.",
+	"Interfejs sieciowy (IP strumienia)",
+	"Auto (Główny Ethernet / Wi-Fi)",
+	"Wybierz drugą kartę sieciową, aby wyświetlić i skopiować jej adres IP dla OBS. Sunshine automatycznie nasłuchuje na wszystkich interfejsach.",
 }};
 
 constexpr LangTable kRu = {{
@@ -1250,6 +1271,9 @@ constexpr LangTable kRu = {{
 	"Подпись подтверждена! Запуск установщика...",
 	"Не удалось запустить установщик (запрос администратора отменен или заблокирован). Нажмите Скачать и установить, чтобы повторить.",
 	"Настройки сохранены.",
+	"Сетевой интерфейс (IP потока)",
+	"Авто (Основной Ethernet / Wi-Fi)",
+	"Выберите вторую сетевую карту, чтобы показать и скопировать ее IP для OBS. Sunshine автоматически слушает все интерфейсы.",
 }};
 
 constexpr LangTable kUk = {{
@@ -1402,6 +1426,9 @@ constexpr LangTable kUk = {{
 	"Підпис підтверджено! Запуск інсталятора...",
 	"Не вдалося запустити інсталятор (запит адміністратора скасовано або заблоковано). Натисніть Завантажити та встановити, щоб повторити.",
 	"Налаштування збережено.",
+	"Мережевий інтерфейс (IP потоку)",
+	"Авто (Основний Ethernet / Wi-Fi)",
+	"Виберіть другу мережеву карту, щоб показати та скопіювати її IP для OBS. Sunshine автоматично прослуховує всі інтерфейси.",
 }};
 
 constexpr LangTable kTr = {{
@@ -1554,6 +1581,9 @@ constexpr LangTable kTr = {{
 	"İmza doğrulandı! Yükleyici başlatılıyor...",
 	"Yükleyici başlatılamadı (yönetici onayı iptal edildi veya engellendi). Tekrar denemek için İndir ve Kur'a tıklayın.",
 	"Ayarlar kaydedildi.",
+	"Ağ Arayüzü (Yayın IP'si)",
+	"Otomatik (Birincil Ethernet / Wi-Fi)",
+	"OBS için IP adresini göstermek ve kopyalamak üzere ikinci ağ kartınızı seçin. Sunshine tüm arayüzleri otomatik olarak dinler.",
 }};
 
 constexpr LangTable kJa = {{
@@ -1706,6 +1736,9 @@ constexpr LangTable kJa = {{
 	"署名を確認しました！インストーラーを起動しています...",
 	"インストーラーを起動できませんでした (管理者確認がキャンセルまたはブロックされました)。もう一度クリックして再試行してください。",
 	"設定を保存しました。",
+	"ネットワークインターフェース (配信 IP)",
+	"自動 (メイン Ethernet / Wi-Fi)",
+	"OBS 用に表示・コピーする IP として 2 枚目の NIC を選択できます。Sunshine は自動的にすべてのインターフェースで待機します。",
 }};
 
 constexpr LangTable kKo = {{
@@ -1858,6 +1891,9 @@ constexpr LangTable kKo = {{
 	"서명 확인 완료! 설치 프로그램을 시작합니다...",
 	"설치 프로그램을 실행할 수 없습니다 (관리자 권한이 취소되거나 차단됨). 다시 시도하려면 다운로드 및 설치를 클릭하세요.",
 	"설정이 저장되었습니다.",
+	"네트워크 인터페이스 (스트림 IP)",
+	"자동 (기본 Ethernet / Wi-Fi)",
+	"OBS에 표시하고 복사할 두 번째 NIC를 선택하세요. Sunshine은 모든 인터페이스에서 자동으로 수신합니다.",
 }};
 
 constexpr LangTable kZhCn = {{
@@ -2010,6 +2046,9 @@ constexpr LangTable kZhCn = {{
 	"签名验证通过！正在启动安装程序...",
 	"无法启动安装程序 (管理员权限提示被取消或拦截)。请点击下载并安装重试。",
 	"设置已保存。",
+	"网络接口 (推流 IP)",
+	"自动 (主以太网 / Wi-Fi)",
+	"选择你的第二张网卡以显示并复制其 IP 给 OBS。Sunshine 会自动监听所有网络接口。",
 }};
 
 constexpr LangTable kZhTw = {{
@@ -2162,6 +2201,9 @@ constexpr LangTable kZhTw = {{
 	"簽章驗證通過！正在啟動安裝程式...",
 	"無法啟動安裝程式 (系統管理員提示被取消或封鎖)。請點擊下載並安裝重試。",
 	"設定已儲存。",
+	"網路介面 (串流 IP)",
+	"自動 (主要乙太網路 / Wi-Fi)",
+	"選擇你的第二張網路卡以顯示並複製其 IP 給 OBS。Sunshine 會自動監聽所有網路介面。",
 }};
 
 constexpr const LangTable *kAllTables[kLangCount] = {

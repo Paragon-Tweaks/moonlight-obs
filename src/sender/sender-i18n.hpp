@@ -178,6 +178,9 @@ enum class StrId {
 	UpdLaunching,
 	UpdLaunchFailed,
 	UpdSavedSettings,
+	AdvNicLabel,
+	AdvNicAuto,
+	AdvNicHint,
 	Count
 };
 

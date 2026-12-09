@@ -66,6 +66,17 @@ struct GpuInfo {
 	uint32_t primaryRefreshHz = 60;
 };
 
+struct NetworkInterfaceInfo {
+	std::string ip;
+	std::string name;        // Friendly adapter name (e.g. "Ethernet 2" on Windows, "enp5s0" on Linux)
+	std::string description; // Hardware description when available
+	bool isWifi = false;
+	bool hasGateway = false;
+	bool isLinkLocal = false;
+	bool isVirtual = false;
+	int score = 0;
+};
+
 struct SenderSettings {
 	bool autoOptimize = true;
 	std::string encoderPreset = "auto";
@@ -73,6 +84,7 @@ struct SenderSettings {
 	int lastOptimizedConfigRevision = 0;
 	bool checkUpdatesOnStartup = true;
 	std::string dismissedUpdateVersion;
+	std::string preferredLanIp; // Empty = Auto (highest-ranked physical LAN NIC)
 };
 
 struct ApiPollResult {
@@ -113,7 +125,8 @@ public:
 	static bool needsOptimization(const SenderSettings &settings, const GpuInfo &gpu);
 	static bool shouldReoptimizeAfterAdvancedSave(const std::string &oldPreset, const std::string &newPreset,
 						      bool oldStartupUpdates, bool newStartupUpdates,
-						      const SenderSettings &settings, const GpuInfo &gpu);
+						      const SenderSettings &settings, const GpuInfo &gpu,
+						      bool nonEncoderSettingChanged = false);
 	static std::string serializeSettingsJson(const SenderSettings &settings, bool machineDefaultsScope = false);
 	static bool parseSettingsJson(const std::string &text, SenderSettings &outSettings);
 
@@ -124,6 +137,16 @@ public:
 	static SunshineServiceState queryServiceState();
 	static bool startOrRestartService(bool restartIfRunning, std::string &outError);
 
+	// Enumerates active IPv4 LAN interfaces sorted by streaming preference (wired + gateway first,
+	// followed by secondary/direct-connect NICs without gateway and physical link-local 169.254.x.x).
+	static std::vector<NetworkInterfaceInfo> listLanInterfaces();
+	// Resolves the active Stream IP, honoring preferredIp when present on an active interface.
+	static std::string resolveSelectedLanIp(const std::string &preferredIp, bool *outIsWifi = nullptr,
+						std::string *outAdapterName = nullptr);
+	// Pure helper used by resolveSelectedLanIp() and unit tests.
+	static std::string selectLanIpFromInterfaces(const std::vector<NetworkInterfaceInfo> &ifaces,
+						     const std::string &preferredIp, bool *outIsWifi = nullptr,
+						     std::string *outAdapterName = nullptr);
 	// Detects the primary wired/Wi-Fi LAN IPv4 address (skips VirtualBox, VPN, WSL, loopback).
 	static std::string getPrimaryLanIp(bool *outIsWifi = nullptr);
 	static std::string getComputerNameUtf8();

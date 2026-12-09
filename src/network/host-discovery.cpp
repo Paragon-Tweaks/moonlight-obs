@@ -53,7 +53,7 @@ struct MdnsCandidate {
 struct MdnsParseState {
 	std::set<std::string> serviceInstances;
 	std::unordered_map<std::string, std::pair<std::string, uint16_t>> srvTargets; // instance -> (host, port)
-	std::unordered_map<std::string, std::string> hostIps;                         // host -> ipv4
+	std::unordered_map<std::string, std::set<std::string>> hostIps;               // host -> all ipv4s (multi-NIC)
 	std::vector<MdnsCandidate> directCandidates;
 };
 
@@ -128,7 +128,7 @@ int mdnsQueryCallback(int /*sock*/, const struct sockaddr *from, size_t /*addrle
 		char ipBuf[INET_ADDRSTRLEN] = {};
 		if (inet_ntop(AF_INET, &addr.sin_addr, ipBuf, sizeof(ipBuf)) &&
 		    HostDiscovery::isPrivateLanIpv4(std::string(ipBuf))) {
-			state->hostIps[entryStr] = std::string(ipBuf);
+			state->hostIps[entryStr].insert(std::string(ipBuf));
 		}
 	}
 	return 0;
@@ -397,17 +397,24 @@ void HostDiscovery::queryOnce()
 		}
 	};
 
-	// Probe saved paired/manual hosts first so cross-subnet / VLAN hosts stay live and cannot be starved by mDNS
+	// Probe saved paired/manual hosts first so cross-subnet / VLAN / multi-NIC hosts stay live and cannot be starved by mDNS
 	for (const auto &saved : PluginConfig::instance().hosts()) {
-		std::string addr = !saved.manualAddress.empty() ? saved.manualAddress : saved.address;
-		if (!addr.empty()) {
-			addCandidate(addr, saved.httpPort ? saved.httpPort : 47989);
+		uint16_t p = saved.httpPort ? saved.httpPort : 47989;
+		if (!saved.manualAddress.empty()) {
+			addCandidate(saved.manualAddress, p);
+		}
+		if (!saved.address.empty() && saved.address != saved.manualAddress) {
+			addCandidate(saved.address, p);
 		}
 	}
 	for (const auto &kv : state.srvTargets) {
 		auto ipIt = state.hostIps.find(kv.second.first);
-		if (ipIt != state.hostIps.end() && isPrivateLanIpv4(ipIt->second)) {
-			addCandidate(ipIt->second, kv.second.second);
+		if (ipIt != state.hostIps.end()) {
+			for (const auto &ip : ipIt->second) {
+				if (isPrivateLanIpv4(ip)) {
+					addCandidate(ip, kv.second.second);
+				}
+			}
 		}
 	}
 	for (const auto &c : state.directCandidates) {
@@ -483,6 +490,7 @@ void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 	dh.uuid = info.uuid;
 	dh.name = info.hostname.empty() ? ip : info.hostname;
 	dh.address = ip;
+	dh.addresses.push_back(ip);
 	dh.httpPort = port;
 	dh.httpsPort = info.httpsPort;
 	dh.macAddress = info.macAddress;
@@ -495,13 +503,27 @@ void HostDiscovery::probeCandidate(const std::string &ip, uint16_t port)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		auto it = hostsByUuid_.find(dh.uuid);
-		if (it != hostsByUuid_.end() && it->second.verified && !dh.verified) {
+		if (it != hostsByUuid_.end()) {
 			auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(dh.lastSeen -
 													   it->second.lastSeen)
 					     .count();
-			if (ageMs <= kHostStaleMs) {
+			if (it->second.verified && !dh.verified && ageMs <= kHostStaleMs) {
 				// Keep the fresh TLS-verified entry; never let an unverified peer overwrite it
 				return;
+			}
+			// Preserve all verified (or unpaired) multi-NIC IPs seen within the freshness window
+			if (ageMs <= kHostStaleMs && it->second.verified == dh.verified) {
+				std::vector<std::string> merged = it->second.addresses;
+				if (std::find(merged.begin(), merged.end(), ip) == merged.end() && merged.size() < 8) {
+					merged.push_back(ip);
+				}
+				dh.addresses = std::move(merged);
+				// Keep the preferred/manual IP as primary address if already present
+				if (byUuid && !byUuid->manualAddress.empty() &&
+				    std::find(dh.addresses.begin(), dh.addresses.end(), byUuid->manualAddress) !=
+					    dh.addresses.end()) {
+					dh.address = byUuid->manualAddress;
+				}
 			}
 		}
 		hostsByUuid_[dh.uuid] = dh;

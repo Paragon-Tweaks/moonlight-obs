@@ -90,6 +90,17 @@ void SessionSupervisor::start()
 		}
 	});
 
+	// Reconnect immediately if the user changes/pins this host's Stream IP in Tools -> Moonlight Settings
+	hostConfigListenerId_ = PluginConfig::instance().addHostChangedListener([this](const std::string &uuid) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!settings_.hostUuid.empty() && uuid == settings_.hostUuid) {
+			reconnectRequested_ = true;
+			cancelOp_.store(true);
+			session_.interrupt();
+			cv_.notify_all();
+		}
+	});
+
 	thread_ = std::thread(&SessionSupervisor::runLoop, this);
 }
 
@@ -101,6 +112,10 @@ void SessionSupervisor::stop()
 	if (discoveryListenerId_ != 0) {
 		HostDiscovery::instance().removeListener(discoveryListenerId_);
 		discoveryListenerId_ = 0;
+	}
+	if (hostConfigListenerId_ != 0) {
+		PluginConfig::instance().removeHostChangedListener(hostConfigListenerId_);
+		hostConfigListenerId_ = 0;
 	}
 
 	cancelOp_.store(true);
@@ -387,9 +402,14 @@ void SessionSupervisor::runLoopBody()
 		};
 
 		addCandidate(host.manualAddress, host.httpPort);
-		addCandidate(host.address, host.httpPort);
-		if (auto discovered = HostDiscovery::instance().findByUuid(host.uuid)) {
-			addCandidate(discovered->address, discovered->httpPort);
+		if (host.manualAddress.empty() || !host.lockManualAddress) {
+			addCandidate(host.address, host.httpPort);
+			if (auto discovered = HostDiscovery::instance().findByUuid(host.uuid)) {
+				addCandidate(discovered->address, discovered->httpPort);
+				for (const auto &extraIp : discovered->addresses) {
+					addCandidate(extraIp, discovered->httpPort);
+				}
+			}
 		}
 
 		// Probe candidates to verify reachability, UUID match, HttpsPort, and PairStatus

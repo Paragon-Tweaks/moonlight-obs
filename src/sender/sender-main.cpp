@@ -88,6 +88,7 @@ enum ControlId {
 	IDC_BTN_UPDATES = 1017,
 	// Advanced dialog controls
 	IDC_ADV_COMBO_PRESET = 2001,
+	IDC_ADV_COMBO_NIC = 2002,
 	IDC_ADV_BTN_APPLY = 2003,
 	IDC_ADV_BTN_CANCEL = 2004,
 	IDC_ADV_CHK_STARTUP_UPDATES = 2005,
@@ -254,6 +255,7 @@ struct PollPayload {
 	ApiPollResult poll;
 	std::string ip;
 	bool isWifi = false;
+	std::string adapterName;
 };
 
 enum class Card2Mode {
@@ -272,6 +274,7 @@ struct WorkerBridge {
 	HWND hwnd = nullptr;
 	bool alive = true;
 	SunshineCredentials creds;
+	std::string preferredLanIp;
 
 	bool post(UINT msg, WPARAM wp, LPARAM lp)
 	{
@@ -331,6 +334,7 @@ struct AppState {
 	// Live data
 	std::string pcName;
 	std::string lanIp;
+	std::string lanAdapterName;
 	GpuInfo gpu;
 	SenderSettings settings;
 	bool autoOptimizedThisRun = false;
@@ -786,18 +790,36 @@ void runOptimizeAsync(const std::string &presetId, const std::string &statusText
 
 // --- Advanced Encoder Tuning Modal Dialog ---
 
+enum class AdvDropdownKind {
+	None = 0,
+	Preset,
+	Nic,
+};
+
+struct NicDropdownOption {
+	std::string ip;
+	std::string label;
+};
+
 struct AdvDialogState {
 	HWND hwnd = nullptr;
 	HWND btnPreset = nullptr;
+	HWND btnNic = nullptr;
 	HWND popupList = nullptr;
 	HWND chkStartupUpdates = nullptr;
 	HWND btnApply = nullptr;
 	HWND btnCancel = nullptr;
 	std::vector<EncoderPresetOption> options;
 	int selectedIndex = 0;
+	std::vector<NicDropdownOption> nicOptions;
+	int selectedNicIndex = 0;
+	AdvDropdownKind activePopupKind = AdvDropdownKind::None;
+	AdvDropdownKind lastClosedPopupKind = AdvDropdownKind::None;
 	bool checkUpdatesOnStartup = true;
 	int popupHoverIndex = -1;
 	ULONGLONG popupClosedTick = 0;
+	std::wstring nicHintText;
+	RECT rcNicHint = {};
 	std::wstring noteHeader;
 	std::wstring noteBody;
 	RECT rcNoteCard = {};
@@ -812,19 +834,23 @@ void closePresetPopup()
 	if (g_adv.popupList && IsWindow(g_adv.popupList)) {
 		HWND pop = g_adv.popupList;
 		g_adv.popupList = nullptr;
+		g_adv.lastClosedPopupKind = g_adv.activePopupKind;
+		g_adv.activePopupKind = AdvDropdownKind::None;
 		g_adv.popupHoverIndex = -1;
 		g_adv.popupClosedTick = GetTickCount64();
 		DestroyWindow(pop);
 		if (g_adv.btnPreset) {
 			InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
 		}
+		if (g_adv.btnNic) {
+			InvalidateRect(g_adv.btnNic, nullptr, FALSE);
+		}
 	}
 }
 
-void drawCustomDropdownButton(const DRAWITEMSTRUCT *dis)
+void drawCustomDropdownButton(const DRAWITEMSTRUCT *dis, bool isOpen, const std::wstring &label)
 {
 	RECT rc = dis->rcItem;
-	bool isOpen = (g_adv.popupList != nullptr && IsWindow(g_adv.popupList));
 	bool hover = (g_app.hoveredBtn == dis->hwndItem);
 	bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 	bool focused = (dis->itemState & ODS_FOCUS) != 0;
@@ -836,11 +862,6 @@ void drawCustomDropdownButton(const DRAWITEMSTRUCT *dis)
 	COLORREF fill = isOpen ? RGB(24, 28, 36) : (pressed ? RGB(22, 26, 34) : (hover ? RGB(21, 24, 31) : kColInputBg));
 	COLORREF border = (isOpen || focused) ? kColFocusBorder : (hover ? RGB(74, 82, 102) : kColInputBorder);
 	drawRoundedRect(dis->hDC, rc, g_app.sc(7), fill, border, 1);
-
-	std::wstring label;
-	if (g_adv.selectedIndex >= 0 && static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
-		label = utf8ToWide(g_adv.options[g_adv.selectedIndex].label);
-	}
 
 	SetBkMode(dis->hDC, TRANSPARENT);
 	HGDIOBJ oldF = SelectObject(dis->hDC, g_app.fontBody);
@@ -881,24 +902,51 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	const int pad = g_app.sc(5);
 	const int rowH = g_app.sc(30);
 
+	auto itemCount = []() -> size_t {
+		if (g_adv.activePopupKind == AdvDropdownKind::Nic)
+			return g_adv.nicOptions.size();
+		return g_adv.options.size();
+	};
+
+	auto itemLabel = [](size_t idx) -> std::string {
+		if (g_adv.activePopupKind == AdvDropdownKind::Nic) {
+			return (idx < g_adv.nicOptions.size()) ? g_adv.nicOptions[idx].label : std::string();
+		}
+		return (idx < g_adv.options.size()) ? g_adv.options[idx].label : std::string();
+	};
+
+	auto selectedIdx = []() -> int {
+		return (g_adv.activePopupKind == AdvDropdownKind::Nic) ? g_adv.selectedNicIndex : g_adv.selectedIndex;
+	};
+
+	auto anchorBtn = []() -> HWND {
+		return (g_adv.activePopupKind == AdvDropdownKind::Nic) ? g_adv.btnNic : g_adv.btnPreset;
+	};
+
 	auto hitTest = [&](int y) -> int {
 		int idx = (y - pad) / rowH;
-		if (idx < 0 || static_cast<size_t>(idx) >= g_adv.options.size())
+		if (idx < 0 || static_cast<size_t>(idx) >= itemCount())
 			return -1;
 		return idx;
 	};
 
 	auto commitSelection = [&](int idx) {
-		if (idx >= 0 && static_cast<size_t>(idx) < g_adv.options.size()) {
-			g_adv.selectedIndex = idx;
+		AdvDropdownKind kind = g_adv.activePopupKind;
+		HWND btn = anchorBtn();
+		if (idx >= 0 && static_cast<size_t>(idx) < itemCount()) {
+			if (kind == AdvDropdownKind::Nic) {
+				g_adv.selectedNicIndex = idx;
+			} else {
+				g_adv.selectedIndex = idx;
+			}
 		}
 		closePresetPopup();
 		if (g_adv.hwnd) {
 			InvalidateRect(g_adv.hwnd, nullptr, FALSE);
 		}
-		if (g_adv.btnPreset) {
-			InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
-			SetFocus(g_adv.btnPreset);
+		if (btn) {
+			InvalidateRect(btn, nullptr, FALSE);
+			SetFocus(btn);
 		}
 	};
 
@@ -926,10 +974,12 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		SetBkMode(memDc, TRANSPARENT);
 		HGDIOBJ oldFont = SelectObject(memDc, g_app.fontBody);
 
-		for (size_t i = 0; i < g_adv.options.size(); ++i) {
+		const size_t count = itemCount();
+		const int sel = selectedIdx();
+		for (size_t i = 0; i < count; ++i) {
 			int idx = static_cast<int>(i);
 			RECT rowRc = {pad, pad + idx * rowH, rc.right - pad, pad + (idx + 1) * rowH};
-			bool isSelected = (idx == g_adv.selectedIndex);
+			bool isSelected = (idx == sel);
 			bool isHover = (idx == g_adv.popupHoverIndex);
 
 			if (isHover || isSelected) {
@@ -939,7 +989,7 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 			SetTextColor(memDc, (isHover || isSelected) ? kColText : RGB(204, 210, 222));
 			RECT tr = {rowRc.left + g_app.sc(10), rowRc.top, rowRc.right - g_app.sc(28), rowRc.bottom};
-			std::wstring wlbl = utf8ToWide(g_adv.options[i].label);
+			std::wstring wlbl = utf8ToWide(itemLabel(i));
 			DrawTextW(memDc, wlbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 			if (isSelected) {
@@ -1000,26 +1050,28 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	}
 
 	case WM_KEYDOWN: {
-		int count = static_cast<int>(g_adv.options.size());
+		int count = static_cast<int>(itemCount());
+		int sel = selectedIdx();
+		HWND btn = anchorBtn();
 		if (wp == VK_ESCAPE) {
 			closePresetPopup();
-			if (g_adv.btnPreset)
-				SetFocus(g_adv.btnPreset);
+			if (btn)
+				SetFocus(btn);
 			return 0;
 		}
 		if (wp == VK_RETURN || wp == VK_SPACE) {
-			int pick = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : g_adv.selectedIndex;
+			int pick = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : sel;
 			commitSelection(pick);
 			return 0;
 		}
 		if (wp == VK_DOWN && count > 0) {
-			int cur = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : g_adv.selectedIndex;
+			int cur = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : sel;
 			g_adv.popupHoverIndex = (cur + 1) % count;
 			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
 		}
 		if (wp == VK_UP && count > 0) {
-			int cur = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : g_adv.selectedIndex;
+			int cur = (g_adv.popupHoverIndex >= 0) ? g_adv.popupHoverIndex : sel;
 			g_adv.popupHoverIndex = (cur - 1 + count) % count;
 			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
@@ -1036,17 +1088,24 @@ LRESULT CALLBACK PresetPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void openPresetPopup()
+void openAdvDropdownPopup(AdvDropdownKind kind)
 {
 	if (g_adv.popupList && IsWindow(g_adv.popupList)) {
+		bool sameKind = (g_adv.activePopupKind == kind);
 		closePresetPopup();
+		if (sameKind) {
+			return;
+		}
+	}
+	// If clicking the same dropdown button just closed its popup via WA_INACTIVE, don't immediately reopen it
+	if (g_adv.lastClosedPopupKind == kind && GetTickCount64() - g_adv.popupClosedTick < 150) {
 		return;
 	}
-	// If clicking the dropdown button just closed the popup via WA_INACTIVE, don't immediately reopen it
-	if (GetTickCount64() - g_adv.popupClosedTick < 150) {
-		return;
-	}
-	if (!g_adv.btnPreset || g_adv.options.empty()) {
+
+	HWND btn = (kind == AdvDropdownKind::Nic) ? g_adv.btnNic : g_adv.btnPreset;
+	size_t count = (kind == AdvDropdownKind::Nic) ? g_adv.nicOptions.size() : g_adv.options.size();
+	int sel = (kind == AdvDropdownKind::Nic) ? g_adv.selectedNicIndex : g_adv.selectedIndex;
+	if (!btn || count == 0) {
 		return;
 	}
 
@@ -1064,11 +1123,11 @@ void openPresetPopup()
 	}
 
 	RECT btnRc = {};
-	GetWindowRect(g_adv.btnPreset, &btnRc);
+	GetWindowRect(btn, &btnRc);
 	int popW = btnRc.right - btnRc.left;
 	int pad = g_app.sc(5);
 	int rowH = g_app.sc(30);
-	int popH = pad * 2 + static_cast<int>(g_adv.options.size()) * rowH;
+	int popH = pad * 2 + static_cast<int>(count) * rowH;
 
 	int x = btnRc.left;
 	int y = btnRc.bottom + g_app.sc(4);
@@ -1082,7 +1141,8 @@ void openPresetPopup()
 		}
 	}
 
-	g_adv.popupHoverIndex = g_adv.selectedIndex;
+	g_adv.activePopupKind = kind;
+	g_adv.popupHoverIndex = sel;
 	g_adv.popupList = CreateWindowExW(WS_EX_TOOLWINDOW, L"MoonlightOBSPresetPopup", nullptr,
 					  WS_POPUP | WS_CLIPCHILDREN, x, y, popW, popH, g_adv.hwnd, nullptr,
 					  g_app.hInst, nullptr);
@@ -1094,7 +1154,9 @@ void openPresetPopup()
 		ShowWindow(g_adv.popupList, SW_SHOW);
 		UpdateWindow(g_adv.popupList);
 		SetFocus(g_adv.popupList);
-		InvalidateRect(g_adv.btnPreset, nullptr, FALSE);
+		InvalidateRect(btn, nullptr, FALSE);
+	} else {
+		g_adv.activePopupKind = AdvDropdownKind::None;
 	}
 }
 
@@ -1132,6 +1194,7 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		};
 
 		g_adv.btnPreset = mkOwner(L"", IDC_ADV_COMBO_PRESET, 0, pad, g_app.sc(92), w, g_app.sc(36));
+		g_adv.btnNic = mkOwner(L"", IDC_ADV_COMBO_NIC, 0, pad, g_app.sc(190), w, g_app.sc(36));
 
 		g_adv.chkStartupUpdates = mkOwner(trW(StrId::AdvChkStartupUpdates).c_str(), IDC_ADV_CHK_STARTUP_UPDATES,
 						  0, pad, g_adv.rcNoteCard.bottom + g_app.sc(12), w, g_app.sc(24));
@@ -1147,7 +1210,25 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
 		if (dis && dis->CtlType == ODT_BUTTON) {
 			if (static_cast<int>(dis->CtlID) == IDC_ADV_COMBO_PRESET) {
-				drawCustomDropdownButton(dis);
+				std::wstring label;
+				if (g_adv.selectedIndex >= 0 &&
+				    static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
+					label = utf8ToWide(g_adv.options[g_adv.selectedIndex].label);
+				}
+				bool isOpen = (g_adv.popupList != nullptr && IsWindow(g_adv.popupList) &&
+					       g_adv.activePopupKind == AdvDropdownKind::Preset);
+				drawCustomDropdownButton(dis, isOpen, label);
+				return TRUE;
+			}
+			if (static_cast<int>(dis->CtlID) == IDC_ADV_COMBO_NIC) {
+				std::wstring label;
+				if (g_adv.selectedNicIndex >= 0 &&
+				    static_cast<size_t>(g_adv.selectedNicIndex) < g_adv.nicOptions.size()) {
+					label = utf8ToWide(g_adv.nicOptions[g_adv.selectedNicIndex].label);
+				}
+				bool isOpen = (g_adv.popupList != nullptr && IsWindow(g_adv.popupList) &&
+					       g_adv.activePopupKind == AdvDropdownKind::Nic);
+				drawCustomDropdownButton(dis, isOpen, label);
 				return TRUE;
 			}
 			if (static_cast<int>(dis->CtlID) == IDC_ADV_CHK_STARTUP_UPDATES) {
@@ -1205,6 +1286,15 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		RECT detRc = {pad, g_app.sc(134), pad + w, g_app.sc(154)};
 		DrawTextW(memDc, detailTxt.c_str(), -1, &detRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+		SelectObject(memDc, g_app.fontSection);
+		SetTextColor(memDc, kColText);
+		RECT nicLblRc = {pad, g_app.sc(166), pad + w, g_app.sc(186)};
+		DrawTextW(memDc, trW(StrId::AdvNicLabel).c_str(), -1, &nicLblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+		SelectObject(memDc, g_app.fontSmall);
+		SetTextColor(memDc, kColMuted);
+		DrawTextW(memDc, g_adv.nicHintText.c_str(), -1, &g_adv.rcNicHint, DT_LEFT | DT_WORDBREAK);
+
 		// Honest Gaming Performance Note Card (dynamically measured height)
 		RECT noteCard = g_adv.rcNoteCard;
 		drawRoundedRect(memDc, noteCard, g_app.sc(8), kColNoteBg, kColCardBorder, 1);
@@ -1248,7 +1338,9 @@ LRESULT CALLBACK AdvDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		if (HIWORD(wp) == BN_CLICKED) {
 			if (id == IDC_ADV_COMBO_PRESET) {
-				openPresetPopup();
+				openAdvDropdownPopup(AdvDropdownKind::Preset);
+			} else if (id == IDC_ADV_COMBO_NIC) {
+				openAdvDropdownPopup(AdvDropdownKind::Nic);
 			} else if (id == IDC_ADV_CHK_STARTUP_UPDATES) {
 				g_adv.checkUpdatesOnStartup = !g_adv.checkUpdatesOnStartup;
 				InvalidateRect(g_adv.chkStartupUpdates, nullptr, FALSE);
@@ -1305,6 +1397,22 @@ void showAdvancedDialog()
 		}
 	}
 
+	g_adv.nicOptions.push_back({"", tr(StrId::AdvNicAuto)});
+	auto nics = SunshineApi::listLanInterfaces();
+	g_adv.selectedNicIndex = 0;
+	for (const auto &nic : nics) {
+		std::string label = nic.name.empty() ? nic.ip : (nic.ip + " - " + nic.name);
+		g_adv.nicOptions.push_back({nic.ip, label});
+		if (!g_app.settings.preferredLanIp.empty() && nic.ip == g_app.settings.preferredLanIp) {
+			g_adv.selectedNicIndex = static_cast<int>(g_adv.nicOptions.size()) - 1;
+		}
+	}
+	if (!g_app.settings.preferredLanIp.empty() && g_adv.selectedNicIndex == 0) {
+		g_adv.nicOptions.push_back({g_app.settings.preferredLanIp, g_app.settings.preferredLanIp});
+		g_adv.selectedNicIndex = static_cast<int>(g_adv.nicOptions.size()) - 1;
+	}
+	g_adv.nicHintText = trW(StrId::AdvNicHint);
+
 	g_adv.noteHeader = trW(StrId::AdvNoteHeader);
 	if (g_app.gpu.vendor == GpuVendor::Nvidia) {
 		g_adv.noteBody = trW(StrId::AdvNoteBodyNvidia);
@@ -1316,11 +1424,16 @@ void showAdvancedDialog()
 	int pad = g_app.sc(20);
 	int innerW = w - pad * 2;
 
-	// Dynamically measure note body height so 125%/150% DPI never clips text
+	// Dynamically measure wrapped hint & note body heights so 125%/150% DPI never clips text
+	int nicHintH = g_app.sc(28);
 	int noteBodyH = g_app.sc(64);
 	{
 		HDC hdc = GetDC(g_app.hwnd);
 		HGDIOBJ oldF = SelectObject(hdc, g_app.fontSmall);
+		RECT nicCalc = {0, 0, innerW, 0};
+		DrawTextW(hdc, g_adv.nicHintText.c_str(), -1, &nicCalc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+		nicHintH = std::max(g_app.sc(18), static_cast<int>(nicCalc.bottom - nicCalc.top));
+
 		RECT calc = {0, 0, innerW - g_app.sc(28), 0};
 		DrawTextW(hdc, g_adv.noteBody.c_str(), -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
 		noteBodyH = std::max(g_app.sc(48), static_cast<int>(calc.bottom - calc.top));
@@ -1328,7 +1441,10 @@ void showAdvancedDialog()
 		ReleaseDC(g_app.hwnd, hdc);
 	}
 
-	int noteTop = g_app.sc(168);
+	int nicHintTop = g_app.sc(232);
+	g_adv.rcNicHint = {pad, nicHintTop, pad + innerW, nicHintTop + nicHintH};
+
+	int noteTop = nicHintTop + nicHintH + g_app.sc(12);
 	int noteHeight = g_app.sc(34) + noteBodyH + g_app.sc(14);
 	g_adv.rcNoteCard = {pad, noteTop, pad + innerW, noteTop + noteHeight};
 	int h = noteTop + noteHeight + g_app.sc(96);
@@ -1375,13 +1491,30 @@ void showAdvancedDialog()
 	    static_cast<size_t>(g_adv.selectedIndex) < g_adv.options.size()) {
 		std::string oldPreset = g_app.settings.encoderPreset;
 		std::string newPreset = g_adv.options[g_adv.selectedIndex].id;
+		std::string oldPreferredIp = g_app.settings.preferredLanIp;
+		std::string newPreferredIp;
+		if (g_adv.selectedNicIndex >= 0 &&
+		    static_cast<size_t>(g_adv.selectedNicIndex) < g_adv.nicOptions.size()) {
+			newPreferredIp = g_adv.nicOptions[g_adv.selectedNicIndex].ip;
+		}
 		bool oldStartupUpdates = g_app.settings.checkUpdatesOnStartup;
 		bool newStartupUpdates = g_adv.checkUpdatesOnStartup;
 		g_app.settings.encoderPreset = newPreset;
+		g_app.settings.preferredLanIp = newPreferredIp;
 		g_app.settings.checkUpdatesOnStartup = newStartupUpdates;
+		{
+			std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+			g_app.bridge->preferredLanIp = newPreferredIp;
+		}
 		SunshineApi::saveSettings(g_app.settings);
+		g_app.lanIp = SunshineApi::resolveSelectedLanIp(g_app.settings.preferredLanIp,
+								&g_app.gpu.primaryIsWifi, &g_app.lanAdapterName);
+		if (g_app.hwnd) {
+			InvalidateRect(g_app.hwnd, nullptr, FALSE);
+		}
 		if (SunshineApi::shouldReoptimizeAfterAdvancedSave(oldPreset, newPreset, oldStartupUpdates,
-								   newStartupUpdates, g_app.settings, g_app.gpu)) {
+								   newStartupUpdates, g_app.settings, g_app.gpu,
+								   oldPreferredIp != newPreferredIp)) {
 			runOptimizeAsync(g_app.settings.encoderPreset, tr(StrId::MsgApplyingEncoder));
 		} else {
 			setFeedback(tr(StrId::UpdSavedSettings), false, true);
@@ -2169,9 +2302,14 @@ void paintWindow(HWND hwnd, HDC hdc)
 
 	SelectObject(memDc, g_app.fontBody);
 	SetTextColor(memDc, g_app.gpu.primaryIsWifi ? kColAmber : kColMuted);
+	const std::string &ipTag =
+		(!g_app.settings.preferredLanIp.empty() && g_app.lanIp == g_app.settings.preferredLanIp &&
+		 !g_app.lanAdapterName.empty())
+			? g_app.lanAdapterName
+			: g_app.pcName;
 	std::wstring ipLine = trW(StrId::LanIpPrefix) + L"  " +
 			      (g_app.lanIp.empty() ? trW(StrId::Detecting) : utf8ToWide(g_app.lanIp)) + L"  (" +
-			      utf8ToWide(g_app.pcName) + L")";
+			      utf8ToWide(ipTag) + L")";
 	if (g_app.gpu.primaryIsWifi) {
 		ipLine += L"  " + trW(StrId::WifiHint);
 	}
@@ -2360,9 +2498,11 @@ void startPollThread()
 		SunshineCredentials lastRejectedDiskCreds;
 		while (!g_app.stopPolling.load()) {
 			SunshineCredentials credsCopy;
+			std::string preferredIpCopy;
 			{
 				std::lock_guard<std::mutex> lock(bridge->mutex);
 				credsCopy = bridge->creds;
+				preferredIpCopy = bridge->preferredLanIp;
 			}
 			auto svc = SunshineApi::queryServiceState();
 			// Never send the Sunshine login (Basic Auth) to port 47990 unless SunshineService is actually running
@@ -2396,12 +2536,14 @@ void startPollThread()
 				poll.errorMessage = "Sunshine service is not running.";
 			}
 			bool isWifi = false;
-			auto ip = SunshineApi::getPrimaryLanIp(&isWifi);
+			std::string adapterName;
+			auto ip = SunshineApi::resolveSelectedLanIp(preferredIpCopy, &isWifi, &adapterName);
 
 			bool pairingPending = !poll.pendingPairings.empty();
 			bool authRequired = poll.authRequired;
 
-			auto *payload = new PollPayload{svc, std::move(poll), std::move(ip), isWifi};
+			auto *payload =
+				new PollPayload{svc, std::move(poll), std::move(ip), isWifi, std::move(adapterName)};
 			if (g_app.stopPolling.load() ||
 			    !bridge->post(WM_APP_POLL_RESULT, 0, reinterpret_cast<LPARAM>(payload))) {
 				delete payload;
@@ -3109,7 +3251,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			bool visualChanged = (!g_app.hasPolled || g_app.svcState != p->svc ||
 					      g_app.lastPoll.reachable != p->poll.reachable ||
 					      g_app.lastPoll.authRequired != p->poll.authRequired ||
-					      g_app.lanIp != p->ip || g_app.gpu.primaryIsWifi != p->isWifi ||
+					      g_app.lanIp != p->ip || g_app.lanAdapterName != p->adapterName ||
+					      g_app.gpu.primaryIsWifi != p->isWifi ||
 					      g_app.lastPoll.pendingPairings.size() != p->poll.pendingPairings.size() ||
 					      g_app.lastPoll.pairedClients.size() != p->poll.pairedClients.size());
 			if (!visualChanged && !p->poll.pendingPairings.empty() && !g_app.lastPoll.pendingPairings.empty()) {
@@ -3124,6 +3267,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			g_app.svcState = p->svc;
 			g_app.lastPoll = std::move(p->poll);
 			g_app.lanIp = std::move(p->ip);
+			g_app.lanAdapterName = std::move(p->adapterName);
 			g_app.gpu.primaryIsWifi = p->isWifi;
 			delete p;
 
@@ -3210,6 +3354,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				SenderSettings disk = SunshineApi::loadSettings();
 				g_app.settings.lastOptimizedGpuFingerprint = disk.lastOptimizedGpuFingerprint;
 				g_app.settings.lastOptimizedConfigRevision = disk.lastOptimizedConfigRevision;
+				if (res->reloadCreds) {
+					g_app.settings.preferredLanIp = disk.preferredLanIp;
+					{
+						std::lock_guard<std::mutex> lock(g_app.bridge->mutex);
+						g_app.bridge->preferredLanIp = disk.preferredLanIp;
+					}
+					g_app.lanIp = SunshineApi::resolveSelectedLanIp(
+						g_app.settings.preferredLanIp, &g_app.gpu.primaryIsWifi,
+						&g_app.lanAdapterName);
+				}
 			}
 			setFeedback(res->text, !res->ok, res->ok);
 			delete res;
@@ -3358,8 +3512,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 	g_app.hInst = hInst;
 	g_app.pcName = SunshineApi::getComputerNameUtf8();
 	g_app.gpu = SunshineApi::detectHardware();
-	g_app.lanIp = SunshineApi::getPrimaryLanIp(&g_app.gpu.primaryIsWifi);
 	g_app.settings = SunshineApi::loadSettings();
+	g_app.bridge->preferredLanIp = g_app.settings.preferredLanIp;
+	g_app.lanIp = SunshineApi::resolveSelectedLanIp(g_app.settings.preferredLanIp, &g_app.gpu.primaryIsWifi,
+							&g_app.lanAdapterName);
 	SunshineApi::loadCredentials(g_app.bridge->creds);
 
 	WNDCLASSEXW wc = {};

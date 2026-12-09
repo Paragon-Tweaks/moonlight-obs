@@ -21,6 +21,7 @@
 #include <obs-module.h>
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -36,6 +37,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -48,8 +50,12 @@ QString trObs(const char *key)
 	return QString::fromUtf8(obs_module_text(key));
 }
 
-bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &outPort)
+bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &outPort,
+		      bool *outExplicitPort = nullptr)
 {
+	if (outExplicitPort) {
+		*outExplicitPort = false;
+	}
 	std::string s = input;
 	while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
 		s.erase(s.begin());
@@ -57,6 +63,11 @@ bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &
 		s.pop_back();
 	if (s.empty()) {
 		return false;
+	}
+	for (unsigned char c : s) {
+		if (c < 0x20 || c == 0x7F || std::isspace(c)) {
+			return false;
+		}
 	}
 
 	outPort = 47989;
@@ -70,8 +81,14 @@ bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &
 		if (closeBracket + 1 < s.size() && s[closeBracket + 1] == ':') {
 			try {
 				int p = std::stoi(s.substr(closeBracket + 2));
-				if (p > 0 && p <= 65535)
+				if (p > 0 && p <= 65535) {
 					outPort = static_cast<uint16_t>(p);
+					if (outExplicitPort) {
+						*outExplicitPort = true;
+					}
+				} else {
+					return false;
+				}
 			} catch (...) {
 				return false;
 			}
@@ -85,8 +102,14 @@ bool parseHostAndPort(const std::string &input, std::string &outHost, uint16_t &
 		outHost = s.substr(0, firstColon);
 		try {
 			int p = std::stoi(s.substr(firstColon + 1));
-			if (p > 0 && p <= 65535)
+			if (p > 0 && p <= 65535) {
 				outPort = static_cast<uint16_t>(p);
+				if (outExplicitPort) {
+					*outExplicitPort = true;
+				}
+			} else {
+				return false;
+			}
 		} catch (...) {
 			return false;
 		}
@@ -144,8 +167,10 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 
 	auto *pairedBtns = new QHBoxLayout();
 	testBtn_ = new QPushButton(trObs("Settings.TestConnection"), pairedGroup);
+	setIpBtn_ = new QPushButton(trObs("Settings.SetStreamIp"), pairedGroup);
 	wolBtn_ = new QPushButton(trObs("Settings.WakeOnLan"), pairedGroup);
 	testBtn_->setAutoDefault(false);
+	setIpBtn_->setAutoDefault(false);
 	wolBtn_->setAutoDefault(false);
 	auto *unpairHint = new QLabel(trObs("Settings.HowToUnpair"), pairedGroup);
 	unpairHint->setCursor(Qt::WhatsThisCursor);
@@ -153,9 +178,11 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 				  "QLabel:hover { color: #e2e6ee; }");
 	unpairHint->setToolTip(trObs("Settings.HowToUnpairTooltip"));
 	connect(testBtn_, &QPushButton::clicked, this, &SettingsDialog::onTestSelectedClicked);
+	connect(setIpBtn_, &QPushButton::clicked, this, &SettingsDialog::onSetStreamIpClicked);
 	connect(wolBtn_, &QPushButton::clicked, this, &SettingsDialog::onWolSelectedClicked);
 	connect(pairedTable_, &QTableWidget::itemSelectionChanged, this, &SettingsDialog::updateButtonStates);
 	pairedBtns->addWidget(testBtn_);
+	pairedBtns->addWidget(setIpBtn_);
 	pairedBtns->addWidget(wolBtn_);
 	pairedBtns->addStretch();
 	pairedBtns->addWidget(unpairHint);
@@ -325,6 +352,7 @@ void SettingsDialog::refreshTables(bool force)
 		}
 		visiblePaired.push_back(h);
 		pairedKey += h.uuid + "|" + h.name + "|" + displayIp + ":" + std::to_string(h.httpPort) + "|" +
+			     (h.manualAddress.empty() ? "a" : (h.lockManualAddress ? "s" : "p")) + "|" +
 			     h.macAddress + "|" + (live ? (live->paired ? "1" : "2") : "0") + ";";
 	}
 
@@ -345,8 +373,16 @@ void SettingsDialog::refreshTables(bool force)
 			nameItem->setData(Qt::UserRole + 1, !live.has_value()); // true only when Offline / Waiting...
 
 			std::string displayIp = !h.manualAddress.empty() ? h.manualAddress : h.address;
-			auto *addrItem = new QTableWidgetItem(
-				QString("%1:%2").arg(QString::fromStdString(displayIp)).arg(h.httpPort));
+			QString addrText;
+			if (!h.manualAddress.empty()) {
+				addrText = trObs(h.lockManualAddress ? "Settings.AddressStrict"
+								     : "Settings.AddressPinned")
+						   .arg(QString::fromStdString(displayIp))
+						   .arg(h.httpPort);
+			} else {
+				addrText = QString("%1:%2").arg(QString::fromStdString(displayIp)).arg(h.httpPort);
+			}
+			auto *addrItem = new QTableWidgetItem(addrText);
 
 			QString statusStr = live ? (live->paired ? trObs("Settings.StatusOnlinePaired")
 								 : trObs("Settings.StatusOnlineNeedsRepair"))
@@ -434,6 +470,8 @@ void SettingsDialog::updateButtonStates()
 	bool hasPairedSel = !selectedPairedUuid().empty();
 	if (testBtn_)
 		testBtn_->setEnabled(hasPairedSel);
+	if (setIpBtn_)
+		setIpBtn_->setEnabled(hasPairedSel);
 	if (wolBtn_)
 		wolBtn_->setEnabled(hasPairedSel);
 
@@ -555,6 +593,129 @@ void SettingsDialog::onTestSelectedClicked()
 	}).detach();
 }
 
+void SettingsDialog::onSetStreamIpClicked()
+{
+	std::string uuid = selectedPairedUuid();
+	if (uuid.empty()) {
+		setStatusMessage(trObs("Settings.MsgSelectPairedFirst"), 2);
+		return;
+	}
+	auto hostOpt = PluginConfig::instance().findHostByUuid(uuid);
+	if (!hostOpt) {
+		return;
+	}
+	const PairedHost host = *hostOpt;
+	const QString hostDisplayName = QString::fromStdString(host.name.empty() ? host.address : host.name);
+	const QString autoLabel = trObs("Settings.StreamIpAuto");
+
+	QDialog dlg(this);
+	dlg.setWindowTitle(trObs("Settings.StreamIpTitle"));
+	dlg.setMinimumWidth(460);
+
+	auto *lay = new QVBoxLayout(&dlg);
+	lay->setSpacing(10);
+	lay->setContentsMargins(16, 14, 16, 14);
+
+	auto *promptLbl = new QLabel(trObs("Settings.StreamIpPrompt").arg(hostDisplayName), &dlg);
+	promptLbl->setTextFormat(Qt::PlainText);
+	promptLbl->setWordWrap(true);
+	lay->addWidget(promptLbl);
+
+	auto *combo = new QComboBox(&dlg);
+	combo->setEditable(true);
+	combo->setInsertPolicy(QComboBox::NoInsert);
+	combo->addItem(autoLabel, QString());
+
+	std::vector<std::string> knownIps;
+	auto addKnownIp = [&](const std::string &ip) {
+		if (ip.empty()) {
+			return;
+		}
+		if (std::find(knownIps.begin(), knownIps.end(), ip) == knownIps.end()) {
+			knownIps.push_back(ip);
+			combo->addItem(QString::fromStdString(ip), QString::fromStdString(ip));
+		}
+	};
+	if (!host.manualAddress.empty()) {
+		addKnownIp(host.manualAddress);
+	}
+	if (auto live = HostDiscovery::instance().findByUuid(host.uuid)) {
+		for (const auto &ip : live->addresses) {
+			addKnownIp(ip);
+		}
+		addKnownIp(live->address);
+	}
+	addKnownIp(host.address);
+
+	if (host.manualAddress.empty()) {
+		combo->setCurrentIndex(0);
+	} else {
+		int idx = combo->findData(QString::fromStdString(host.manualAddress));
+		if (idx >= 0) {
+			combo->setCurrentIndex(idx);
+		} else {
+			combo->setEditText(QString::fromStdString(host.manualAddress));
+		}
+	}
+	lay->addWidget(combo);
+
+	auto *strictChk = new QCheckBox(trObs("Settings.StreamIpStrict"), &dlg);
+	strictChk->setChecked(host.manualAddress.empty() ? true : host.lockManualAddress);
+	strictChk->setEnabled(!host.manualAddress.empty());
+	lay->addWidget(strictChk);
+
+	auto syncStrictEnabled = [strictChk, autoLabel](const QString &txt) {
+		const QString trimmed = txt.trimmed();
+		const bool isAuto = trimmed.isEmpty() || trimmed == autoLabel;
+		strictChk->setEnabled(!isAuto);
+	};
+	connect(combo, &QComboBox::currentTextChanged, &dlg, syncStrictEnabled);
+
+	auto *hintLbl = new QLabel(trObs("Settings.StreamIpHint"), &dlg);
+	hintLbl->setWordWrap(true);
+	hintLbl->setStyleSheet("color: #9aa0a6;");
+	lay->addWidget(hintLbl);
+
+	auto *btnRow = new QHBoxLayout();
+	btnRow->addStretch();
+	auto *cancelBtn = new QPushButton(trObs("Pair.Cancel"), &dlg);
+	auto *saveBtn = new QPushButton(trObs("Settings.StreamIpSave"), &dlg);
+	saveBtn->setDefault(true);
+	connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+	connect(saveBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+	btnRow->addWidget(cancelBtn);
+	btnRow->addWidget(saveBtn);
+	lay->addLayout(btnRow);
+
+	if (dlg.exec() != QDialog::Accepted) {
+		return;
+	}
+
+	const QString rawText = combo->currentText().trimmed();
+	if (rawText.isEmpty() || rawText == autoLabel) {
+		PluginConfig::instance().setHostStreamAddress(host.uuid, "", 0, false);
+		HostDiscovery::instance().triggerImmediateScan();
+		refreshTables(true);
+		setStatusMessage(trObs("Settings.MsgStreamIpAuto").arg(hostDisplayName), 1);
+		return;
+	}
+
+	std::string parsedHost;
+	uint16_t parsedPort = host.httpPort ? host.httpPort : 47989;
+	bool explicitPort = false;
+	if (!parseHostAndPort(rawText.toStdString(), parsedHost, parsedPort, &explicitPort)) {
+		setStatusMessage(trObs("Settings.MsgInvalidHost"), 2);
+		return;
+	}
+
+	PluginConfig::instance().setHostStreamAddress(host.uuid, parsedHost, explicitPort ? parsedPort : 0,
+						      strictChk->isChecked());
+	HostDiscovery::instance().triggerImmediateScan();
+	refreshTables(true);
+	setStatusMessage(trObs("Settings.MsgStreamIpSaved").arg(hostDisplayName, QString::fromStdString(parsedHost)),
+			 1);
+}
+
 void SettingsDialog::onWolSelectedClicked()
 {
 	std::string uuid = selectedPairedUuid();
@@ -582,18 +743,34 @@ void SettingsDialog::onPairedTableContextMenu(const QPoint &pos)
 		return;
 	}
 	int row = item->row();
+	pairedTable_->selectRow(row);
 	auto *nameItem = pairedTable_->item(row, 0);
-	if (!nameItem || !nameItem->data(Qt::UserRole + 1).toBool()) {
-		return; // Only offer Forget on permanently offline / retired PCs; online unpairing lives on the Gaming PC
+	if (!nameItem) {
+		return;
 	}
 	std::string uuid = nameItem->data(Qt::UserRole).toString().toStdString();
 	if (uuid.empty()) {
 		return;
 	}
+	const bool isOffline = nameItem->data(Qt::UserRole + 1).toBool();
 
 	QMenu menu(this);
-	QAction *forgetAct = menu.addAction(trObs("Settings.ForgetOfflineAction"));
-	if (menu.exec(pairedTable_->viewport()->mapToGlobal(pos)) != forgetAct) {
+	QAction *setIpAct = menu.addAction(trObs("Settings.SetStreamIp"));
+	QAction *forgetAct = nullptr;
+	if (isOffline) {
+		// Only offer Forget on permanently offline / retired PCs; online unpairing lives on the Gaming PC
+		menu.addSeparator();
+		forgetAct = menu.addAction(trObs("Settings.ForgetOfflineAction"));
+	}
+	QAction *chosen = menu.exec(pairedTable_->viewport()->mapToGlobal(pos));
+	if (!chosen) {
+		return;
+	}
+	if (chosen == setIpAct) {
+		onSetStreamIpClicked();
+		return;
+	}
+	if (chosen != forgetAct) {
 		return;
 	}
 

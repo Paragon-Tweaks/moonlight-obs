@@ -11,9 +11,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace moonlight_obs {
@@ -21,8 +23,9 @@ namespace moonlight_obs {
 struct PairedHost {
 	std::string uuid;
 	std::string name;
-	std::string address;        // Last known active IP/hostname
-	std::string manualAddress;  // Optional user-entered IP/hostname (preferred if set)
+	std::string address;          // Last known active IP/hostname
+	std::string manualAddress;    // Optional user-entered IP/hostname (preferred if set)
+	bool lockManualAddress = false; // If true and manualAddress is set, never fall back to other NIC IPs
 	uint16_t httpPort = 47989;
 	uint16_t httpsPort = 47984;
 	std::string macAddress;     // "AA:BB:CC:DD:EE:FF" for WoL
@@ -73,6 +76,15 @@ public:
 				   const std::string &appVersion, const std::string &gfeVersion,
 				   bool isNvidiaServerSoftware, int serverCodecModeSupport);
 
+	// Set or clear a paired host's preferred/pinned stream IP (empty manualAddress = Auto LAN discovery).
+	// If httpPort is non-zero, updates httpPort too. Notifies active SessionSupervisors immediately.
+	bool setHostStreamAddress(const std::string &uuid, const std::string &manualAddress, uint16_t httpPort,
+				  bool lockManualAddress);
+
+	using HostChangedCallback = std::function<void(const std::string &uuid)>;
+	uint64_t addHostChangedListener(HostChangedCallback cb);
+	void removeHostChangedListener(uint64_t id);
+
 private:
 	PluginConfig() = default;
 	bool saveLocked() const;
@@ -87,6 +99,8 @@ private:
 	bool autoCheckUpdates_ = true;
 	std::string dismissedUpdateVersion_;
 	std::vector<PairedHost> hosts_;
+	uint64_t nextHostListenerId_ = 1;
+	std::unordered_map<uint64_t, HostChangedCallback> hostListeners_;
 };
 
 } // namespace moonlight_obs

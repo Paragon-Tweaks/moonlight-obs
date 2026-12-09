@@ -1424,11 +1424,8 @@ bool SunshineApi::startOrRestartService(bool restartIfRunning, std::string &outE
 	return true;
 }
 
-std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
+std::vector<NetworkInterfaceInfo> SunshineApi::listLanInterfaces()
 {
-	if (outIsWifi)
-		*outIsWifi = false;
-
 	ULONG bufSize = 32768;
 	std::vector<uint8_t> buf(bufSize);
 	ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS;
@@ -1440,12 +1437,11 @@ std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
 					   reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bufSize);
 	}
 	if (ret != NO_ERROR) {
-		return "127.0.0.1";
+		return {};
 	}
 
-	int bestScore = -1;
-	std::string bestIp;
-	bool bestWifi = false;
+	std::map<std::string, NetworkInterfaceInfo> physicalByIp;
+	std::map<std::string, NetworkInterfaceInfo> virtualByIp;
 
 	for (auto *ad = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); ad; ad = ad->Next) {
 		if (ad->OperStatus != IfOperStatusUp)
@@ -1453,9 +1449,9 @@ std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
 		if (ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK || ad->IfType == IF_TYPE_TUNNEL)
 			continue;
 
-		std::string desc = toLowerCopy(wideToUtf8(ad->Description ? ad->Description : L""));
-		std::string friendly = toLowerCopy(wideToUtf8(ad->FriendlyName ? ad->FriendlyName : L""));
-		std::string combined = desc + " " + friendly;
+		std::string descOrig = wideToUtf8(ad->Description ? ad->Description : L"");
+		std::string friendlyOrig = wideToUtf8(ad->FriendlyName ? ad->FriendlyName : L"");
+		std::string combined = toLowerCopy(descOrig) + " " + toLowerCopy(friendlyOrig);
 
 		bool isVirtual =
 			(ad->PhysicalAddressLength == 6 && ad->PhysicalAddress[0] == 0x0A &&
@@ -1473,22 +1469,12 @@ std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
 			combined.find("tap-") != std::string::npos ||
 			combined.find("hamachi") != std::string::npos ||
 			combined.find("radmin") != std::string::npos ||
-			combined.find("bluetooth") != std::string::npos;
+			combined.find("bluetooth") != std::string::npos ||
+			combined.find("npcap") != std::string::npos;
 
 		bool hasGateway = (ad->FirstGatewayAddress != nullptr);
 		bool isWifi = (ad->IfType == IF_TYPE_IEEE80211);
-		int score = 10;
-		if (!isVirtual) {
-			if (ad->IfType == IF_TYPE_ETHERNET_CSMACD) {
-				score = hasGateway ? 100 : 75;
-			} else if (isWifi) {
-				score = hasGateway ? 85 : 60;
-			} else {
-				score = hasGateway ? 50 : 30;
-			}
-		} else {
-			score = 5;
-		}
+		bool isEthernet = (ad->IfType == IF_TYPE_ETHERNET_CSMACD);
 
 		for (auto *ua = ad->FirstUnicastAddress; ua; ua = ua->Next) {
 			if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET)
@@ -1498,19 +1484,114 @@ std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
 			if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf)))
 				continue;
 			std::string ip(ipBuf);
-			if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0)
+			if (ip.rfind("127.", 0) == 0 || ip == "0.0.0.0")
 				continue;
-			if (score > bestScore) {
-				bestScore = score;
-				bestIp = ip;
-				bestWifi = isWifi;
+
+			bool isLinkLocal = (ip.rfind("169.254.", 0) == 0);
+			if (isVirtual && isLinkLocal)
+				continue;
+
+			uint32_t v = ntohl(sin->sin_addr.s_addr);
+			uint8_t b0 = static_cast<uint8_t>(v >> 24);
+			uint8_t b1 = static_cast<uint8_t>((v >> 16) & 0xFF);
+			bool isPrivate = (b0 == 192 && b1 == 168) || (b0 == 10) || (b0 == 172 && b1 >= 16 && b1 <= 31);
+
+			int score = 10;
+			if (!isVirtual) {
+				if (!isLinkLocal) {
+					if (isEthernet) {
+						score = hasGateway ? 100 : 80;
+					} else if (isWifi) {
+						score = hasGateway ? 85 : 65;
+					} else {
+						score = hasGateway ? 50 : 35;
+					}
+					if (!isPrivate) {
+						score = std::max(10, score - 15);
+					}
+				} else {
+					score = isEthernet ? 45 : (isWifi ? 25 : 15);
+				}
+			} else {
+				score = 5;
+			}
+
+			NetworkInterfaceInfo info;
+			info.ip = ip;
+			info.name = !friendlyOrig.empty() ? friendlyOrig : descOrig;
+			info.description = descOrig;
+			info.isWifi = isWifi;
+			info.hasGateway = hasGateway;
+			info.isLinkLocal = isLinkLocal;
+			info.isVirtual = isVirtual;
+			info.score = score;
+
+			auto &bucket = isVirtual ? virtualByIp : physicalByIp;
+			auto it = bucket.find(ip);
+			if (it == bucket.end() || info.score > it->second.score) {
+				bucket[ip] = std::move(info);
 			}
 		}
 	}
 
+	const auto &chosen = !physicalByIp.empty() ? physicalByIp : virtualByIp;
+	std::vector<NetworkInterfaceInfo> result;
+	result.reserve(chosen.size());
+	for (const auto &kv : chosen) {
+		result.push_back(kv.second);
+	}
+	std::sort(result.begin(), result.end(), [](const NetworkInterfaceInfo &a, const NetworkInterfaceInfo &b) {
+		if (a.score != b.score)
+			return a.score > b.score;
+		if (a.hasGateway != b.hasGateway)
+			return a.hasGateway && !b.hasGateway;
+		return a.ip < b.ip;
+	});
+	return result;
+}
+
+std::string SunshineApi::selectLanIpFromInterfaces(const std::vector<NetworkInterfaceInfo> &ifaces,
+						   const std::string &preferredIp, bool *outIsWifi,
+						   std::string *outAdapterName)
+{
 	if (outIsWifi)
-		*outIsWifi = bestWifi;
-	return bestIp.empty() ? "127.0.0.1" : bestIp;
+		*outIsWifi = false;
+	if (outAdapterName)
+		outAdapterName->clear();
+	if (ifaces.empty())
+		return {};
+
+	if (!preferredIp.empty()) {
+		for (const auto &nic : ifaces) {
+			if (nic.ip == preferredIp) {
+				if (outIsWifi)
+					*outIsWifi = nic.isWifi;
+				if (outAdapterName)
+					*outAdapterName = nic.name;
+				return nic.ip;
+			}
+		}
+	}
+
+	const auto &primary = ifaces.front();
+	if (outIsWifi)
+		*outIsWifi = primary.isWifi;
+	if (outAdapterName)
+		*outAdapterName = primary.name;
+	return primary.ip;
+}
+
+std::string SunshineApi::resolveSelectedLanIp(const std::string &preferredIp, bool *outIsWifi,
+					      std::string *outAdapterName)
+{
+	auto ifaces = listLanInterfaces();
+	std::string ip = selectLanIpFromInterfaces(ifaces, preferredIp, outIsWifi, outAdapterName);
+	return ip.empty() ? "127.0.0.1" : ip;
+}
+
+std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
+{
+	return resolveSelectedLanIp("", outIsWifi, nullptr);
 }
 
 std::string SunshineApi::getComputerNameUtf8()
@@ -1589,6 +1670,7 @@ std::string SunshineApi::serializeSettingsJson(const SenderSettings &settings, b
 	j["lastOptimizedConfigRevision"] = settings.lastOptimizedConfigRevision;
 	j["checkUpdatesOnStartup"] = machineDefaultsScope ? true : settings.checkUpdatesOnStartup;
 	j["dismissedUpdateVersion"] = machineDefaultsScope ? std::string() : settings.dismissedUpdateVersion;
+	j["preferredLanIp"] = machineDefaultsScope ? std::string() : settings.preferredLanIp;
 	return j.dump(2);
 }
 
@@ -1620,6 +1702,19 @@ bool SunshineApi::parseSettingsJson(const std::string &text, SenderSettings &out
 		}
 		if (j.contains("dismissedUpdateVersion") && j["dismissedUpdateVersion"].is_string()) {
 			st.dismissedUpdateVersion = j["dismissedUpdateVersion"].get<std::string>();
+		}
+		if (j.contains("preferredLanIp") && j["preferredLanIp"].is_string()) {
+			std::string ip = j["preferredLanIp"].get<std::string>();
+			while (!ip.empty() && std::isspace(static_cast<unsigned char>(ip.front())))
+				ip.erase(ip.begin());
+			while (!ip.empty() && std::isspace(static_cast<unsigned char>(ip.back())))
+				ip.pop_back();
+			bool validChars = ip.size() <= 64 && std::all_of(ip.begin(), ip.end(), [](unsigned char c) {
+						  return c > 0x20 && c < 0x7F;
+					  });
+			if (validChars) {
+				st.preferredLanIp = std::move(ip);
+			}
 		}
 		outSettings = std::move(st);
 		return true;
@@ -1788,11 +1883,12 @@ bool SunshineApi::needsOptimization(const SenderSettings &settings, const GpuInf
 
 bool SunshineApi::shouldReoptimizeAfterAdvancedSave(const std::string &oldPreset, const std::string &newPreset,
 						    bool oldStartupUpdates, bool newStartupUpdates,
-						    const SenderSettings &settings, const GpuInfo &gpu)
+						    const SenderSettings &settings, const GpuInfo &gpu,
+						    bool nonEncoderSettingChanged)
 {
 	bool presetChanged = (newPreset != oldPreset);
-	bool updToggleChanged = (newStartupUpdates != oldStartupUpdates);
-	return presetChanged || (!updToggleChanged && needsOptimization(settings, gpu));
+	bool otherChanged = (newStartupUpdates != oldStartupUpdates) || nonEncoderSettingChanged;
+	return presetChanged || (!otherChanged && needsOptimization(settings, gpu));
 }
 
 bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu,

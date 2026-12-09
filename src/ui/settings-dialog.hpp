@@ -37,6 +37,7 @@ private:
 	void onPairManualClicked();
 	void onPairDiscoveredClicked();
 	void onTestSelectedClicked();
+	void onSetStreamIpClicked();
 	void onWolSelectedClicked();
 	void onPairedTableContextMenu(const QPoint &pos);
 	void onScanNowClicked();
@@ -50,6 +51,7 @@ private:
 	QTableWidget *pairedTable_ = nullptr;
 	QTableWidget *discoveredTable_ = nullptr;
 	QPushButton *testBtn_ = nullptr;
+	QPushButton *setIpBtn_ = nullptr;
 	QPushButton *wolBtn_ = nullptr;
 	QPushButton *pairDiscBtn_ = nullptr;
 	QPushButton *checkUpdatesBtn_ = nullptr;

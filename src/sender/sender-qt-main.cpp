@@ -375,8 +375,9 @@ private:
 
 class AdvancedEncoderDialog : public QDialog {
 public:
-	AdvancedEncoderDialog(const GpuInfo &gpu, const std::string &currentPreset, bool checkUpdatesOnStartup,
-			      QWidget *parent = nullptr)
+	AdvancedEncoderDialog(const GpuInfo &gpu, const std::string &currentPreset,
+			      const std::vector<NetworkInterfaceInfo> &nics, const std::string &currentPreferredIp,
+			      bool checkUpdatesOnStartup, QWidget *parent = nullptr)
 		: QDialog(parent), options_(SunshineApi::availablePresetsForGpu(gpu))
 	{
 		setWindowTitle(qTr(StrId::AdvTitle));
@@ -427,6 +428,33 @@ public:
 		updateDetail(selectedIdx);
 		connect(combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, updateDetail);
 
+		auto *nicLbl = new QLabel(qTr(StrId::AdvNicLabel), this);
+		nicLbl->setObjectName("section");
+		root->addWidget(nicLbl);
+
+		nicCombo_ = new QComboBox(this);
+		nicCombo_->addItem(qTr(StrId::AdvNicAuto), QString());
+		int selectedNicIdx = 0;
+		for (const auto &nic : nics) {
+			std::string display = nic.name.empty() ? nic.ip : (nic.ip + " - " + nic.name);
+			nicCombo_->addItem(QString::fromUtf8(display.c_str()), QString::fromUtf8(nic.ip.c_str()));
+			if (!currentPreferredIp.empty() && nic.ip == currentPreferredIp) {
+				selectedNicIdx = nicCombo_->count() - 1;
+			}
+		}
+		if (!currentPreferredIp.empty() && selectedNicIdx == 0) {
+			QString saved = QString::fromUtf8(currentPreferredIp.c_str());
+			nicCombo_->addItem(saved, saved);
+			selectedNicIdx = nicCombo_->count() - 1;
+		}
+		nicCombo_->setCurrentIndex(selectedNicIdx);
+		root->addWidget(nicCombo_);
+
+		auto *nicHint = new QLabel(qTr(StrId::AdvNicHint), this);
+		nicHint->setObjectName("muted");
+		nicHint->setWordWrap(true);
+		root->addWidget(nicHint);
+
 		auto *noteCard = new QFrame(this);
 		noteCard->setObjectName("noteCard");
 		auto *noteLay = new QVBoxLayout(noteCard);
@@ -472,18 +500,25 @@ public:
 		return "auto";
 	}
 
+	std::string selectedPreferredLanIp() const
+	{
+		return nicCombo_ ? nicCombo_->currentData().toString().toStdString() : std::string();
+	}
+
 	bool checkUpdatesOnStartup() const { return chkStartupUpdates_ ? chkStartupUpdates_->isChecked() : true; }
 
 private:
 	std::vector<EncoderPresetOption> options_;
 	QComboBox *combo_ = nullptr;
 	QLabel *detailLbl_ = nullptr;
+	QComboBox *nicCombo_ = nullptr;
 	DarkCheckBox *chkStartupUpdates_ = nullptr;
 };
 
 struct SharedState {
 	std::mutex mutex;
 	SunshineCredentials creds;
+	std::string preferredLanIp;
 	std::atomic<bool> alive{true};
 	std::atomic<bool> windowVisible{true};
 };
@@ -497,8 +532,10 @@ public:
 
 		pcName_ = SunshineApi::getComputerNameUtf8();
 		gpu_ = SunshineApi::detectHardware();
-		lanIp_ = SunshineApi::getPrimaryLanIp(&gpu_.primaryIsWifi);
 		settings_ = SunshineApi::loadSettings();
+		shared_->preferredLanIp = settings_.preferredLanIp;
+		lanIp_ = SunshineApi::resolveSelectedLanIp(settings_.preferredLanIp, &gpu_.primaryIsWifi,
+							   &lanAdapterName_);
 		SunshineApi::loadCredentials(shared_->creds);
 
 		buildUi();
@@ -970,9 +1007,11 @@ private:
 			SunshineCredentials lastRejectedDiskCreds;
 			while (!stopPolling_.load()) {
 				SunshineCredentials credsCopy;
+				std::string preferredIpCopy;
 				{
 					std::lock_guard<std::mutex> lk(shared->mutex);
 					credsCopy = shared->creds;
+					preferredIpCopy = shared->preferredLanIp;
 				}
 				auto svc = SunshineApi::queryServiceState();
 				ApiPollResult poll;
@@ -1002,14 +1041,17 @@ private:
 				}
 
 				bool isWifi = false;
-				std::string ip = SunshineApi::getPrimaryLanIp(&isWifi);
+				std::string adapterName;
+				std::string ip =
+					SunshineApi::resolveSelectedLanIp(preferredIpCopy, &isWifi, &adapterName);
 				bool pending = !poll.pendingPairings.empty();
 				bool authReq = poll.authRequired;
 
 				if (!stopPolling_.load() && shared->alive.load(std::memory_order_acquire)) {
-					postToGui([this, svc, poll = std::move(poll), ip = std::move(ip),
-						   isWifi]() mutable {
-						onPollResult(svc, std::move(poll), std::move(ip), isWifi);
+					postToGui([this, svc, poll = std::move(poll), ip = std::move(ip), isWifi,
+						   adapterName = std::move(adapterName)]() mutable {
+						onPollResult(svc, std::move(poll), std::move(ip), isWifi,
+							     std::move(adapterName));
 					});
 				}
 
@@ -1046,6 +1088,12 @@ private:
 				busyAction_ = false;
 				if (ok) {
 					settings_ = SunshineApi::loadSettings();
+					{
+						std::lock_guard<std::mutex> lk(shared_->mutex);
+						shared_->preferredLanIp = settings_.preferredLanIp;
+					}
+					lanIp_ = SunshineApi::resolveSelectedLanIp(
+						settings_.preferredLanIp, &gpu_.primaryIsWifi, &lanAdapterName_);
 				}
 				setFeedback(ok ? qTr(StrId::SvcReady) : QString::fromUtf8(log.c_str()), !ok, ok);
 				applyVisualState();
@@ -1054,12 +1102,14 @@ private:
 		});
 	}
 
-	void onPollResult(SunshineServiceState svc, ApiPollResult poll, std::string ip, bool isWifi)
+	void onPollResult(SunshineServiceState svc, ApiPollResult poll, std::string ip, bool isWifi,
+			  std::string adapterName)
 	{
 		hasPolled_ = true;
 		svcState_ = svc;
 		lastPoll_ = std::move(poll);
 		lanIp_ = std::move(ip);
+		lanAdapterName_ = std::move(adapterName);
 		gpu_.primaryIsWifi = isWifi;
 
 		// If Sunshine is running unclaimed (HTTP 307 -> /welcome), claim it over pinned loopback HTTPS
@@ -1165,9 +1215,14 @@ private:
 		btnRestartSvc_->setText(qTrBtn(svcState_ == SunshineServiceState::Running ? StrId::BtnRestartSunshine
 											  : StrId::BtnStartSunshine));
 
+		const std::string &ipTag =
+			(!settings_.preferredLanIp.empty() && lanIp_ == settings_.preferredLanIp &&
+			 !lanAdapterName_.empty())
+				? lanAdapterName_
+				: pcName_;
 		QString ipLine = qTr(StrId::LanIpPrefix) + "  " +
 				 (lanIp_.empty() ? qTr(StrId::Detecting) : QString::fromUtf8(lanIp_.c_str())) + "  (" +
-				 QString::fromUtf8(pcName_.c_str()) + ")";
+				 QString::fromUtf8(ipTag.c_str()) + ")";
 		if (gpu_.primaryIsWifi) {
 			ipLine += "  " + qTr(StrId::WifiHint);
 			ipLabel_->setStyleSheet("color: #eb9e34;");
@@ -1310,19 +1365,32 @@ private:
 	void onAdvancedClicked()
 	{
 		modalOpen_ = true;
-		AdvancedEncoderDialog dlg(gpu_, settings_.encoderPreset, settings_.checkUpdatesOnStartup, this);
+		auto nics = SunshineApi::listLanInterfaces();
+		AdvancedEncoderDialog dlg(gpu_, settings_.encoderPreset, nics, settings_.preferredLanIp,
+					  settings_.checkUpdatesOnStartup, this);
 		int res = dlg.exec();
 		modalOpen_ = false;
 		if (res == QDialog::Accepted) {
 			std::string oldPreset = settings_.encoderPreset;
 			std::string newPreset = dlg.selectedPresetId();
+			std::string oldPreferredIp = settings_.preferredLanIp;
+			std::string newPreferredIp = dlg.selectedPreferredLanIp();
 			bool oldStartupUpdates = settings_.checkUpdatesOnStartup;
 			bool newStartupUpdates = dlg.checkUpdatesOnStartup();
 			settings_.encoderPreset = newPreset;
+			settings_.preferredLanIp = newPreferredIp;
 			settings_.checkUpdatesOnStartup = newStartupUpdates;
+			{
+				std::lock_guard<std::mutex> lk(shared_->mutex);
+				shared_->preferredLanIp = newPreferredIp;
+			}
 			SunshineApi::saveSettings(settings_);
+			lanIp_ = SunshineApi::resolveSelectedLanIp(settings_.preferredLanIp, &gpu_.primaryIsWifi,
+								   &lanAdapterName_);
+			applyVisualState();
 			if (SunshineApi::shouldReoptimizeAfterAdvancedSave(oldPreset, newPreset, oldStartupUpdates,
-									   newStartupUpdates, settings_, gpu_)) {
+									   newStartupUpdates, settings_, gpu_,
+									   oldPreferredIp != newPreferredIp)) {
 				runOptimizeAsync(settings_.encoderPreset,
 						 moonlight_sender::tr(StrId::MsgApplyingEncoder));
 			} else {
@@ -1535,6 +1603,12 @@ private:
 					editUser_->clear();
 					editPass_->clear();
 					settings_ = SunshineApi::loadSettings();
+					{
+						std::lock_guard<std::mutex> lk(shared_->mutex);
+						shared_->preferredLanIp = settings_.preferredLanIp;
+					}
+					lanIp_ = SunshineApi::resolveSelectedLanIp(
+						settings_.preferredLanIp, &gpu_.primaryIsWifi, &lanAdapterName_);
 				}
 				setFeedback(ok ? qTr(StrId::MsgResetDone)
 					       : (log.empty() ? qTr(StrId::MsgResetFailed)
@@ -1655,6 +1729,7 @@ private:
 	std::shared_ptr<SharedState> shared_ = std::make_shared<SharedState>();
 	std::string pcName_;
 	std::string lanIp_;
+	std::string lanAdapterName_;
 	GpuInfo gpu_;
 	SenderSettings settings_;
 	SunshineServiceState svcState_ = SunshineServiceState::Unknown;

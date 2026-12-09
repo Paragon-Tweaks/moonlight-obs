@@ -27,6 +27,7 @@ struct DiscoveredHost {
 	std::string uuid;
 	std::string name;
 	std::string address;
+	std::vector<std::string> addresses; // All reachable LAN IPs observed for this host (multi-NIC support)
 	uint16_t httpPort = 47989;
 	uint16_t httpsPort = 47984;
 	std::string macAddress;

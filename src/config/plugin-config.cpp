@@ -43,6 +43,7 @@ json hostToJson(const PairedHost &h)
 		{"name", h.name},
 		{"address", h.address},
 		{"manualAddress", h.manualAddress},
+		{"lockManualAddress", h.lockManualAddress},
 		{"httpPort", h.httpPort},
 		{"httpsPort", h.httpsPort},
 		{"macAddress", h.macAddress},
@@ -61,6 +62,7 @@ PairedHost hostFromJson(const json &j)
 	h.name = j.value("name", "");
 	h.address = j.value("address", "");
 	h.manualAddress = j.value("manualAddress", "");
+	h.lockManualAddress = j.value("lockManualAddress", false);
 	h.httpPort = j.value("httpPort", static_cast<uint16_t>(47989));
 	h.httpsPort = j.value("httpsPort", static_cast<uint16_t>(47984));
 	h.macAddress = j.value("macAddress", "");
@@ -457,6 +459,56 @@ void PluginConfig::updateHostNetworkInfo(const std::string &uuid, const std::str
 			return;
 		}
 	}
+}
+
+bool PluginConfig::setHostStreamAddress(const std::string &uuid, const std::string &manualAddress, uint16_t httpPort,
+					bool lockManualAddress)
+{
+	std::vector<HostChangedCallback> listeners;
+	bool found = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (auto &h : hosts_) {
+			if (h.uuid == uuid) {
+				h.manualAddress = manualAddress;
+				h.lockManualAddress = !manualAddress.empty() && lockManualAddress;
+				if (httpPort != 0) {
+					h.httpPort = httpPort;
+				}
+				saveLocked();
+				found = true;
+				break;
+			}
+		}
+		if (found) {
+			listeners.reserve(hostListeners_.size());
+			for (const auto &kv : hostListeners_) {
+				listeners.push_back(kv.second);
+			}
+		}
+	}
+	if (found) {
+		for (const auto &cb : listeners) {
+			if (cb) {
+				cb(uuid);
+			}
+		}
+	}
+	return found;
+}
+
+uint64_t PluginConfig::addHostChangedListener(HostChangedCallback cb)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	uint64_t id = nextHostListenerId_++;
+	hostListeners_[id] = std::move(cb);
+	return id;
+}
+
+void PluginConfig::removeHostChangedListener(uint64_t id)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	hostListeners_.erase(id);
 }
 
 } // namespace moonlight_obs

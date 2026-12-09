@@ -90,6 +90,7 @@ private:
 	StatusSnapshot status_;
 
 	uint64_t discoveryListenerId_ = 0;
+	uint64_t hostConfigListenerId_ = 0;
 };
 
 } // namespace moonlight_obs

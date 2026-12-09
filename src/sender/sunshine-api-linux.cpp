@@ -1409,19 +1409,34 @@ bool SunshineApi::startOrRestartService(bool restartIfRunning, std::string &outE
 	return true;
 }
 
-std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
+std::vector<NetworkInterfaceInfo> SunshineApi::listLanInterfaces()
 {
-	if (outIsWifi) {
-		*outIsWifi = false;
-	}
 	struct ifaddrs *ifap = nullptr;
 	if (getifaddrs(&ifap) != 0 || !ifap) {
 		return {};
 	}
 
-	std::string bestIp;
-	bool bestWifi = false;
-	int bestScore = -1;
+	std::set<std::string> gatewayIfaces;
+	{
+		std::ifstream routeIn("/proc/net/route");
+		std::string line;
+		std::getline(routeIn, line); // Skip header
+		while (std::getline(routeIn, line)) {
+			std::istringstream iss(line);
+			std::string iface, destHex, gwHex, flagsHex;
+			if (!(iss >> iface >> destHex >> gwHex >> flagsHex)) {
+				continue;
+			}
+			unsigned long dest = std::strtoul(destHex.c_str(), nullptr, 16);
+			unsigned long flags = std::strtoul(flagsHex.c_str(), nullptr, 16);
+			if (dest == 0 && (flags & 0x0003UL) == 0x0003UL) {
+				gatewayIfaces.insert(iface);
+			}
+		}
+	}
+
+	std::map<std::string, NetworkInterfaceInfo> physicalByIp;
+	std::map<std::string, NetworkInterfaceInfo> virtualByIp;
 
 	for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
 		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET || !ifa->ifa_name) {
@@ -1430,12 +1445,15 @@ std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
 		if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) {
 			continue;
 		}
-		std::string ifName = toLowerCopy(ifa->ifa_name);
-		if (ifName.rfind("docker", 0) == 0 || ifName.rfind("veth", 0) == 0 || ifName.rfind("br-", 0) == 0 ||
-		    ifName.rfind("virbr", 0) == 0 || ifName.rfind("tun", 0) == 0 || ifName.rfind("tap", 0) == 0 ||
-		    ifName.rfind("wg", 0) == 0 || ifName.rfind("tailscale", 0) == 0 || ifName.rfind("zt", 0) == 0) {
-			continue;
-		}
+
+		std::string origName(ifa->ifa_name);
+		std::string ifName = toLowerCopy(origName);
+		bool isVirtual =
+			ifName.rfind("docker", 0) == 0 || ifName.rfind("veth", 0) == 0 || ifName.rfind("br-", 0) == 0 ||
+			ifName.rfind("virbr", 0) == 0 || ifName.rfind("tun", 0) == 0 || ifName.rfind("tap", 0) == 0 ||
+			ifName.rfind("wg", 0) == 0 || ifName.rfind("tailscale", 0) == 0 || ifName.rfind("zt", 0) == 0 ||
+			ifName.rfind("podman", 0) == 0 || ifName.rfind("cni", 0) == 0 ||
+			ifName.rfind("flannel", 0) == 0 || ifName.rfind("dummy", 0) == 0;
 
 		char ipBuf[INET_ADDRSTRLEN] = {};
 		const auto *sin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_addr);
@@ -1446,29 +1464,113 @@ std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
 		uint32_t v = ntohl(sin->sin_addr.s_addr);
 		uint8_t b0 = static_cast<uint8_t>(v >> 24);
 		uint8_t b1 = static_cast<uint8_t>((v >> 16) & 0xFF);
+		if (b0 == 127 || b0 == 0 || b0 >= 224) {
+			continue;
+		}
 
 		bool isPrivate = (b0 == 192 && b1 == 168) || (b0 == 10) || (b0 == 172 && b1 >= 16 && b1 <= 31);
 		bool isLinkLocal = (b0 == 169 && b1 == 254);
-		if (!isPrivate && !isLinkLocal) {
+		if (isVirtual && isLinkLocal) {
 			continue;
 		}
 
 		std::error_code ec;
-		bool isWifi = fs::exists(fs::path("/sys/class/net") / ifa->ifa_name / "wireless", ec) ||
+		bool isWifi = fs::exists(fs::path("/sys/class/net") / origName / "wireless", ec) ||
 			      ifName.rfind("wl", 0) == 0;
-		int score = (isPrivate ? 100 : 10) + (isWifi ? 0 : 20);
-		if (score > bestScore) {
-			bestScore = score;
-			bestIp = ip;
-			bestWifi = isWifi;
+		bool hasGateway = gatewayIfaces.count(origName) > 0;
+
+		int score = 10;
+		if (!isVirtual) {
+			if (!isLinkLocal) {
+				score = isWifi ? (hasGateway ? 85 : 65) : (hasGateway ? 100 : 80);
+				if (!isPrivate) {
+					score = std::max(10, score - 15);
+				}
+			} else {
+				score = isWifi ? 25 : 45;
+			}
+		} else {
+			score = 5;
+		}
+
+		NetworkInterfaceInfo info;
+		info.ip = ip;
+		info.name = origName;
+		info.isWifi = isWifi;
+		info.hasGateway = hasGateway;
+		info.isLinkLocal = isLinkLocal;
+		info.isVirtual = isVirtual;
+		info.score = score;
+
+		auto &bucket = isVirtual ? virtualByIp : physicalByIp;
+		auto it = bucket.find(ip);
+		if (it == bucket.end() || info.score > it->second.score) {
+			bucket[ip] = std::move(info);
 		}
 	}
 
 	freeifaddrs(ifap);
-	if (outIsWifi) {
-		*outIsWifi = bestWifi;
+
+	const auto &chosen = !physicalByIp.empty() ? physicalByIp : virtualByIp;
+	std::vector<NetworkInterfaceInfo> result;
+	result.reserve(chosen.size());
+	for (const auto &kv : chosen) {
+		result.push_back(kv.second);
 	}
-	return bestIp;
+	std::sort(result.begin(), result.end(), [](const NetworkInterfaceInfo &a, const NetworkInterfaceInfo &b) {
+		if (a.score != b.score)
+			return a.score > b.score;
+		if (a.hasGateway != b.hasGateway)
+			return a.hasGateway && !b.hasGateway;
+		return a.ip < b.ip;
+	});
+	return result;
+}
+
+std::string SunshineApi::selectLanIpFromInterfaces(const std::vector<NetworkInterfaceInfo> &ifaces,
+						   const std::string &preferredIp, bool *outIsWifi,
+						   std::string *outAdapterName)
+{
+	if (outIsWifi) {
+		*outIsWifi = false;
+	}
+	if (outAdapterName) {
+		outAdapterName->clear();
+	}
+	if (ifaces.empty()) {
+		return {};
+	}
+
+	if (!preferredIp.empty()) {
+		for (const auto &nic : ifaces) {
+			if (nic.ip == preferredIp) {
+				if (outIsWifi)
+					*outIsWifi = nic.isWifi;
+				if (outAdapterName)
+					*outAdapterName = nic.name;
+				return nic.ip;
+			}
+		}
+	}
+
+	const auto &primary = ifaces.front();
+	if (outIsWifi)
+		*outIsWifi = primary.isWifi;
+	if (outAdapterName)
+		*outAdapterName = primary.name;
+	return primary.ip;
+}
+
+std::string SunshineApi::resolveSelectedLanIp(const std::string &preferredIp, bool *outIsWifi,
+					      std::string *outAdapterName)
+{
+	auto ifaces = listLanInterfaces();
+	return selectLanIpFromInterfaces(ifaces, preferredIp, outIsWifi, outAdapterName);
+}
+
+std::string SunshineApi::getPrimaryLanIp(bool *outIsWifi)
+{
+	return resolveSelectedLanIp("", outIsWifi, nullptr);
 }
 
 std::string SunshineApi::getComputerNameUtf8()
@@ -1509,6 +1611,7 @@ std::string SunshineApi::serializeSettingsJson(const SenderSettings &settings, b
 		{"lastOptimizedConfigRevision", settings.lastOptimizedConfigRevision},
 		{"checkUpdatesOnStartup", machineDefaultsScope ? true : settings.checkUpdatesOnStartup},
 		{"dismissedUpdateVersion", machineDefaultsScope ? std::string() : settings.dismissedUpdateVersion},
+		{"preferredLanIp", machineDefaultsScope ? std::string() : settings.preferredLanIp},
 	};
 	return j.dump(2);
 }
@@ -1535,6 +1638,15 @@ bool SunshineApi::parseSettingsJson(const std::string &text, SenderSettings &out
 			s.checkUpdatesOnStartup = j["checkUpdatesOnStartup"].get<bool>();
 		if (j.contains("dismissedUpdateVersion") && j["dismissedUpdateVersion"].is_string())
 			s.dismissedUpdateVersion = j["dismissedUpdateVersion"].get<std::string>();
+		if (j.contains("preferredLanIp") && j["preferredLanIp"].is_string()) {
+			std::string ip = trimCopy(j["preferredLanIp"].get<std::string>());
+			bool validChars = ip.size() <= 64 && std::all_of(ip.begin(), ip.end(), [](unsigned char c) {
+						  return c > 0x20 && c < 0x7F;
+					  });
+			if (validChars) {
+				s.preferredLanIp = std::move(ip);
+			}
+		}
 		outSettings = std::move(s);
 		return true;
 	} catch (...) {
@@ -1632,11 +1744,12 @@ bool SunshineApi::needsOptimization(const SenderSettings &settings, const GpuInf
 
 bool SunshineApi::shouldReoptimizeAfterAdvancedSave(const std::string &oldPreset, const std::string &newPreset,
 						    bool oldStartupUpdates, bool newStartupUpdates,
-						    const SenderSettings &settings, const GpuInfo &gpu)
+						    const SenderSettings &settings, const GpuInfo &gpu,
+						    bool nonEncoderSettingChanged)
 {
 	bool presetChanged = (newPreset != oldPreset);
-	bool updToggleChanged = (newStartupUpdates != oldStartupUpdates);
-	return presetChanged || (!updToggleChanged && needsOptimization(settings, gpu));
+	bool otherChanged = (newStartupUpdates != oldStartupUpdates) || nonEncoderSettingChanged;
+	return presetChanged || (!otherChanged && needsOptimization(settings, gpu));
 }
 
 bool SunshineApi::applyOptimalSettings(const SunshineCredentials &creds, const GpuInfo &gpu,
