@@ -646,7 +646,7 @@ struct PersistentWinHttpSession {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		if (!handle) {
-			handle = WinHttpOpen(L"MoonlightOBS-Sender/0.3.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+			handle = WinHttpOpen(L"MoonlightOBS-Sender/0.3.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
 					     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 		}
 		return handle;

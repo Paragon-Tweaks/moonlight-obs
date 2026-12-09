@@ -62,7 +62,7 @@
 #include <vector>
 
 #ifndef MOONLIGHT_SENDER_VERSION
-#define MOONLIGHT_SENDER_VERSION "0.3.1"
+#define MOONLIGHT_SENDER_VERSION "0.3.2"
 #endif
 
 using namespace moonlight_sender;

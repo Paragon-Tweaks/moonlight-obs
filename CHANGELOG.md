@@ -2,6 +2,21 @@
 
 All notable changes to **Moonlight OBS** are documented here.
 
+## [0.3.2] - 2026-12-09
+
+### Gaming PC Sender: Capture Monitor Selector & Sunshine Web UI Login Manager
+- **Capture Monitor (Display) Selector:** Added a **Capture Monitor (Display)** dropdown inside **Moonlight OBS Sender -> Advanced...** (Windows & Linux) so you can choose which monitor Sunshine streams to OBS (for example, a secondary monitor running an OBS preview or overlays). On Windows, monitors are matched to Sunshine's persistent `{GUID}` device IDs (with `QueryDisplayConfig` / `\\.\DISPLAY#` fallback) and show model name, resolution, refresh rate, and display tag; on Linux, connected displays are enumerated from `/sys/class/drm` with EDID monitor names. Auto-Optimize preserves your selected monitor.
+- **Sunshine Web UI Login Viewer & Password Manager:** Added a **Web UI Login** button right next to **Open Web UI** in **Moonlight OBS Sender** (Windows & Linux). View or copy your saved Sunshine username and password (masked by default so streamers never leak it on stream), or set a custom Sunshine username/password via `/api/password` while keeping Sender's encrypted credentials automatically in sync.
+- **14-Language Localization:** Localized all 25 new Capture Monitor and Web UI Login strings across all 14 supported Sender languages.
+
+### Portable OBS Studio (`--portable`) Support on Windows
+- **Drag-and-Drop Portable ZIP Layout:** Restructured `moonlight-obs-0.3.2-windows-x64.zip` into the standard OBS Studio root layout (`obs-plugins\64bit\` + `data\obs-plugins\moonlight-obs\locale\`), so portable OBS (`--portable` / `portable_mode.txt`) users can extract straight into their OBS root folder (portable OBS ignores `C:\ProgramData\obs-studio\plugins\` by design).
+- **Portable OBS Folder Picker in Windows Installer:** Added an **OBS Studio Install Location** step to `MoonlightOBS-Setup-0.3.2.exe` (Streaming PC / Both roles, localized across all 12 installer languages) with a **Portable OBS Studio folder** option, folder browser (auto-normalizes if `bin\64bit` is picked), `obs64.exe` validation, persistent upgrade memory, and `/PORTABLEOBS="D:\OBS-Portable"` CLI flag.
+
+**Full Changelog**: https://github.com/Paragon-Tweaks/moonlight-obs/compare/v0.3.1...v0.3.2
+
+---
+
 ## [0.3.1] - 2026-12-08
 
 ### Dual-NIC Stream IP Selection & Strict NIC Pinning
