@@ -5,7 +5,7 @@
 #   cd packaging/arch && makepkg -si
 
 pkgname=moonlight-obs
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Native low-latency Moonlight/Sunshine OBS Studio source plugin and Gaming PC Sender companion app"
 arch=('x86_64')

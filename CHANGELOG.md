@@ -2,6 +2,22 @@
 
 All notable changes to **Moonlight OBS** are documented here.
 
+## [0.3.1] - 2026-12-08
+
+### Dual-NIC Stream IP Selection & Strict NIC Pinning
+- **OBS Studio Stream IP Pinning (`Set Stream IP...`):** Added a **Set Stream IP...** button (and right-click context menu action) in **Tools -> Moonlight Settings** on Windows, Linux, and macOS so dual-NIC setups can pick any auto-discovered NIC IP of a paired Gaming PC or type a custom `IP` / `IP:port` (including direct-connect `169.254.x.x` Ethernet links).
+- **Strict Mode & Instant Reconnect:** Added a **Strict: only use this IP (never fall back to another NIC)** option so stream traffic never silently falls back onto your primary internet NIC. Changing a host's Stream IP reconnects active OBS sources immediately and preserves all multi-NIC mDNS IPv4 addresses per Gaming PC (merging IPs only when TLS verification state matches).
+- **Gaming PC Sender NIC Selector (Windows & Linux):** Added a **Network Interface (Stream IP)** dropdown under **Advanced...** in both the Windows Win32 and Linux Qt6 **Moonlight OBS Sender** apps, enumerating all active physical NICs (including secondary/no-gateway adapters and direct-cable `169.254.x.x` Ethernet links) while keeping Sunshine listening on all interfaces so loopback `127.0.0.1:47990` never breaks. Changing the NIC updates the displayed/copied IP immediately without restarting Sunshine.
+- **14-Language Localization:** Localized all new OBS and Sender Stream IP controls and messages across all 14 supported languages.
+
+### Arch Linux / CachyOS Native Support
+- **Native Arch / CachyOS `PKGBUILD`:** Added `packaging/arch/PKGBUILD` (`cd packaging/arch && makepkg -si`) tested end-to-end on CachyOS with OBS Studio 33, GCC 16, Qt 6.12, FFmpeg 9, OpenSSL 4.1, and `cachyos/sunshine`.
+- **Rolling-Distro Dependency Compatibility:** Updated `CMakeLists.txt` to detect `mbedtls3` alongside `mbedtls 4.x`, fixed OpenSSL 4.1 `const X509_PUBKEY *` and GCC 16 `-Werror=free-nonheap-object` compatibility in the Linux Sender, and updated `scripts/build-linux.sh` to auto-initialize git submodules and build portable bundles cleanly on non-Debian distros.
+
+**Full Changelog**: https://github.com/Paragon-Tweaks/moonlight-obs/compare/v0.3.0...v0.3.1
+
+---
+
 ## [0.3.0] - 2026-12-08
 
 ### Gaming PC Sender Auto-Updater & Low-Latency Tuning
