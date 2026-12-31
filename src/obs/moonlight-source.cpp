@@ -14,6 +14,7 @@
 #include "network/nv-http.hpp"
 #include "plugin-support.h"
 #include "stream/d3d11-zerocopy.hpp"
+#include "stream/frame-pacer.hpp"
 #include "stream/session-supervisor.hpp"
 #include "ui/settings-dialog.hpp"
 
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -217,8 +219,8 @@ public:
 #else
 	static constexpr uint32_t kGpuSlots = 8;
 #endif
-	static constexpr size_t kGpuFifoCapacity = 4;
-	static constexpr size_t kJitterWindowSize = 60;
+	// Keep one texture for the current picture and one for the next decoder blit.
+	static constexpr size_t kGpuFifoCapacity = kGpuSlots - 2;
 
 	MoonlightSourceContext(obs_data_t *settings, obs_source_t *source) : source_(source)
 	{
@@ -272,9 +274,9 @@ public:
 	{
 		StreamSettings cfg = parseSettings(settings);
 		cfg.preferredAdapterIndex = obsAdapterIndex_;
-		lowestLatencyUnbuffered_.store(cfg.lowestLatencyUnbuffered, std::memory_order_relaxed);
-		if (cfg.obsFrameIntervalNs > 0) {
-			obsFrameIntervalNs_.store(cfg.obsFrameIntervalNs, std::memory_order_relaxed);
+		{
+			std::lock_guard<std::mutex> lock(frameMutex_);
+			pacer_.configure(cfg.fpsX100, cfg.obsFrameIntervalNs, cfg.lowestLatencyUnbuffered);
 		}
 		int bbMode = static_cast<int>(obs_data_get_int(settings, kPropBlackBarMode));
 		if (bbMode < 0 || bbMode > static_cast<int>(BlackBarMode::Stretch16x10)) {
@@ -359,109 +361,51 @@ public:
 
 	void videoTick(float /*seconds*/)
 	{
-		const uint64_t tickNs = os_gettime_ns();
-		const bool unbuffered = lowestLatencyUnbuffered_.load(std::memory_order_relaxed);
-		uint32_t maskToPublish = 0;
-		bool shouldPublishMask = false;
-
-		{
-			std::lock_guard<std::mutex> lock(frameMutex_);
-
-			// Estimate p95 inter-arrival jitter from rolling 60-sample circular window
-			uint64_t p95JitterNs = 0;
-			if (jitterCount_ > 0) {
-				uint64_t tmp[kJitterWindowSize];
-				std::memcpy(tmp, jitterSamplesNs_, jitterCount_ * sizeof(uint64_t));
-				size_t p95Idx = (jitterCount_ * 95) / 100;
-				if (p95Idx >= jitterCount_) {
-					p95Idx = jitterCount_ - 1;
-				}
-				std::nth_element(tmp, tmp + p95Idx, tmp + jitterCount_);
-				p95JitterNs = tmp[p95Idx];
+		std::lock_guard<std::mutex> lock(frameMutex_);
+		if (!hasFrame_) {
+			return;
+		}
+		if (renderMode_ == RenderMode::GpuZeroCopy) {
+			const uint64_t now = steadyNowNs();
+			const auto age = [now](const QueuedGpuFrame &frame) {
+				return now > frame.submitNs ? now - frame.submitNs : uint64_t{0};
+			};
+			const size_t take = pacer_.advance(gpuFifoCount_, [&](size_t offset) {
+				return age(gpuFifo_[(gpuFifoHead_ + offset) % kGpuFifoCapacity]);
+			});
+			if (take == 0) {
+				return;
 			}
+			latchedGpuFrame_ = gpuFifo_[(gpuFifoHead_ + take - 1) % kGpuFifoCapacity];
+			hasLatchedGpuFrame_ = true;
+			gpuFifoHead_ = (gpuFifoHead_ + take) % kGpuFifoCapacity;
+			gpuFifoCount_ -= take;
+			publishReservedSlotMask(computeReservedSlotMaskLocked());
 
-			constexpr uint64_t kMinSmoothDelayNs = 2000000ULL;  // 2 ms
-			constexpr uint64_t kMaxSmoothDelayNs = 20000000ULL; // 20 ms
-			constexpr uint64_t kMaxUnbufferedDelayNs = 2000000ULL;
-			uint64_t targetDelayNs = 0;
-			if (renderMode_ != RenderMode::CpuBgra) {
-				targetDelayNs = unbuffered ? std::min<uint64_t>(p95JitterNs, kMaxUnbufferedDelayNs)
-							   : std::clamp<uint64_t>(p95JitterNs, kMinSmoothDelayNs,
-										  kMaxSmoothDelayNs);
+			// Track actual submit-to-latch delay. Half a tick is the normal wait
+			// for OBS even without buffering. Slew only the extra delay into audio.
+			const uint64_t wait = std::min<uint64_t>(age(latchedGpuFrame_), 50000000);
+			avgWaitNs_ = (avgWaitNs_ * 15 + wait) / 16;
+			const uint64_t halfTick = pacer_.tickNs() / 2;
+			const uint64_t target = !pacer_.unbuffered() && avgWaitNs_ > halfTick ? avgWaitNs_ - halfTick
+											      : 0;
+			uint64_t delay = adaptiveDelayNs_.load(std::memory_order_relaxed);
+			if (target > delay) {
+				delay += std::min<uint64_t>(target - delay, 500000);
+			} else {
+				delay -= std::min<uint64_t>(delay - target, 200000);
 			}
-
-			// Slew smoothly so audio presentation timestamps remain monotonic and glitch-free
-			constexpr uint64_t kMaxStepUpNs = 500000ULL;   // +0.5 ms/tick
-			constexpr uint64_t kMaxStepDownNs = 200000ULL; // -0.2 ms/tick
-			if (targetDelayNs > currentAdaptiveDelayNs_) {
-				currentAdaptiveDelayNs_ +=
-					std::min<uint64_t>(targetDelayNs - currentAdaptiveDelayNs_, kMaxStepUpNs);
-			} else if (targetDelayNs < currentAdaptiveDelayNs_) {
-				currentAdaptiveDelayNs_ -=
-					std::min<uint64_t>(currentAdaptiveDelayNs_ - targetDelayNs, kMaxStepDownNs);
-			}
-			adaptiveDelayNs_.store(currentAdaptiveDelayNs_, std::memory_order_relaxed);
-
-			if (renderMode_ == RenderMode::GpuZeroCopy && gpuFifoCount_ > 0) {
-				uint64_t cutoffNs =
-					(tickNs > currentAdaptiveDelayNs_) ? (tickNs - currentAdaptiveDelayNs_) : 0;
-				size_t bestOffset = kGpuFifoCapacity;
-				for (size_t i = 0; i < gpuFifoCount_; ++i) {
-					const auto &entry = gpuFifo_[(gpuFifoHead_ + i) % kGpuFifoCapacity];
-					if (entry.arrivalNs <= cutoffNs) {
-						bestOffset = i;
-					}
-				}
-
-				if (bestOffset < gpuFifoCount_) {
-					// When host FPS matches OBS FPS (within ~18%) in buffered mode, avoid
-					// duplicate+drop micro-judder at the cutoff boundary by advancing one frame
-					// when the second eligible frame barely crossed cutoffNs.
-					const uint64_t obsIntervalNs =
-						obsFrameIntervalNs_.load(std::memory_order_relaxed);
-					if (!unbuffered && obsIntervalNs > 0 && emaIntervalNs_ > 0 &&
-					    emaIntervalNs_ >= (obsIntervalNs * 85ULL) / 100ULL && gpuFifoCount_ <= 2 &&
-					    bestOffset == 1) {
-						const auto &newestEligible =
-							gpuFifo_[(gpuFifoHead_ + bestOffset) % kGpuFifoCapacity];
-						if (cutoffNs >= newestEligible.arrivalNs &&
-						    (cutoffNs - newestEligible.arrivalNs) < (obsIntervalNs / 2ULL)) {
-							bestOffset = 0;
-						}
-					}
-					// Latch chosen eligible frame and drop any older superseded FIFO frames
-					latchedGpuFrame_ = gpuFifo_[(gpuFifoHead_ + bestOffset) % kGpuFifoCapacity];
-					hasLatchedGpuFrame_ = true;
-					gpuFifoHead_ = (gpuFifoHead_ + bestOffset + 1) % kGpuFifoCapacity;
-					gpuFifoCount_ -= (bestOffset + 1);
-				} else if (!hasLatchedGpuFrame_) {
-					// Initial frame startup: latch newest immediately so video never blanks
-					size_t newestIdx = (gpuFifoHead_ + gpuFifoCount_ - 1) % kGpuFifoCapacity;
-					latchedGpuFrame_ = gpuFifo_[newestIdx];
-					hasLatchedGpuFrame_ = true;
-					gpuFifoHead_ = 0;
-					gpuFifoCount_ = 0;
-				} else if (gpuFifoCount_ >= kGpuFifoCapacity) {
-					// FIFO full: advance oldest frame so the queue never stalls or backs up
-					latchedGpuFrame_ = gpuFifo_[gpuFifoHead_];
-					hasLatchedGpuFrame_ = true;
-					gpuFifoHead_ = (gpuFifoHead_ + 1) % kGpuFifoCapacity;
-					gpuFifoCount_--;
-				}
-				maskToPublish = computeReservedSlotMaskLocked();
-				shouldPublishMask = true;
-			} else if (renderMode_ == RenderMode::CpuBgra && cpuFrameSeq_ != latchedCpuSeq_ &&
-				   !cpuBgraBuf_.empty()) {
+			adaptiveDelayNs_.store(delay, std::memory_order_relaxed);
+		} else if (renderMode_ == RenderMode::CpuBgra) {
+			// CPU upload has one back buffer. Count overwritten frames as well.
+			const auto pending = static_cast<size_t>(cpuFrameSeq_ - latchedCpuSeq_);
+			if (pacer_.advanceLatest(pending) && !cpuBgraBuf_.empty()) {
 				latchedCpuBuf_.swap(cpuBgraBuf_);
 				latchedCpuW_ = cpuWidth_;
 				latchedCpuH_ = cpuHeight_;
 				latchedCpuSeq_ = cpuFrameSeq_;
 				hasLatchedCpuFrame_ = true;
 			}
-		}
-
-		if (shouldPublishMask) {
-			publishReservedSlotMask(maskToPublish);
 		}
 	}
 
@@ -497,6 +441,9 @@ public:
 				gpuHandle = latchedGpuFrame_.handle;
 				gpuGen = latchedGpuFrame_.gen;
 				gpuHdr = latchedGpuFrame_.hdr;
+				// Already reserved by the latch. Keep it reserved if a tick
+				// advances the latch while this draw is being submitted.
+				readingSlots_ |= 1u << gpuSlot;
 			} else if (mode == RenderMode::CpuBgra) {
 				if (!hasLatchedCpuFrame_) {
 					return;
@@ -517,6 +464,7 @@ public:
 		if (mode == RenderMode::GpuZeroCopy && gpuHandle != 0) {
 #ifdef _WIN32
 			if (openedGpuGen_ != gpuGen) {
+				reads_.reset();
 				for (uint32_t i = 0; i < kGpuSlots; ++i) {
 					if (obsSharedTex_[i]) {
 						gs_texture_destroy(obsSharedTex_[i]);
@@ -585,6 +533,18 @@ public:
 			return;
 		}
 
+#ifdef _WIN32
+		if (mode == RenderMode::GpuZeroCopy &&
+		    !reads_.prepare(static_cast<ID3D11Device *>(gs_get_device_obj()), gpuSlot)) {
+			if (!zeroCopyFallbackTriggered_ && supervisor_) {
+				zeroCopyFallbackTriggered_ = true;
+				obs_log(LOG_WARNING,
+					"Unable to track D3D11 texture reads, falling back to CPU frames.");
+				supervisor_->setZeroCopyEnabled(false);
+			}
+			return;
+		}
+#endif
 		const auto bbMode = static_cast<BlackBarMode>(blackBarMode_.load(std::memory_order_relaxed));
 		if (bbMode == BlackBarMode::AutoCrop || bbMode == BlackBarMode::AutoCropStretch) {
 			if (mode == RenderMode::GpuZeroCopy) {
@@ -664,9 +624,45 @@ public:
 
 		gs_enable_blending(true);
 		gs_enable_framebuffer_srgb(prevSrgb);
+
+#ifdef _WIN32
+		if (mode == RenderMode::GpuZeroCopy) {
+			reads_.finishDraw(gpuSlot);
+			std::lock_guard<std::mutex> lock(frameMutex_);
+			if (renderMode_ == RenderMode::GpuZeroCopy && gpuGen == lastGpuGen_) {
+				readingSlots_ = reads_.pendingMask();
+				publishReservedSlotMask(computeReservedSlotMaskLocked());
+			}
+		}
+#endif
 	}
 
-	StatusSnapshot status() const { return supervisor_ ? supervisor_->status() : StatusSnapshot{}; }
+	StatusSnapshot status() const
+	{
+		auto snap = supervisor_ ? supervisor_->status() : StatusSnapshot{};
+		if (snap.state == ConnectionState::Streaming) {
+			std::lock_guard<std::mutex> lock(frameMutex_);
+			const auto &counts = pacer_.stats();
+			char detail[192] = {};
+			std::snprintf(detail, sizeof(detail), " | OBS: %llu repeated, %llu skipped, %llu out of order",
+				      static_cast<unsigned long long>(counts.repeated),
+				      static_cast<unsigned long long>(counts.skipped),
+				      static_cast<unsigned long long>(counts.outOfOrder));
+			snap.message += detail;
+			if (renderMode_ == RenderMode::GpuZeroCopy) {
+				std::snprintf(detail, sizeof(detail), ", %.1f ms queue",
+					      static_cast<double>(avgWaitNs_) / 1e6);
+				snap.message += detail;
+				if (pacer_.doubleRate() && !pacer_.unbuffered()) {
+					std::snprintf(detail, sizeof(detail),
+						      ", %llu ticks advanced 1 frame instead of 2",
+						      static_cast<unsigned long long>(counts.singleAdvances));
+					snap.message += detail;
+				}
+			}
+		}
+		return snap;
+	}
 
 	std::string selectedHostUuid() const
 	{
@@ -831,6 +827,7 @@ private:
 		cpuTexW_ = 0;
 		cpuTexH_ = 0;
 #ifdef _WIN32
+		reads_.reset();
 		releaseBlackBarStaging();
 #endif
 	}
@@ -1217,12 +1214,12 @@ private:
 		uint32_t handle = 0;
 		uint64_t gen = 0;
 		bool hdr = false;
-		uint64_t arrivalNs = 0;
+		uint64_t submitNs = 0;
 	};
 
 	uint32_t computeReservedSlotMaskLocked() const
 	{
-		uint32_t mask = 0;
+		uint32_t mask = readingSlots_;
 		if (hasLatchedGpuFrame_ && renderMode_ == RenderMode::GpuZeroCopy) {
 			mask |= (1u << (latchedGpuFrame_.slot % kGpuSlots));
 		}
@@ -1233,118 +1230,77 @@ private:
 		return mask;
 	}
 
+	// Publish while holding frameMutex_ so a late tick cannot clear reservations
+	// the decode thread just added. This setter only forwards an atomic mask.
 	void publishReservedSlotMask(uint32_t mask)
 	{
-		uint32_t prev = lastPublishedSlotMask_.exchange(mask, std::memory_order_acq_rel);
-		if (prev != mask && supervisor_) {
+		if (mask != lastPublishedSlotMask_ && supervisor_) {
+			lastPublishedSlotMask_ = mask;
 			supervisor_->setReservedSlotMask(mask);
 		}
 	}
 
+	void resetPacingLocked()
+	{
+		gpuFifoHead_ = 0;
+		gpuFifoCount_ = 0;
+		latchedCpuSeq_ = cpuFrameSeq_;
+		pacer_.reset();
+		avgWaitNs_ = 0;
+		adaptiveDelayNs_.store(0, std::memory_order_relaxed);
+	}
+
 	void clearVideoFrame()
 	{
-		const uint64_t baseDelayNs =
-			lowestLatencyUnbuffered_.load(std::memory_order_relaxed) ? 0ULL : 2000000ULL;
-		{
-			std::lock_guard<std::mutex> lock(frameMutex_);
-			hasFrame_ = false;
-			gpuFifoHead_ = 0;
-			gpuFifoCount_ = 0;
-			hasLatchedGpuFrame_ = false;
-			lastGpuGen_ = 0;
-			hasLatchedCpuFrame_ = false;
-			lastGpuArrivalNs_ = 0;
-			emaIntervalNs_ = 0;
-			jitterWriteIdx_ = 0;
-			jitterCount_ = 0;
-			currentAdaptiveDelayNs_ = baseDelayNs;
-		}
-		adaptiveDelayNs_.store(baseDelayNs, std::memory_order_relaxed);
+		std::lock_guard<std::mutex> lock(frameMutex_);
+		hasFrame_ = false;
+		hasLatchedGpuFrame_ = false;
+		lastGpuGen_ = 0;
+		readingSlots_ = 0;
+		hasLatchedCpuFrame_ = false;
+		resetPacingLocked();
 		resetZeroCopyFallback_.store(true, std::memory_order_relaxed);
 		publishReservedSlotMask(0);
 	}
 
 	void flushVideoQueue()
 	{
-		const uint64_t baseDelayNs =
-			lowestLatencyUnbuffered_.load(std::memory_order_relaxed) ? 0ULL : 2000000ULL;
-		uint32_t maskToPublish = 0;
-		{
-			std::lock_guard<std::mutex> lock(frameMutex_);
-			gpuFifoHead_ = 0;
-			gpuFifoCount_ = 0;
-			lastGpuArrivalNs_ = 0;
-			emaIntervalNs_ = 0;
-			jitterWriteIdx_ = 0;
-			jitterCount_ = 0;
-			currentAdaptiveDelayNs_ = baseDelayNs;
-			maskToPublish = computeReservedSlotMaskLocked();
-		}
-		adaptiveDelayNs_.store(baseDelayNs, std::memory_order_relaxed);
-		publishReservedSlotMask(maskToPublish);
+		std::lock_guard<std::mutex> lock(frameMutex_);
+		resetPacingLocked();
+		publishReservedSlotMask(computeReservedSlotMaskLocked());
 	}
 
 	void handleGpuVideoFrame(const GpuSharedFrame &gf)
 	{
-		// Map the decoder's steady_clock blt-submit timestamp onto OBS's clock via bounded age subtraction
-		// so deferred D3D11 zero-copy frames preserve their true arrival time instead of getting stamped
-		// back-to-back with the next frame.
-		const uint64_t nowObsNs = os_gettime_ns();
-		uint64_t arrivalNs = nowObsNs;
-		if (gf.timestampNs > 0) {
-			const uint64_t nowSteadyNs = steadyNowNs();
-			if (nowSteadyNs >= gf.timestampNs) {
-				const uint64_t ageNs = nowSteadyNs - gf.timestampNs;
-				constexpr uint64_t kMaxFrameAgeNs = 200000000ULL; // 200 ms safety clamp
-				if (ageNs <= kMaxFrameAgeNs && nowObsNs > ageNs) {
-					arrivalNs = nowObsNs - ageNs;
-				}
-			}
-		}
 		bool firstGpuFrame = false;
-		uint32_t maskToPublish = 0;
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
+			if (renderMode_ != RenderMode::GpuZeroCopy || gf.generation != lastGpuGen_) {
+				resetPacingLocked();
+				hasLatchedGpuFrame_ = false;
+				lastGpuGen_ = gf.generation;
+				readingSlots_ = 0;
+			}
+			if (!pacer_.accept(gf.timestampNs)) {
+				return;
+			}
 			firstGpuFrame = !loggedActivePipeline_;
 			loggedActivePipeline_ = true;
-
-			if (lastGpuGen_ != 0 && gf.generation != lastGpuGen_) {
-				gpuFifoHead_ = 0;
-				gpuFifoCount_ = 0;
-				hasLatchedGpuFrame_ = false;
-			}
-			lastGpuGen_ = gf.generation;
-
-			if (lastGpuArrivalNs_ > 0 && arrivalNs > lastGpuArrivalNs_) {
-				uint64_t deltaNs = arrivalNs - lastGpuArrivalNs_;
-				// Ignore idle desktop pauses (>100ms) and burst duplicates (<0.5ms)
-				if (deltaNs >= 500000ULL && deltaNs <= 100000000ULL) {
-					if (emaIntervalNs_ == 0) {
-						emaIntervalNs_ = deltaNs;
-					} else {
-						emaIntervalNs_ = (emaIntervalNs_ * 15ULL + deltaNs) / 16ULL;
-					}
-					uint64_t jitterNs = (deltaNs > emaIntervalNs_) ? (deltaNs - emaIntervalNs_)
-										       : (emaIntervalNs_ - deltaNs);
-					jitterSamplesNs_[jitterWriteIdx_] = jitterNs;
-					jitterWriteIdx_ = (jitterWriteIdx_ + 1) % kJitterWindowSize;
-					if (jitterCount_ < kJitterWindowSize) {
-						jitterCount_++;
-					}
-				}
-			}
-			if (arrivalNs > lastGpuArrivalNs_) {
-				lastGpuArrivalNs_ = arrivalNs;
-			}
 
 			QueuedGpuFrame qf;
 			qf.slot = gf.slotIndex % kGpuSlots;
 			qf.handle = gf.sharedHandle;
 			qf.gen = gf.generation;
 			qf.hdr = gf.hdrScrgb;
-			qf.arrivalNs = arrivalNs;
+			qf.submitNs = gf.timestampNs ? gf.timestampNs : steadyNowNs();
 
-			if (gpuFifoCount_ == kGpuFifoCapacity) {
+			// A delayed OBS draw may keep more than one slot busy after a tick.
+			// Keep a write slot free, even while the graphics thread is stalled,
+			// so we recover with the newest picture instead of losing new inputs.
+			constexpr uint32_t fullRing = (1u << kGpuSlots) - 1;
+			if (gpuFifoCount_ == kGpuFifoCapacity ||
+			    (gpuFifoCount_ && (computeReservedSlotMaskLocked() | (1u << qf.slot)) == fullRing)) {
+				pacer_.evicted();
 				gpuFifoHead_ = (gpuFifoHead_ + 1) % kGpuFifoCapacity;
 				gpuFifoCount_--;
 			}
@@ -1353,9 +1309,8 @@ private:
 
 			renderMode_ = RenderMode::GpuZeroCopy;
 			hasFrame_ = true;
-			maskToPublish = computeReservedSlotMaskLocked();
+			publishReservedSlotMask(computeReservedSlotMaskLocked());
 		}
-		publishReservedSlotMask(maskToPublish);
 		frameWidth_.store(gf.width, std::memory_order_relaxed);
 		frameHeight_.store(gf.height, std::memory_order_relaxed);
 		isHdrScrgb_.store(gf.hdrScrgb, std::memory_order_relaxed);
@@ -1388,30 +1343,26 @@ private:
 		}
 
 		bool firstCpuFrame = false;
-		bool clearGpuMask = false;
 		{
 			std::lock_guard<std::mutex> lock(frameMutex_);
+			if (renderMode_ != RenderMode::CpuBgra) {
+				resetPacingLocked();
+				hasLatchedGpuFrame_ = false;
+				hasLatchedCpuFrame_ = false;
+				readingSlots_ = 0;
+				publishReservedSlotMask(0);
+			}
+			if (!pacer_.accept(dvf.timestampNs)) {
+				return;
+			}
 			firstCpuFrame = !loggedActivePipeline_;
 			loggedActivePipeline_ = true;
 			cpuBgraBuf_.swap(cpuBackBuf_);
 			cpuWidth_ = dvf.width;
 			cpuHeight_ = dvf.height;
 			cpuFrameSeq_++;
-			if (renderMode_ != RenderMode::CpuBgra) {
-				gpuFifoHead_ = 0;
-				gpuFifoCount_ = 0;
-				hasLatchedGpuFrame_ = false;
-				lastGpuArrivalNs_ = 0;
-				emaIntervalNs_ = 0;
-				jitterWriteIdx_ = 0;
-				jitterCount_ = 0;
-				clearGpuMask = true;
-			}
 			renderMode_ = RenderMode::CpuBgra;
 			hasFrame_ = true;
-		}
-		if (clearGpuMask) {
-			publishReservedSlotMask(0);
 		}
 		frameWidth_.store(dvf.width, std::memory_order_relaxed);
 		frameHeight_.store(dvf.height, std::memory_order_relaxed);
@@ -1462,16 +1413,11 @@ private:
 	bool hasLatchedGpuFrame_ = false;
 	uint64_t lastGpuGen_ = 0;
 
-	uint64_t jitterSamplesNs_[kJitterWindowSize] = {};
-	size_t jitterWriteIdx_ = 0;
-	size_t jitterCount_ = 0;
-	uint64_t lastGpuArrivalNs_ = 0;
-	uint64_t emaIntervalNs_ = 0;
-	uint64_t currentAdaptiveDelayNs_ = 2000000ULL;
-	std::atomic<uint64_t> adaptiveDelayNs_{2000000ULL};
-	std::atomic<uint64_t> obsFrameIntervalNs_{16666667ULL};
-	std::atomic<bool> lowestLatencyUnbuffered_{false};
-	std::atomic<uint32_t> lastPublishedSlotMask_{0};
+	FramePacer pacer_;
+	uint64_t avgWaitNs_ = 0;
+	std::atomic<uint64_t> adaptiveDelayNs_{0};
+	uint32_t lastPublishedSlotMask_ = 0;
+	uint32_t readingSlots_ = 0;
 	uint64_t lastAudioTimestampNs_ = 0;
 
 	// Decode-thread-only staging buffer swapped O(1) into cpuBgraBuf_ under frameMutex_
@@ -1503,6 +1449,7 @@ private:
 	int sharedOpenFailures_ = 0;
 	bool zeroCopyFallbackTriggered_ = false;
 #ifdef _WIN32
+	D3D11TextureReads reads_;
 	ID3D11Texture2D *probeRowTex_ = nullptr;
 	ID3D11Texture2D *probeColTex_ = nullptr;
 	uint32_t probeW_ = 0;

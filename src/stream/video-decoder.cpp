@@ -33,11 +33,10 @@ namespace moonlight_obs {
 
 namespace {
 
-uint64_t steadyNowMs()
+uint64_t steadyMs(std::chrono::steady_clock::time_point time = std::chrono::steady_clock::now())
 {
 	return static_cast<uint64_t>(
-		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-			.count());
+		std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count());
 }
 
 uint64_t steadyNowNs()
@@ -251,14 +250,14 @@ int VideoDecoder::init(int videoFormat, int width, int height, int redrawRate)
 		lastStatsZeroCopy_ = false;
 		lastStatsFellBack_ = fellBackToSoftware_;
 		statsDeviceNameInitialized_ = true;
-		windowStartMs_ = steadyNowMs();
+		windowStartMs_ = 0;
 		windowFrames_ = 0;
 		windowDecodeMsSum_ = 0.0;
 		windowHostEncodeMsSum_ = 0.0;
 		windowHostEncodeCount_ = 0;
 		windowNetReassemblyMsSum_ = 0.0;
 	}
-	lastFrameTimeMs_.store(steadyNowMs(), std::memory_order_relaxed);
+	lastFrameTimeMs_.store(steadyMs(), std::memory_order_relaxed);
 	return 0;
 }
 
@@ -583,16 +582,12 @@ int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint,
 			}
 
 			if (!skippedRedundantBlt) {
-				// Capture blt-submission steady timestamp AFTER avcodec_receive_frame() so
-				// normal FFmpeg decode time does not eat into OBS's 2 ms pacing buffer while
-				// deferred frames preserve their true arrival time on the next frame's callback.
+				// Preserve submit order and queue age across deferred GPU completions.
 				const uint64_t bltSubmitNs = (timestampNs > 0) ? steadyNowNs() : 0;
-				GpuSharedFrame gpuFrame;
-				GpuSharedFrame completedPending;
-				bool hasCompletedPending = false;
-				ZeroCopyStatus zcStatus = d3d11ZeroCopy_.processFrame(
-					hwDeviceCtx_, frame_, hdrHint, csHint, bltSubmitNs, frameIntervalUs_, gpuFrame,
-					&completedPending, &hasCompletedPending);
+				D3D11FrameQueue::Batch completed;
+				ZeroCopyStatus zcStatus = d3d11ZeroCopy_.processFrame(hwDeviceCtx_, frame_, hdrHint,
+										      csHint, bltSubmitNs,
+										      frameIntervalUs_, completed);
 				if (zcStatus == ZeroCopyStatus::Ready) {
 					usingZeroCopy_ = true;
 					deliveredZeroCopy = true;
@@ -600,12 +595,11 @@ int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint,
 					lastBltW_ = frame_->width;
 					lastBltH_ = frame_->height;
 					lastBltHdrHint_ = hdrHint;
-					decodedW = gpuFrame.width;
-					decodedH = gpuFrame.height;
-					if (hasCompletedPending) {
-						gpuFrameCallback_(completedPending);
+					decodedW = completed.frames[0].width;
+					decodedH = completed.frames[0].height;
+					for (uint32_t i = 0; i < completed.count; ++i) {
+						gpuFrameCallback_(completed.frames[i]);
 					}
-					gpuFrameCallback_(gpuFrame);
 				} else if (zcStatus == ZeroCopyStatus::Deferred) {
 					usingZeroCopy_ = true;
 					deferredZeroCopy = true;
@@ -621,6 +615,12 @@ int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint,
 #endif
 
 		if (!deliveredZeroCopy && !deferredZeroCopy && !skippedRedundantBlt) {
+#ifdef _WIN32
+			// Never deliver a pre-fallback pending texture after a CPU frame.
+			if (usingZeroCopy_) {
+				d3d11ZeroCopy_.reset();
+			}
+#endif
 			usingZeroCopy_ = false;
 			AVFrame *readyFrame = frame_;
 			if (frame_->hw_frames_ctx != nullptr) {
@@ -667,7 +667,7 @@ int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint,
 		double decodeMs =
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decodeStart)
 				.count();
-		uint64_t nowMs = steadyNowMs();
+		const uint64_t nowMs = steadyMs();
 		lastFrameTimeMs_.store(nowMs, std::memory_order_relaxed);
 
 		std::lock_guard<std::mutex> lock(statsMutex_);
@@ -694,16 +694,23 @@ int VideoDecoder::decodePreparedPacket(bool isIdr, bool hdrHint, uint8_t csHint,
 			statsDeviceNameInitialized_ = true;
 		}
 
-		windowFrames_++;
-		windowDecodeMsSum_ += decodeMs;
-		windowNetReassemblyMsSum_ += netReassemblyMs;
-		if (hostEncodeMs > 0.0) {
-			windowHostEncodeMsSum_ += hostEncodeMs;
-			windowHostEncodeCount_++;
+		// The connection can be idle for half a second before the first packet.
+		// Start with that packet, including its initial GPU setup so a short
+		// catch-up burst doesn't inflate the first sample. Count N-1 intervals.
+		if (!windowStartMs_) {
+			windowStartMs_ = steadyMs(decodeStart);
+		} else {
+			windowFrames_++;
+			windowDecodeMsSum_ += decodeMs;
+			windowNetReassemblyMsSum_ += netReassemblyMs;
+			if (hostEncodeMs > 0.0) {
+				windowHostEncodeMsSum_ += hostEncodeMs;
+				windowHostEncodeCount_++;
+			}
 		}
 
 		uint64_t elapsedMs = nowMs - windowStartMs_;
-		if (elapsedMs >= 1000) {
+		if (elapsedMs >= 1000 && windowFrames_ > 0) {
 			stats_.fps = (static_cast<double>(windowFrames_) * 1000.0) / static_cast<double>(elapsedMs);
 			stats_.avgDecodeMs = windowDecodeMsSum_ / static_cast<double>(windowFrames_);
 			stats_.avgNetReassemblyMs = windowNetReassemblyMsSum_ / static_cast<double>(windowFrames_);

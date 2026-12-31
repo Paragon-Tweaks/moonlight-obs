@@ -75,6 +75,10 @@ struct StreamSettings {
 	DisconnectPolicy disconnectPolicy = DisconnectPolicy::KeepHostAppRunning;
 	ResumePolicy resumePolicy = ResumePolicy::ResumeExisting;
 
+	// Only latest-frame mode can discard closely spaced blits. Buffered playback
+	// needs every frame in a burst, including when the input rate exceeds OBS FPS.
+	uint64_t bltThrottleIntervalNs() const { return lowestLatencyUnbuffered ? obsFrameIntervalNs : 0; }
+
 	bool streamConfigEquals(const StreamSettings &o) const
 	{
 		return hostUuid == o.hostUuid && appId == o.appId && width == o.width && height == o.height &&

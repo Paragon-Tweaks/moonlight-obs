@@ -323,6 +323,7 @@ add_library(
   src/stream/codec-backend-abi.hpp
   src/stream/codec-proxy.hpp
   src/stream/codec-proxy.cpp
+  src/stream/frame-pacer.hpp
   src/stream/stream-interface.hpp
   src/stream/d3d11-zerocopy.hpp
   src/stream/d3d11-zerocopy.cpp
@@ -456,6 +457,13 @@ if(MOONLIGHT_OBS_BUILD_TESTS)
     target_link_libraries(moonlight-obs-tests PRIVATE wtsapi32 advapi32)
     target_compile_definitions(moonlight-obs-tests PRIVATE UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
+
+    # Opt-in only. A CPU-signalled fence pauses one private D3D11 queue.
+    add_executable(moonlight-frame-order EXCLUDE_FROM_ALL tests/frame-order.cpp src/stream/d3d11-zerocopy.cpp)
+    target_include_directories(moonlight-frame-order PRIVATE src/stream deps/moonlight-common-c/src)
+    target_compile_definitions(moonlight-frame-order PRIVATE NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(moonlight-frame-order PRIVATE d3d11 d3d12 dxgi winmm)
+    moonlight_enable_sdl(moonlight-frame-order)
   elseif(APPLE)
     add_dependencies(moonlight-obs-tests moonlight-dec-ff7 moonlight-dec-ff8)
     # Disable Hardened Runtime on the standalone test binary (never shipped) so CI can isolate FF7 vs FF8 via DYLD_LIBRARY_PATH

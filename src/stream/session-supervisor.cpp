@@ -131,7 +131,7 @@ void SessionSupervisor::stop()
 
 void SessionSupervisor::updateSettings(const StreamSettings &settings)
 {
-	session_.setObsFrameIntervalNs(settings.obsFrameIntervalNs);
+	session_.setObsFrameIntervalNs(settings.bltThrottleIntervalNs());
 	std::lock_guard<std::mutex> lock(mutex_);
 	bool streamChanged = !settings_.streamConfigEquals(settings);
 	settings_ = settings;
@@ -195,7 +195,10 @@ StatusSnapshot SessionSupervisor::status() const
 		double frameBudgetMs = 1000.0 / std::max(1.0, static_cast<double>(targetFps));
 		bool hostEncodeSlow = (vs.avgHostEncodeMs > frameBudgetMs);
 		double oneWayNetMs = (vs.rttMs / 2.0) + vs.avgNetReassemblyMs;
-		if (vs.avgHostEncodeMs > 0.0) {
+		if (vs.fps == 0.0) {
+			std::snprintf(detail, sizeof(detail), "Connected: %ux%u (%s, %s) | Measuring FPS...", vs.width,
+				      vs.height, vs.codecName.c_str(), decodeLabel);
+		} else if (vs.avgHostEncodeMs > 0.0) {
 			double totalMs = vs.avgHostEncodeMs + oneWayNetMs + vs.avgDecodeMs;
 			std::snprintf(detail, sizeof(detail),
 				      "Connected: %ux%u @ %.0f FPS (%s, %s) | %.1f ms delay (Encode: %.1f ms, Network: %.1f ms, Decode: %.1f ms, Ping: %u ms)%s%s",

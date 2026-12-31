@@ -17,7 +17,7 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <d3d11_1.h>
+#include <d3d11_3.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <algorithm>
@@ -55,6 +55,59 @@ DXGI_COLOR_SPACE_TYPE selectInputColorSpace(bool hdr, bool fullRange, int colors
 }
 
 } // namespace
+
+void D3D11TextureReads::reset()
+{
+	for (auto &query : done_) {
+		safeRelease(query);
+	}
+	safeRelease(ctx_);
+	device_ = nullptr;
+	mask_ = 0;
+}
+
+bool D3D11TextureReads::prepare(ID3D11Device *device, uint32_t slot)
+{
+	if (!device || slot >= D3D11FrameQueue::kSlotCount) {
+		return false;
+	}
+	if (device_ != device) {
+		reset();
+		device->GetImmediateContext(&ctx_);
+		if (!ctx_) {
+			return false;
+		}
+		device_ = device;
+	}
+	if (!done_[slot]) {
+		const D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
+		if (FAILED(device->CreateQuery(&desc, &done_[slot]))) {
+			return false;
+		}
+	}
+
+	// Poll once per draw without flushing or waiting. A repeated draw of
+	// the same slot extends its reservation to the most recent End().
+	for (uint32_t i = 0; i < D3D11FrameQueue::kSlotCount; ++i) {
+		if (i == slot || !(mask_ & (1u << i))) {
+			continue;
+		}
+		HRESULT hr = ctx_->GetData(done_[i], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+		if (FAILED(hr)) {
+			return false;
+		}
+		if (hr == S_OK) {
+			mask_ &= ~(1u << i);
+		}
+	}
+	return true;
+}
+
+void D3D11TextureReads::finishDraw(uint32_t slot)
+{
+	ctx_->End(done_[slot]);
+	mask_ |= 1u << slot;
+}
 
 D3D11ZeroCopy::D3D11ZeroCopy() = default;
 
@@ -190,7 +243,12 @@ void D3D11ZeroCopy::releaseInputViewCache()
 void D3D11ZeroCopy::releasePipeline()
 {
 	releaseInputViewCache();
+	safeRelease(flushContext_);
 	for (uint32_t i = 0; i < kSharedSlotCount; ++i) {
+		if (wakeEvent_[i]) {
+			CloseHandle(wakeEvent_[i]);
+			wakeEvent_[i] = nullptr;
+		}
 		safeRelease(eventQuery_[i]);
 		safeRelease(outView_[i]);
 		safeRelease(sharedTex_[i]);
@@ -211,12 +269,11 @@ void D3D11ZeroCopy::releasePipeline()
 	outH_ = 0;
 	outputHdrScrgb_ = false;
 	nextSlot_ = 0;
-	pendingSlotMask_ = 0;
-	pendingOrderCount_ = 0;
+	pending_.clear();
 }
 
-bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *videoDev, uint32_t inW, uint32_t inH,
-				   uint32_t outW, uint32_t outH, bool wantHdr)
+bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11DeviceContext *devCtx, ID3D11VideoDevice *videoDev,
+				   uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, bool wantHdr)
 {
 	if (cachedDevice_ == device && vp_ && inW_ == inW && inH_ == inH && outW_ == outW && outH_ == outH &&
 	    outputHdrScrgb_ == wantHdr) {
@@ -290,7 +347,12 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 			if (FAILED(hr) || !outView_[i]) {
 				return false;
 			}
-			device->CreateQuery(&qd, &eventQuery_[i]); // optional: fallback to Flush if driver rejects
+			// Flush only submits work. Without a completion query the shared
+			// image cannot be handed to the other device safely.
+			hr = device->CreateQuery(&qd, &eventQuery_[i]);
+			if (FAILED(hr) || !eventQuery_[i]) {
+				return false;
+			}
 			IDXGIResource *dxgiRes = nullptr;
 			hr = sharedTex_[i]->QueryInterface(__uuidof(IDXGIResource),
 							   reinterpret_cast<void **>(&dxgiRes));
@@ -322,6 +384,13 @@ bool D3D11ZeroCopy::ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *vide
 		}
 	}
 
+	// A completion signal avoids rounding every fast blit up to a Windows
+	// timer tick. The event query remains authoritative, even on timeout.
+	if (SUCCEEDED(devCtx->QueryInterface(IID_PPV_ARGS(&flushContext_)))) {
+		for (auto &event : wakeEvent_) {
+			event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		}
+	}
 	cachedDevice_ = device;
 	inW_ = inW;
 	inH_ = inH;
@@ -337,13 +406,10 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 						ID3D11VideoDevice *videoDev, ID3D11VideoContext *videoCtx,
 						ID3D11Texture2D *srcTex, uint32_t srcSlice, uint32_t contentWidth,
 						uint32_t contentHeight, bool hdr, bool fullRange, int colorspace,
-						uint64_t timestampNs, GpuSharedFrame &outFrame,
-						uint64_t frameIntervalUs, GpuSharedFrame *outCompletedPending,
-						bool *outHasCompletedPending)
+						uint64_t timestampNs, D3D11FrameQueue::Batch &out,
+						uint64_t frameIntervalUs)
 {
-	if (outHasCompletedPending) {
-		*outHasCompletedPending = false;
-	}
+	out.count = 0;
 	if (!device || !devCtx || !videoDev || !videoCtx || !srcTex || contentWidth == 0 || contentHeight == 0) {
 		return ZeroCopyStatus::Failed;
 	}
@@ -357,39 +423,9 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 	}
 
 	bool wantHdr = hdr && (srcDesc.Format == DXGI_FORMAT_P010);
-	if (!ensurePipeline(device, videoDev, srcDesc.Width, srcDesc.Height, contentWidth, contentHeight, wantHdr)) {
+	if (!ensurePipeline(device, devCtx, videoDev, srcDesc.Width, srcDesc.Height, contentWidth, contentHeight,
+			    wantHdr)) {
 		return ZeroCopyStatus::Failed;
-	}
-
-	// Harvest any previously deferred GPU slots whose event query has now completed.
-	bool hasReadyPending = false;
-	GpuSharedFrame readyPending = {};
-	if (pendingOrderCount_ > 0) {
-		uint32_t remainingCount = 0;
-		uint32_t remainingOrder[kSharedSlotCount] = {};
-		for (uint32_t i = 0; i < pendingOrderCount_; ++i) {
-			uint32_t pSlot = pendingOrder_[i];
-			if (pSlot >= kSharedSlotCount) {
-				continue;
-			}
-			HRESULT phr = eventQuery_[pSlot]
-					      ? devCtx->GetData(eventQuery_[pSlot], nullptr, 0,
-								D3D11_ASYNC_GETDATA_DONOTFLUSH)
-					      : S_OK;
-			if (phr == S_OK) {
-				pendingSlotMask_ &= ~(1u << pSlot);
-				readyPending = pendingFrames_[pSlot];
-				hasReadyPending = true;
-			} else if (phr == S_FALSE) {
-				remainingOrder[remainingCount++] = pSlot;
-			} else {
-				pendingSlotMask_ &= ~(1u << pSlot);
-			}
-		}
-		pendingOrderCount_ = remainingCount;
-		for (uint32_t i = 0; i < remainingCount; ++i) {
-			pendingOrder_[i] = remainingOrder[i];
-		}
 	}
 
 	// Configure VideoProcessor color spaces & rects ONLY when parameters change (avoids per-frame COM churn!)
@@ -462,11 +498,22 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 		inputViewCache_[srcSlice] = inView;
 	}
 
-	// Pick a slot not reserved by OBS (latched or FIFO), not pending on GPU, and not the just-completed pending slot.
-	uint32_t busyMask = reservedSlotMask_.load(std::memory_order_acquire) | pendingSlotMask_;
-	if (hasReadyPending && readyPending.slotIndex < kSharedSlotCount) {
-		busyMask |= (1u << readyPending.slotIndex);
-	}
+	// Keep every pending slot reserved until its completion is published.
+	const uint32_t busyMask = reservedSlotMask_.load(std::memory_order_acquire) | pending_.slotMask();
+	auto collect = [&](uint32_t current, bool ready) {
+		return pending_.collect(out, [&](uint32_t index) {
+			using Query = D3D11FrameQueue::Query;
+			if (index == current) {
+				return ready ? Query::Complete : Query::Pending;
+			}
+			HRESULT status =
+				devCtx->GetData(eventQuery_[index], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (FAILED(status)) {
+				return Query::Failed;
+			}
+			return status == S_OK ? Query::Complete : Query::Pending;
+		});
+	};
 	uint32_t slot = kSharedSlotCount;
 	for (uint32_t offset = 0; offset < kSharedSlotCount; ++offset) {
 		uint32_t cand = (nextSlot_ + offset) % kSharedSlotCount;
@@ -476,12 +523,8 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 		}
 	}
 	if (slot == kSharedSlotCount) {
-		// All slots are currently held by OBS or in-flight on GPU; avoid clobbering or triggering CPU fallback.
-		if (hasReadyPending) {
-			outFrame = readyPending;
-			return ZeroCopyStatus::Ready;
-		}
-		return ZeroCopyStatus::Deferred;
+		// Even when no new blit fits, retire ready frames so the ring can recover.
+		return collect(kSharedSlotCount, false);
 	}
 
 	D3D11_VIDEO_PROCESSOR_STREAM stream = {};
@@ -493,14 +536,17 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 		return ZeroCopyStatus::Failed;
 	}
 
-	// Signal GPU completion event and flush so OBS's D3D11 device NEVER samples a half-written frame.
-	if (eventQuery_[slot]) {
-		devCtx->End(eventQuery_[slot]);
+	devCtx->End(eventQuery_[slot]);
+	const auto event = wakeEvent_[slot];
+	if (event) {
+		ResetEvent(event);
+		flushContext_->Flush1(D3D11_CONTEXT_TYPE_ALL, event);
+	} else {
+		devCtx->Flush();
 	}
-	devCtx->Flush();
 
 	bool gpuReady = true;
-	if (eventQuery_[slot]) {
+	{
 		// Prime/arm the query fence once without DONOTFLUSH (required on NVIDIA D3D11 drivers after
 		// VideoProcessorBlt so the driver submits the query fence), then poll strictly with DONOTFLUSH.
 		HRESULT qhr = devCtx->GetData(eventQuery_[slot], nullptr, 0, 0);
@@ -514,10 +560,10 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 			}
 		}
 		if (qhr == S_FALSE) {
+			// Missing this wait defers publication until the next input packet,
+			// often a full frame later. Allow up to a quarter-frame at 60 Hz.
 			const uint64_t waitCapUs =
-				(frameIntervalUs > 0)
-					? std::min<uint64_t>(2000ULL, std::max<uint64_t>(250ULL, frameIntervalUs / 4ULL))
-					: 2000ULL;
+				frameIntervalUs ? std::clamp<uint64_t>(frameIntervalUs / 4, 250, 4000) : 2000;
 			auto waitStart = std::chrono::steady_clock::now();
 			while (qhr == S_FALSE) {
 				auto elapsedUs = static_cast<uint64_t>(
@@ -527,7 +573,13 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 				if (elapsedUs >= waitCapUs) {
 					break;
 				}
-				Sleep(1);
+				if (event) {
+					const DWORD remaining =
+						static_cast<DWORD>((waitCapUs - elapsedUs + 999) / 1000);
+					WaitForSingleObject(event, remaining);
+				} else {
+					Sleep(1);
+				}
 				qhr = devCtx->GetData(eventQuery_[slot], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
 			}
 		}
@@ -550,36 +602,19 @@ ZeroCopyStatus D3D11ZeroCopy::processRawTexture(ID3D11Device *device, ID3D11Devi
 
 	nextSlot_ = (slot + 1) % kSharedSlotCount;
 
-	if (!gpuReady) {
-		// Do not publish an incomplete slot; defer publication until its query completes on a subsequent call.
-		pendingFrames_[slot] = curFrame;
-		pendingSlotMask_ |= (1u << slot);
-		if (pendingOrderCount_ < kSharedSlotCount) {
-			pendingOrder_[pendingOrderCount_++] = slot;
-		}
-		if (hasReadyPending) {
-			outFrame = readyPending;
-			return ZeroCopyStatus::Ready;
-		}
-		return ZeroCopyStatus::Deferred;
+	if (!pending_.submit(curFrame)) {
+		return ZeroCopyStatus::Failed;
 	}
-
-	if (hasReadyPending && outCompletedPending && outHasCompletedPending) {
-		*outCompletedPending = readyPending;
-		*outHasCompletedPending = true;
-	}
-	outFrame = curFrame;
-	return ZeroCopyStatus::Ready;
+	// Check the older queries AFTER the wait above. Checking only before
+	// submission lets a later blit overtake one completed during this wait.
+	return collect(slot, gpuReady);
 }
 
 #ifdef MOONLIGHT_WITH_FFMPEG
 ZeroCopyStatus D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
-					   uint64_t timestampNs, uint64_t frameIntervalUs, GpuSharedFrame &outFrame,
-					   GpuSharedFrame *outCompletedPending, bool *outHasCompletedPending)
+					   uint64_t timestampNs, uint64_t frameIntervalUs, D3D11FrameQueue::Batch &out)
 {
-	if (outHasCompletedPending) {
-		*outHasCompletedPending = false;
-	}
+	out.count = 0;
 	if (!hwDeviceCtxRef || !hwFrame || hwFrame->format != AV_PIX_FMT_D3D11 || !hwFrame->data[0]) {
 		return ZeroCopyStatus::Failed;
 	}
@@ -611,10 +646,11 @@ ZeroCopyStatus D3D11ZeroCopy::processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame 
 	if (d3d11Ctx->lock) {
 		d3d11Ctx->lock(d3d11Ctx->lock_ctx);
 	}
-	ZeroCopyStatus status = processRawTexture(
-		d3d11Ctx->device, d3d11Ctx->device_context, d3d11Ctx->video_device, d3d11Ctx->video_context, srcTex,
-		srcSlice, static_cast<uint32_t>(hwFrame->width), static_cast<uint32_t>(hwFrame->height), isHdr,
-		fullRange, cs, timestampNs, outFrame, frameIntervalUs, outCompletedPending, outHasCompletedPending);
+	ZeroCopyStatus status = processRawTexture(d3d11Ctx->device, d3d11Ctx->device_context, d3d11Ctx->video_device,
+						  d3d11Ctx->video_context, srcTex, srcSlice,
+						  static_cast<uint32_t>(hwFrame->width),
+						  static_cast<uint32_t>(hwFrame->height), isHdr, fullRange, cs,
+						  timestampNs, out, frameIntervalUs);
 	if (d3d11Ctx->unlock) {
 		d3d11Ctx->unlock(d3d11Ctx->lock_ctx);
 	}

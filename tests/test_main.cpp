@@ -15,6 +15,7 @@
 #endif
 #include "stream/codec-proxy.hpp"
 #include "stream/d3d11-zerocopy.hpp"
+#include "stream/frame-pacer.hpp"
 #include "stream/moonlight-session.hpp"
 #include "update/update-checker.hpp"
 
@@ -643,6 +644,203 @@ bool testDecoders()
 	return true;
 }
 
+bool testFramePacer()
+{
+	FramePacer pacer;
+	auto advance = [&](size_t count, uint64_t age) {
+		return pacer.advance(count, [age](size_t) { return age; });
+	};
+	StreamSettings settings;
+	settings.obsFrameIntervalNs = 16666667;
+	CHECK(settings.bltThrottleIntervalNs() == 0, "Buffered decoding must retain closely spaced blits");
+	settings.lowestLatencyUnbuffered = true;
+	CHECK(settings.bltThrottleIntervalNs() == settings.obsFrameIntervalNs, "Unbuffered throttle lost");
+
+	for (int ratio : {1, 2}) {
+		pacer.reset();
+		pacer.configure(6000 * ratio, 16666667, false);
+		CHECK(advance(0, 0) == 0 && pacer.stats().repeated == 0, "Counted a startup repeat");
+		size_t queued = 0;
+		for (int tick = 0; tick < 180; ++tick) {
+			// A complete burst every three ticks, with no arrivals on the next two.
+			if (tick % 3 == 0) {
+				queued += 3 * ratio;
+			}
+			size_t taken = advance(queued, (tick % 3) * 16666667ULL);
+			CHECK(taken == static_cast<size_t>(ratio), "Burst did not play out at the OBS cadence");
+			queued -= taken;
+		}
+		CHECK(!queued && !pacer.stats().repeated && !pacer.stats().skipped, "Incorrect rate conversion counts");
+		CHECK(!advance(0, 0) && pacer.stats().repeated == 1, "Missed an underrun");
+		CHECK(advance(2 * ratio, 0) == static_cast<size_t>(ratio), "Underrun consumed the next burst");
+	}
+
+	pacer.reset();
+	pacer.configure(6000, 16666667, false);
+	CHECK(advance(1, 0) == 1 && advance(4, 12000000) == 1 && advance(3, 26500000) == 1 &&
+		      advance(2, 39000000) == 1 && advance(1, 51000000) == 1,
+	      "A short burst of four should last four ticks");
+	CHECK(!pacer.stats().skipped && !pacer.stats().repeated && advance(4, 30000000) == 2,
+	      "Do not retain an extra frame for older backlogs");
+
+	pacer.reset();
+	pacer.configure(6000, 16666666, false);
+	CHECK(pacer.accept(12) && !pacer.accept(11) && pacer.accept(13), "Accepted a stale GPU completion");
+	CHECK(pacer.stats().outOfOrder == 1, "Missed an out-of-order completion");
+	CHECK(advance(6, 0) == 4 && pacer.stats().skipped == 3, "Reserve should be bounded");
+	CHECK(advance(3, 60000000) == 3 && pacer.stats().skipped == 5, "Stale backlog was replayed");
+	pacer.evicted();
+	CHECK(pacer.stats().skipped == 6, "Queue eviction was not counted");
+	pacer.configure(6000, 16666667, true);
+	CHECK(advance(4, 0) == 4 && pacer.stats().skipped == 9, "Unbuffered mode should show the newest frame");
+
+	pacer.reset();
+	CHECK(pacer.accept(1) && !pacer.stats().repeated && !pacer.stats().skipped && !pacer.stats().outOfOrder,
+	      "Session reset retained old timestamps or counters");
+	pacer.configure(6000, 16666667, false);
+	for (int i = 0; i < 29; ++i) {
+		CHECK(advance(3, 38000000) == 1, "A brief backlog should remain available");
+	}
+	CHECK(advance(3, 38000000) == 2, "Steady input retained unnecessary delay");
+	CHECK(advance(2, 21000000) == 1, "Recovery took too many frames");
+	// After a genuine 60 Hz underrun, keep the next spare through a second
+	// gap, even if half a second of smooth delivery separates them.
+	pacer.reset();
+	CHECK(advance(1, 0) == 1 && !advance(0, 0), "Expected a real underrun");
+	for (int tick = 0; tick < 60; ++tick) {
+		CHECK(advance(2, 29000000) == 1, "Trimmed a needed recovery frame");
+	}
+	CHECK(advance(1, 29000000) == 1 && pacer.stats().repeated == 1 && pacer.stats().skipped == 0,
+	      "Second gap should consume the spare without another repeat");
+	size_t trims = 0;
+	for (int tick = 0; tick < 61; ++tick) {
+		trims += advance(2, 29000000) - 1;
+	}
+	CHECK(trims == 1, "Recovery delay should expire after stable delivery");
+	pacer.reset();
+	pacer.configure(12000, 16666667, false);
+	CHECK(advance(1, 0) == 1 && pacer.stats().singleAdvances == 0, "Counted initial 120 FPS picture");
+	for (int tick = 0; tick < 180; ++tick) {
+		CHECK(advance(4, 31000000) == 2, "Lost 120 FPS reserve under light jitter");
+	}
+	CHECK(advance(2, 31000000) == 2 && !pacer.stats().skipped && !pacer.stats().repeated,
+	      "Rate conversion should absorb an empty arrival tick");
+	CHECK(advance(1, 1000000) == 1 && pacer.stats().singleAdvances == 1 && !pacer.stats().repeated &&
+		      !pacer.stats().skipped,
+	      "One-frame advance at double rate was not distinguished from a repeat");
+	CHECK(advance(4, 51000000) == 4, "Extra buffering retained a stale backlog");
+	pacer.configure(12000, 16666667, true);
+	CHECK(advance(4, 31000000) == 4, "Unbuffered mode must bypass reserves");
+	pacer.reset();
+	CHECK(pacer.stats().singleAdvances == 0, "Reconnect retained old cadence counts");
+	// A deferred picture and the next three-frame burst arrived together.
+	// Expiring the entire queue here produced two extra freezes on the real trace.
+	pacer.configure(6000, 16666667, false);
+	const uint64_t ages[] = {54000000, 7100000, 4600000, 2300000};
+	CHECK(pacer.advance(4, [&](size_t offset) { return ages[offset]; }) == 2 && advance(2, 21000000) == 1 &&
+		      advance(1, 35000000) == 1 && pacer.stats().skipped == 1 && pacer.stats().repeated == 0,
+	      "One expired completion flushed a fresh burst");
+	CHECK(pacer.advance(4, [](size_t i) { return i < 2 ? 60000000ULL : 12000000ULL; }) == 3,
+	      "Failed to skip all expired frames");
+	pacer.reset();
+	pacer.configure(9000, 16666667, false);
+	size_t consumed = 0;
+	for (int i = 0; i < 120; ++i) {
+		consumed += advance(2, 0);
+	}
+	CHECK(consumed == 180 && !pacer.stats().skipped, "Fractional rate conversion drifted");
+
+	pacer.reset();
+	pacer.configure(3000, 16666667, false);
+	CHECK(advance(2, 0) == 1 && !advance(1, 16000000) && advance(1, 33000000) == 1,
+	      "Lower input rates should hold pictures across ticks");
+	pacer.reset();
+	pacer.configure(5994, 16683333, false);
+	CHECK(advance(1, 0) == 1 && advance(1, 0) == 1, "Rounded 59.94 interval lost a tick");
+	CHECK(pacer.advanceLatest(3) == 3 && pacer.stats().skipped == 2, "CPU buffer overwrites were missed");
+	std::cout << "[PASS] testFramePacer" << std::endl;
+	return true;
+}
+
+#ifdef _WIN32
+bool testD3D11FrameOrder()
+{
+	using Query = D3D11FrameQueue::Query;
+	using Status = ZeroCopyStatus;
+	D3D11FrameQueue queue;
+	D3D11FrameQueue::Batch batch;
+	auto submit = [&](uint32_t slot, uint64_t stamp) {
+		GpuSharedFrame frame{};
+		frame.slotIndex = slot;
+		frame.timestampNs = stamp;
+		return queue.submit(frame);
+	};
+	auto complete = [](uint32_t) {
+		return Query::Complete;
+	};
+	auto waiting = [](uint32_t) {
+		return Query::Pending;
+	};
+
+	// Observed under load: 139 missed its wait, became ready during 140's
+	// wait, and used to arrive on the next submission, after 140.
+	CHECK(submit(2, 138) && queue.collect(batch, complete) == Status::Ready && batch.count == 1,
+	      "First frame did not pass through immediately");
+	CHECK(submit(3, 139) && queue.collect(batch, waiting) == Status::Deferred && !batch.count,
+	      "In-flight frame was published early");
+	CHECK(!submit(3, 140), "Reused an in-flight shared texture");
+	CHECK(submit(4, 140) && queue.collect(batch, complete) == Status::Ready && batch.count == 2 &&
+		      batch.frames[0].timestampNs == 139 && batch.frames[1].timestampNs == 140,
+	      "A later blit overtook a completion or discarded it");
+	CHECK(submit(5, 141) && queue.collect(batch, complete) == Status::Ready && batch.count == 1 &&
+		      batch.frames[0].timestampNs == 141 && !queue.slotMask(),
+	      "Replayed a completion on the following call");
+
+	// Check all completion masks across ring wrap. Never publish past a
+	// pending slot, even if a newer query is already signaled.
+	constexpr uint32_t slots = D3D11FrameQueue::kSlotCount;
+	for (uint32_t mask = 0; mask < (1u << slots); ++mask) {
+		uint32_t prefix = 0;
+		uint32_t held = 0;
+		for (uint32_t i = 0; i < slots; ++i) {
+			const uint32_t slot = (i + 6) % slots;
+			CHECK(submit(slot, 100 + i), "Queue did not free an earlier texture");
+			if (i == prefix && (mask & (1u << slot))) {
+				++prefix;
+			} else {
+				held |= 1u << slot;
+			}
+		}
+		CHECK(!submit(0, 999) && !submit(slots, 999), "Overfilled the shared ring");
+		auto poll = [mask](uint32_t slot) {
+			return mask & (1u << slot) ? Query::Complete : Query::Pending;
+		};
+		CHECK(queue.collect(batch, poll) == (prefix ? Status::Ready : Status::Deferred) &&
+			      batch.count == prefix && queue.slotMask() == held,
+		      "Incorrect ready prefix or pending reservations");
+		for (uint32_t i = 0; i < batch.count; ++i) {
+			CHECK(batch.frames[i].timestampNs == 100 + i, "Reordered a batch across ring wrap");
+		}
+		queue.collect(batch, complete);
+		CHECK(batch.count == slots - prefix && !queue.slotMask(), "Lost or duplicated a pending frame");
+		for (uint32_t i = 0; i < batch.count; ++i) {
+			CHECK(batch.frames[i].timestampNs == 100 + prefix + i, "Late completion order changed");
+		}
+	}
+	CHECK(submit(7, 1) && submit(0, 2), "Failed to prime error path");
+	auto failure = [](uint32_t slot) {
+		return slot ? Query::Complete : Query::Failed;
+	};
+	CHECK(queue.collect(batch, failure) == Status::Failed && !batch.count,
+	      "Published a partial batch on query failure");
+	queue.clear();
+	CHECK(!queue.slotMask() && queue.collect(batch, complete) == Status::Deferred && !batch.count,
+	      "Reset left old frames pending");
+	std::cout << "[PASS] testD3D11FrameOrder (deferred blit, all 256 completion masks, reset)" << std::endl;
+	return true;
+}
+#endif
+
 bool testD3D11ZeroCopyInterop()
 {
 #ifdef _WIN32
@@ -694,10 +892,26 @@ bool testD3D11ZeroCopyInterop()
 	ID3D11Texture2D *nv12Tex = nullptr;
 	CHECK(SUCCEEDED(decDev->CreateTexture2D(&nv12Desc, nullptr, &nv12Tex)), "Failed to create NV12 test surface");
 
-	GpuSharedFrame sdrFrame;
-	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080, false, false,
-				   COLORSPACE_REC_709, 1000, sdrFrame, 16667) == ZeroCopyStatus::Ready,
-	      "D3D11ZeroCopy NV12->BGRA8 failed");
+	D3D11FrameQueue::Batch ready;
+	// A busy adapter may miss the bounded first wait. Reserve the ring while
+	// polling so retries cannot submit a second copy or overwrite the first.
+	auto firstFrame = [&](ID3D11Texture2D *texture, UINT slice, UINT width, UINT height, bool hdr, uint64_t stamp) {
+		ZeroCopyStatus status;
+		const auto timeout = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+		do {
+			status = zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, texture, slice, width, height,
+						      hdr, false, hdr ? COLORSPACE_REC_2020 : COLORSPACE_REC_709, stamp,
+						      ready, 16667);
+			if (status != ZeroCopyStatus::Deferred)
+				break;
+			zc.setReservedSlotMask(0xFFu);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		} while (std::chrono::steady_clock::now() < timeout);
+		zc.setReservedSlotMask(0);
+		return status == ZeroCopyStatus::Ready && ready.count == 1 && ready.frames[0].timestampNs == stamp;
+	};
+	CHECK(firstFrame(nv12Tex, 1, 1920, 1080, false, 1000), "D3D11ZeroCopy NV12->BGRA8 failed");
+	const auto sdrFrame = ready.frames[0];
 	CHECK(sdrFrame.sharedHandle != 0 && sdrFrame.width == 1920 && sdrFrame.height == 1080 && !sdrFrame.hdrScrgb,
 	      "Unexpected SDR shared frame metadata");
 
@@ -707,16 +921,17 @@ bool testD3D11ZeroCopyInterop()
 	int readyCount = 0;
 	int deferredCount = 0;
 	for (int iter = 0; iter < 12; ++iter) {
-		GpuSharedFrame f;
 		ZeroCopyStatus st = zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080,
-							 false, false, COLORSPACE_REC_709, 2000 + iter * 1000, f,
+							 false, false, COLORSPACE_REC_709, 2000 + iter * 1000, ready,
 							 16667);
 		CHECK(st != ZeroCopyStatus::Failed,
 		      "Reader-aware slot selection unexpectedly failed (iter=" + std::to_string(iter) + ")");
 		if (st == ZeroCopyStatus::Ready) {
-			readyCount++;
-			CHECK((reservedMask & (1u << f.slotIndex)) == 0,
-			      "D3D11ZeroCopy overwrote an OBS-reserved slot!");
+			for (uint32_t i = 0; i < ready.count; ++i) {
+				++readyCount;
+				CHECK((reservedMask & (1u << ready.frames[i].slotIndex)) == 0,
+				      "D3D11ZeroCopy overwrote an OBS-reserved slot!");
+			}
 		} else {
 			deferredCount++;
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -725,12 +940,20 @@ bool testD3D11ZeroCopyInterop()
 	std::cout << "  Reader-aware 8-slot ring test: ready=" << readyCount << " deferred=" << deferredCount
 		  << std::endl;
 	CHECK(readyCount >= 6, "Expected at least 6 Ready frames across 12 reader-aware zero-copy iterations");
-	// If all 8 slots are reserved, must return Deferred (never Failed / CPU fallback and never clobber!)
+	// A full ring may still retire previously deferred work. It must never
+	// submit a new blit or fall back to CPU just because all slots are held.
 	zc.setReservedSlotMask(0xFFu);
-	GpuSharedFrame blockedFrame;
-	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080, false, false,
-				   COLORSPACE_REC_709, 99999, blockedFrame, 16667) == ZeroCopyStatus::Deferred,
-	      "Expected Deferred when all 8 ring slots are reserved");
+	for (uint32_t iter = 0; iter <= D3D11ZeroCopy::kSharedSlotCount; ++iter) {
+		auto status = zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, nv12Tex, 1, 1920, 1080, false,
+						   false, COLORSPACE_REC_709, 99999, ready, 16667);
+		if (status == ZeroCopyStatus::Deferred)
+			break;
+		CHECK(status == ZeroCopyStatus::Ready && ready.count && iter < D3D11ZeroCopy::kSharedSlotCount,
+		      "Full ring should defer once outstanding frames have retired");
+		for (uint32_t i = 0; i < ready.count; ++i) {
+			CHECK(ready.frames[i].timestampNs < 99999, "Overwrote a reserved slot");
+		}
+	}
 	zc.setReservedSlotMask(0u);
 
 	ID3D11Texture2D *openedSdr = nullptr;
@@ -741,6 +964,37 @@ bool testD3D11ZeroCopyInterop()
 	openedSdr->GetDesc(&openedDesc);
 	CHECK(openedDesc.Width == 1920 && openedDesc.Height == 1080 && openedDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
 	      "Opened SDR texture dimensions/format mismatch");
+	D3D11TextureReads reads;
+	CHECK(!reads.prepare(nullptr, 0) && !reads.prepare(obsDev, D3D11ZeroCopy::kSharedSlotCount),
+	      "Invalid OBS read accepted");
+	const uint32_t slot = sdrFrame.slotIndex;
+	const uint32_t otherSlot = (slot + 1) % D3D11ZeroCopy::kSharedSlotCount;
+	openedDesc.Usage = D3D11_USAGE_STAGING;
+	openedDesc.BindFlags = 0;
+	openedDesc.MiscFlags = 0;
+	openedDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	ID3D11Texture2D *stage = nullptr;
+	CHECK(SUCCEEDED(obsDev->CreateTexture2D(&openedDesc, nullptr, &stage)), "Failed to create readback");
+	for (int draw = 0; draw < 2; ++draw) {
+		CHECK(reads.prepare(obsDev, slot), "Failed to prepare OBS GPU read");
+		obsCtx->CopyResource(stage, openedSdr);
+		reads.finishDraw(slot);
+		CHECK(reads.pendingMask() == (1u << slot), "Lost an in-flight OBS read");
+	}
+	obsCtx->Flush();
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	CHECK(SUCCEEDED(obsCtx->Map(stage, 0, D3D11_MAP_READ, 0, &mapped)), "Failed to read shared image");
+	obsCtx->Unmap(stage, 0);
+	const auto readLimit = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+	while (reads.pendingMask() && std::chrono::steady_clock::now() < readLimit) {
+		CHECK(reads.prepare(obsDev, otherSlot), "Failed to check the previous read");
+		std::this_thread::yield();
+	}
+	CHECK(!reads.pendingMask(), "Completed OBS read kept a slot reserved");
+	reads.finishDraw(otherSlot);
+	reads.reset();
+	CHECK(!reads.pendingMask(), "Old reader slots leaked into a new generation");
+	stage->Release();
 	openedSdr->Release();
 	nv12Tex->Release();
 
@@ -752,10 +1006,8 @@ bool testD3D11ZeroCopyInterop()
 	ID3D11Texture2D *p010Tex = nullptr;
 	CHECK(SUCCEEDED(decDev->CreateTexture2D(&p010Desc, nullptr, &p010Tex)), "Failed to create P010 test surface");
 
-	GpuSharedFrame hdrFrame;
-	CHECK(zc.processRawTexture(decDev, decCtx, videoDev, videoCtx, p010Tex, 0, 2560, 1440, true, false,
-				   COLORSPACE_REC_2020, 2000, hdrFrame, 16667) == ZeroCopyStatus::Ready,
-	      "D3D11ZeroCopy P010->RGBA16F failed");
+	CHECK(firstFrame(p010Tex, 0, 2560, 1440, true, 2000), "D3D11ZeroCopy P010->RGBA16F failed");
+	const auto hdrFrame = ready.frames[0];
 	CHECK(hdrFrame.sharedHandle != 0 && hdrFrame.generation > sdrFrame.generation && hdrFrame.width == 2560 &&
 		      hdrFrame.height == 1440,
 	      "Unexpected HDR shared frame metadata");
@@ -1853,6 +2105,10 @@ int main()
 	run(testCryptoPrimitives());
 	run(testLoopbackPairingAndHttps());
 	run(testDecoders());
+	run(testFramePacer());
+#ifdef _WIN32
+	run(testD3D11FrameOrder());
+#endif
 	run(testD3D11ZeroCopyInterop());
 	run(testUpdateChecker());
 	run(testChunkedAndResponseCap());

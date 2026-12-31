@@ -140,6 +140,20 @@ Most dual-PC streamers either buy a $200+ capture card (which often breaks G-Syn
   ```
 - *Note: macOS currently includes the OBS Studio Streaming PC plugin (with Apple VideoToolbox hardware decoding). Stream from a Windows or Linux Gaming PC running Sunshine + **Moonlight OBS Sender** directly into OBS Studio on your Mac.*
 
+### Checking video hitches
+
+Open **Moonlight Source** properties and click **Refresh Live Stats** twice, several seconds apart. The FPS reading measures decoded pictures. The OBS counters track what the source selects on each video tick, starting over on reconnect or a change of rendering pipeline.
+
+- **Repeated** counts ticks that reuse the previous picture. This is expected when the source runs below OBS FPS. A stationary scene can also produce fewer frames.
+- **Skipped** counts extra frames discarded by the source, excluding normal rate conversion such as 120 FPS into 60 FPS OBS.
+- **Out of order** counts late frames rejected because a newer frame had already arrived. It cannot detect a game or capture device sending older content with a new timestamp.
+- **Queue** shows the smoothed time from GPU submission to selection by OBS. This is separate from the connection delay estimate.
+- **Ticks advancing 1 frame instead of 2** appears in Smooth mode with GPU Direct when the input rate is exactly double the OBS rate. At 120 FPS into 60 FPS, a single-frame advance can make motion uneven even when repeats are zero. These counters measure frame selection and cannot tell whether two different frames contain identical content.
+
+If repeats climb during movement despite steady decoder FPS, try **Smooth (Buffered)** with **GPU Direct** on Windows. It spreads bursts across OBS ticks. **Unbuffered** always selects the latest available picture. CPU uploads use a single back buffer in either mode.
+
+For developers, the [Windows frame-order test](tests/frame-order.md) delays a GPU conversion on a private device and checks the shared pixels without opening OBS or connecting to a gaming PC.
+
 ### Quick Questions
 - **Do I need to open Moonlight OBS Sender every time I stream?** No. After pairing once, Sunshine starts automatically in the background whenever your Gaming PC boots. You only need to open **Moonlight OBS Sender** again if you want to pair another PC, tweak your hardware encoder preset (**Advanced...**), or click **Reset Password & Config**.
 - **Will this hurt my Gaming PC's FPS?** In CPU-bound esports games with an FPS cap, the impact is minimal (typically ~0 to 2%) because encoding runs on the GPU's dedicated hardware encoder with Spatial AQ, Pre-Analysis, and `nvenc_realtime_hags` GPU preemption disabled. On 99% GPU-bound benchmarks, DXGI capture and color conversion take a small GPU slice (you can switch NVENC from `P7` down to `P1` in Sender **Advanced...** to minimize overhead further; only a hardware capture card has literally 0% GPU touch).

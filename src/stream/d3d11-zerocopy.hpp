@@ -29,6 +29,7 @@ extern "C" {
 #ifdef _WIN32
 struct ID3D11Device;
 struct ID3D11DeviceContext;
+struct ID3D11DeviceContext3;
 struct ID3D11Query;
 struct ID3D11VideoDevice;
 struct ID3D11VideoContext;
@@ -50,13 +51,76 @@ namespace moonlight_obs {
 // per-frame D3D11 event synchronization to eliminate cross-device tearing.
 enum class ZeroCopyStatus {
 	Failed = 0,   // Zero-copy unsupported or errored; caller may fall back to CPU readback
-	Ready = 1,    // outFrame is complete and safe for OBS to read
+	Ready = 1,    // One or more frames are complete and safe for OBS to read
 	Deferred = 2, // GPU blt still in flight; kept pending without triggering CPU fallback
+};
+
+// One entry per shared texture. A query may complete while we wait on the
+// following blit. Only a contiguous prefix is publishable, in submit order.
+class D3D11FrameQueue {
+public:
+	static constexpr uint32_t kSlotCount = 8;
+	struct Batch {
+		GpuSharedFrame frames[kSlotCount];
+		uint32_t count = 0;
+	};
+	enum class Query { Pending, Complete, Failed };
+
+	uint32_t slotMask() const { return mask_; }
+	void clear()
+	{
+		count_ = 0;
+		mask_ = 0;
+	}
+
+	bool submit(const GpuSharedFrame &frame)
+	{
+		if (frame.slotIndex >= kSlotCount || (mask_ & (1u << frame.slotIndex))) {
+			return false;
+		}
+		mask_ |= 1u << frame.slotIndex;
+		frames_[count_++] = frame;
+		return true;
+	}
+
+	template<typename Poll> ZeroCopyStatus collect(Batch &out, Poll poll)
+	{
+		out.count = 0;
+		while (out.count < count_) {
+			const auto &frame = frames_[out.count];
+			const auto state = poll(frame.slotIndex);
+			if (state == Query::Failed) {
+				out.count = 0;
+				return ZeroCopyStatus::Failed;
+			}
+			if (state == Query::Pending) {
+				break;
+			}
+			out.frames[out.count] = frame;
+			++out.count;
+		}
+		if (out.count == 0) {
+			return ZeroCopyStatus::Deferred;
+		}
+		for (uint32_t i = 0; i < out.count; ++i) {
+			mask_ &= ~(1u << out.frames[i].slotIndex);
+		}
+		count_ -= out.count;
+		for (uint32_t i = 0; i < count_; ++i) {
+			frames_[i] = frames_[i + out.count];
+		}
+		return ZeroCopyStatus::Ready;
+	}
+
+private:
+	GpuSharedFrame frames_[kSlotCount];
+	uint32_t count_ = 0;
+	uint32_t mask_ = 0;
 };
 
 class D3D11ZeroCopy {
 public:
-	static constexpr uint32_t kSharedSlotCount = 8;
+	static constexpr uint32_t kSharedSlotCount = D3D11FrameQueue::kSlotCount;
 
 	D3D11ZeroCopy();
 	~D3D11ZeroCopy();
@@ -72,25 +136,21 @@ public:
 
 #ifdef MOONLIGHT_WITH_FFMPEG
 	// Processes a D3D11VA hardware AVFrame (frame->format == AV_PIX_FMT_D3D11).
-	// Returns Ready when outFrame is published, Deferred when GPU blt is still pending, or Failed to trigger CPU fallback.
+	// Ready delivers all newly completed frames, oldest first, after releasing the FFmpeg device lock.
 	ZeroCopyStatus processFrame(AVBufferRef *hwDeviceCtxRef, AVFrame *hwFrame, bool hdrHint, uint8_t csHint,
-				    uint64_t timestampNs, uint64_t frameIntervalUs, GpuSharedFrame &outFrame,
-				    GpuSharedFrame *outCompletedPending = nullptr,
-				    bool *outHasCompletedPending = nullptr);
+				    uint64_t timestampNs, uint64_t frameIntervalUs, D3D11FrameQueue::Batch &out);
 #endif
 
 	// Direct texture helper exposed for unit testing cross-device shared handle interop.
-	ZeroCopyStatus processRawTexture(ID3D11Device *device, ID3D11DeviceContext *devCtx,
-					 ID3D11VideoDevice *videoDev, ID3D11VideoContext *videoCtx,
-					 ID3D11Texture2D *srcTex, uint32_t srcSlice, uint32_t contentWidth,
-					 uint32_t contentHeight, bool hdr, bool fullRange, int colorspace,
-					 uint64_t timestampNs, GpuSharedFrame &outFrame, uint64_t frameIntervalUs = 0,
-					 GpuSharedFrame *outCompletedPending = nullptr,
-					 bool *outHasCompletedPending = nullptr);
+	ZeroCopyStatus processRawTexture(ID3D11Device *device, ID3D11DeviceContext *devCtx, ID3D11VideoDevice *videoDev,
+					 ID3D11VideoContext *videoCtx, ID3D11Texture2D *srcTex, uint32_t srcSlice,
+					 uint32_t contentWidth, uint32_t contentHeight, bool hdr, bool fullRange,
+					 int colorspace, uint64_t timestampNs, D3D11FrameQueue::Batch &out,
+					 uint64_t frameIntervalUs = 0);
 
 private:
-	bool ensurePipeline(ID3D11Device *device, ID3D11VideoDevice *videoDev, uint32_t inW, uint32_t inH,
-			    uint32_t outW, uint32_t outH, bool wantHdr);
+	bool ensurePipeline(ID3D11Device *device, ID3D11DeviceContext *devCtx, ID3D11VideoDevice *videoDev,
+			    uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, bool wantHdr);
 	void releaseInputViewCache();
 	void releasePipeline();
 
@@ -100,6 +160,8 @@ private:
 	ID3D11Texture2D *sharedTex_[kSharedSlotCount] = {};
 	ID3D11VideoProcessorOutputView *outView_[kSharedSlotCount] = {};
 	ID3D11Query *eventQuery_[kSharedSlotCount] = {};
+	ID3D11DeviceContext3 *flushContext_ = nullptr;
+	void *wakeEvent_[kSharedSlotCount] = {};
 	uint32_t sharedHandles_[kSharedSlotCount] = {};
 
 	// Cached input views keyed by slice index for the active D3D11VA decode texture array
@@ -123,10 +185,30 @@ private:
 	uint32_t nextSlot_ = 0;
 
 	std::atomic<uint32_t> reservedSlotMask_{0};
-	uint32_t pendingSlotMask_ = 0;
-	uint32_t pendingOrder_[kSharedSlotCount] = {};
-	uint32_t pendingOrderCount_ = 0;
-	GpuSharedFrame pendingFrames_[kSharedSlotCount] = {};
+	D3D11FrameQueue pending_;
+};
+
+// OBS and the decoder use different immediate contexts. A CPU video tick is
+// not a completion fence for the GPU reads submitted by the previous draw.
+// Graphics thread only. The caller publishes the resulting mask under its
+// frame mutex alongside all latched and queued slots.
+class D3D11TextureReads {
+public:
+	D3D11TextureReads() = default;
+	~D3D11TextureReads() { reset(); }
+	D3D11TextureReads(const D3D11TextureReads &) = delete;
+	D3D11TextureReads &operator=(const D3D11TextureReads &) = delete;
+
+	bool prepare(ID3D11Device *device, uint32_t slot);
+	void finishDraw(uint32_t slot);
+	uint32_t pendingMask() const { return mask_; }
+	void reset();
+
+private:
+	ID3D11Device *device_ = nullptr;
+	ID3D11DeviceContext *ctx_ = nullptr;
+	ID3D11Query *done_[D3D11FrameQueue::kSlotCount] = {};
+	uint32_t mask_ = 0;
 };
 
 #endif // _WIN32

@@ -243,7 +243,7 @@ bool MoonlightSession::start(const ServerInfo &serverInfo, const std::string &ho
 	videoDecoder_.setConvertCpuFallbackToBgra(true);
 	videoDecoder_.setHdrActive(settings.enableHdr);
 	videoDecoder_.setPreferredAdapterIndex(settings.preferredAdapterIndex);
-	videoDecoder_.setObsFrameIntervalNs(settings.obsFrameIntervalNs);
+	videoDecoder_.setObsFrameIntervalNs(settings.bltThrottleIntervalNs());
 	videoDecoder_.setFrameCallback(callbacks_.onVideoFrame);
 	videoDecoder_.setGpuFrameCallback(callbacks_.onGpuVideoFrame);
 
