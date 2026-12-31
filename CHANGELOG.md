@@ -2,6 +2,24 @@
 
 All notable changes to **Moonlight OBS** are documented here.
 
+## [0.3.3] - 2026-12-31
+
+### Smoother video in OBS
+
+- Fixed two Windows GPU Direct issues that could make video jump backwards in the OBS preview and on stream, even when the FPS reading looked normal. The decoder now delivers completed frames in order and waits for OBS to finish reading a texture before reusing it.
+- Improved frame pacing in **Smooth (Buffered)** mode when several frames arrive together, including 120 FPS input on a 60 FPS OBS canvas.
+- Fixed an initial FPS reading that could show about half the requested rate while the connection was starting.
+
+### Checking a stream
+
+Open **Moonlight Source → Refresh Live Stats** to see how often OBS repeated or skipped frames, how many out-of-order frames were rejected, and how long frames waited in the GPU queue. These counters are separate from the decoder FPS and connection delay estimate.
+
+**To get the fix**, close OBS and update the plugin on the streaming PC. You can keep your existing pairing and Gaming PC Sender. On Windows, leave GPU hardware decoding enabled and start with **Smooth (Buffered)**.
+
+[Full changelog](https://github.com/Paragon-Tweaks/moonlight-obs/compare/v0.3.2...v0.3.3)
+
+---
+
 ## [0.3.2] - 2026-12-09
 
 ### Gaming PC Sender: Capture Monitor Selector & Sunshine Web UI Login Manager
